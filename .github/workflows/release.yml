@@ -70,6 +70,8 @@ jobs:
     name: CLI / MCP server (${{ matrix.target }})
     # Runs after the desktop builds so the draft release already exists.
     needs: build
+    # Runs even if one desktop leg failed: the CLI archives do not depend on it.
+    if: ${{ !cancelled() }}
     permissions:
       contents: write # upload assets to the draft release
     strategy:

@@ -52,8 +52,15 @@ struct Client {
 
 impl Client {
     fn start(root: &Path, writes: bool) -> Client {
+        Client::start_roots(&[root], writes)
+    }
+
+    fn start_roots(roots: &[&Path], writes: bool) -> Client {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_worktree-explorer-cli"));
-        cmd.arg("mcp").arg("--root").arg(root);
+        cmd.arg("mcp");
+        for r in roots {
+            cmd.arg("--root").arg(r);
+        }
         if writes {
             cmd.arg("--allow-writes");
         }
@@ -146,7 +153,7 @@ fn write_server_lists_destructive_tools_with_hints() {
     let f = fixture("list-rw");
     let mut c = Client::start(&f.root, true);
     let r = c.request("tools/list", json!({}));
-    assert_eq!(names(&r).len(), 7);
+    assert_eq!(names(&r).len(), 6);
     for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"] != "list_repos" && t["name"] != "repo_snapshot" && t["name"] != "active_processes") {
         assert_eq!(t["annotations"]["destructiveHint"], true, "{}", t["name"]);
         assert!(t["inputSchema"]["required"].as_array().unwrap().iter().any(|x| x == "reason"));
@@ -163,12 +170,21 @@ fn every_write_tool_refuses_in_read_only_mode() {
         ("delete_branch", json!({"repo": r, "name": "feature/merged", "reason": "x"})),
         ("remove_worktree", json!({"repo": r, "path": r, "reason": "x"})),
         ("prune_worktrees", json!({"repo": r, "reason": "x"})),
-        ("fetch_repo", json!({"repo": r, "reason": "x"})),
     ] {
         let (is_err, text) = c.call(tool, args);
         assert!(is_err && text.contains("--allow-writes"), "{tool}: {text}");
     }
     assert_eq!(before, branches(&f.repo));
+}
+
+#[test]
+fn there_is_no_fetch_tool_because_fetch_runs_helpers_named_in_repo_config() {
+    let f = fixture("nofetch");
+    let mut c = Client::start(&f.root, true);
+    let r = c.request("tools/list", json!({}));
+    assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| t["name"] != "fetch_repo"));
+    let rr = c.request("tools/call", json!({"name": "fetch_repo", "arguments": {"repo": s(&f.repo), "reason": "x"}}));
+    assert_eq!(rr["error"]["code"], -32602);
 }
 
 #[test]
@@ -196,9 +212,74 @@ fn repos_outside_the_roots_are_rejected() {
         ("list_repos", json!({"root": s(&other.root)})),
     ] {
         let (is_err, text) = c.call(tool, args);
-        assert!(is_err && (text.contains("outside") || text.contains("not under")), "{tool}: {text}");
+        assert!(is_err && (text.contains("not inside") || text.contains("not under")), "{tool}: {text}");
     }
     assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+/// A linked worktree inside the root whose main repo lives elsewhere must not make that repo writable.
+#[test]
+fn a_worktree_inside_the_root_does_not_widen_the_allow_list_to_its_main_repo() {
+    let f = fixture("bypass-root");
+    let other = fixture("bypass-other");
+    g(&other.repo, &["worktree", "add", "-q", "-b", "feat/linked", s(&f.root.join("linked"))]);
+    let mut c = Client::start(&f.root, true);
+    let (e, list) = c.call("list_repos", json!({}));
+    assert!(!e && !list.contains(s(&other.repo)), "{list}");
+    let (e, t) = c.call("delete_branch", json!({"repo": s(&other.repo), "name": "feature/merged", "reason": "x"}));
+    assert!(e && t.contains("not under"), "{t}");
+    assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+/// A `.git` link inside the root that points at a repo elsewhere is not a repo of the root.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_dot_git_does_not_register_someone_elses_repo() {
+    let f = fixture("symlink-root");
+    let other = fixture("symlink-other");
+    let evil = f.root.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::os::unix::fs::symlink(other.repo.join(".git"), evil.join(".git")).unwrap();
+    let mut c = Client::start(&f.root, true);
+    let (_, list) = c.call("list_repos", json!({}));
+    assert!(!list.contains("evil"), "{list}");
+    let (e, _) = c.call("delete_branch", json!({"repo": s(&evil), "name": "feature/merged", "reason": "x"}));
+    assert!(e);
+    assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+#[test]
+fn one_missing_root_does_not_disable_the_others() {
+    let f = fixture("badroot");
+    let missing = f.root.join("does-not-exist");
+    let mut c = Client::start_roots(&[&missing, &f.root], false);
+    let (e, t) = c.call("list_repos", json!({}));
+    assert!(!e && t.contains("\"name\": \"repo\""), "{t}");
+    let (e, _) = c.call("repo_snapshot", json!({"repo": s(&f.repo)}));
+    assert!(!e);
+    // only bad roots: a clear error, not a crash
+    let mut c = Client::start_roots(&[&missing], false);
+    let (e, _) = c.call("list_repos", json!({}));
+    assert!(e);
+}
+
+#[test]
+fn a_root_outside_and_a_root_that_does_not_exist_look_the_same() {
+    let f = fixture("oracle");
+    let mut c = Client::start(&f.root, false);
+    let (_, a) = c.call("list_repos", json!({"root": "/etc"}));
+    let (_, b) = c.call("list_repos", json!({"root": "/definitely/not/here"}));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_null_or_object_id_is_an_invalid_request() {
+    let f = fixture("badid");
+    let mut c = Client::start(&f.root, false);
+    c.raw(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#);
+    assert_eq!(c.recv()["error"]["code"], -32600);
+    c.raw(r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#);
+    assert_eq!(c.recv()["error"]["code"], -32600);
 }
 
 #[test]

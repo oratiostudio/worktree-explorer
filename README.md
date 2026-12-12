@@ -162,10 +162,11 @@ Claude Desktop (`claude_desktop_config.json`):
 | Tool | Needs `--allow-writes` | What it does |
 | --- | --- | --- |
 | `list_repos`, `repo_snapshot`, `active_processes` | no | Inspect repos, worktrees, branches, safety status and live processes |
-| `remove_worktree`, `delete_branch`, `prune_worktrees`, `fetch_repo` | yes | Guarded cleanup; each needs a `reason`, which is written to the server's stderr log |
+| `remove_worktree`, `delete_branch`, `prune_worktrees` | yes | Guarded cleanup; each needs a `reason`, which is written to the server's stderr log |
 
 Rules that hold however the server is started:
-- Only repos found under the `--root` folders (default `~/GitHub`) can be named; anything else is rejected.
+- Only repos found under the `--root` folders (default `~/GitHub`) can be named; anything else is rejected. A repo reached only through a linked worktree or a symlinked `.git` does not count, and the check is repeated on every call.
+- There is deliberately no fetch tool: `git fetch` runs helpers named in a repo's own config, so it stays a CLI command.
 - Writes go through the same checks as the app and the CLI. There is no force option, and the "no process check" acknowledgement
   is not reachable, so without `lsof` worktree removal is refused.
 - Repo content (branch names, commit messages) reaches the model, so treat it as untrusted. Refusals come from the code, not the model.

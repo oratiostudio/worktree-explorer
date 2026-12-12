@@ -71,15 +71,33 @@ fn read_only_snapshot_changes_nothing() {
 #[test]
 fn usage_errors_exit_2() {
     assert_eq!(cli(&[]).status.code(), Some(2));
-    assert_eq!(cli(&["snapshot"]).status.code(), Some(1));
+    assert_eq!(cli(&["snapshot"]).status.code(), Some(2)); // missing <repo>
+    assert_eq!(cli(&["snapshot", "a", "b"]).status.code(), Some(2)); // too many
     assert_eq!(cli(&["scan", "--bogus"]).status.code(), Some(2));
+    assert_eq!(cli(&["scan", "/some/dir"]).status.code(), Some(2)); // not silently ignored
+    assert_eq!(cli(&["scan", "--root", "--json"]).status.code(), Some(2)); // option, not a folder
+    assert_eq!(cli(&["scan", "--root", "/a", "--root", "/b"]).status.code(), Some(2));
+    assert_eq!(cli(&["snapshot", "/x", "--allow-writes"]).status.code(), Some(2));
+    assert_eq!(cli(&["snapshot", "--root", "/a", "/x"]).status.code(), Some(2));
+}
+
+#[test]
+fn per_command_help_prints_usage() {
+    let o = cli(&["scan", "--help"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(text(&o.stdout).contains("USAGE"));
 }
 
 #[test]
 fn not_a_repo_fails_cleanly() {
-    let o = cli(&["snapshot", env!("CARGO_TARGET_TMPDIR")]);
+    // A fresh folder outside any git checkout (the build's own tmp dir can sit inside one).
+    let dir = std::env::temp_dir().join(format!("wte-notrepo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = cli(&["snapshot", dir.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).starts_with("error:"));
+    assert!(text(&o.stderr).starts_with("error:"), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).is_empty());
 }
 
 #[test]

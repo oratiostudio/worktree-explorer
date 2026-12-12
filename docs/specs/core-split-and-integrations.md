@@ -125,7 +125,7 @@ Write tools (only with `--allow-writes`):
 | `remove_worktree` | `repo`, `path`, `reason` | no force option; ack for missing `lsof` is **not** a parameter |
 | `delete_branch` | `repo`, `name`, `reason` | uses `-d`, or `-D` only when proven patch-equivalent |
 | `prune_worktrees` | `repo` | refuses on unmounted-drive entries |
-| `fetch_repo` | `repo` | the only network action |
+| ~~`fetch_repo`~~ | | removed after review: `git fetch` runs helpers named in the repo's own config (`core.sshCommand`, credential helpers), so a model must not trigger it. Fetch stays a CLI command. |
 
 Rules for every tool:
 

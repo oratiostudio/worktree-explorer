@@ -40,17 +40,25 @@ pub struct Opts {
     yes: bool,
     roots: Vec<String>,
     allow_writes: bool,
+    help: bool,
     positional: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { json: false, yes: false, roots: vec![], allow_writes: false, positional: vec![] };
+    let mut o = Opts { json: false, yes: false, roots: vec![], allow_writes: false, help: false, positional: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => o.json = true,
             "--yes" | "-y" => o.yes = true,
-            "--root" => o.roots.push(it.next().ok_or("--root needs a directory")?.clone()),
+            "--help" | "-h" => o.help = true,
+            "--root" => {
+                let v = it.next().ok_or("--root needs a directory")?;
+                if v.starts_with('-') {
+                    return Err(format!("--root needs a directory, got `{v}`"));
+                }
+                o.roots.push(v.clone());
+            }
             "--allow-writes" => o.allow_writes = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => o.positional.push(a.clone()),
@@ -90,6 +98,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 2;
         }
     };
+    if opts.help {
+        let _ = write!(out, "{USAGE}");
+        return 0;
+    }
+    if let Err(e) = check_shape(cmd, &opts) {
+        let _ = writeln!(err, "error: {e}\n\n{USAGE}");
+        return 2;
+    }
     let result = match cmd.as_str() {
         "scan" => scan(&opts, out),
         "snapshot" => one_repo(&opts, err).and_then(|r| snapshot(&r, &opts, out)),
@@ -111,6 +127,31 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             1
         }
     }
+}
+
+/// Reject arguments a command does not take, instead of silently ignoring them
+/// (`scan ~/code` would otherwise scan the default folder).
+fn check_shape(cmd: &str, o: &Opts) -> Result<(), String> {
+    let (positional, takes_root, takes_writes) = match cmd {
+        "scan" => (0, true, false),
+        "mcp" => (0, true, true),
+        "snapshot" | "processes" | "prune" | "fetch" => (1, false, false),
+        "remove-worktree" | "delete-branch" => (2, false, false),
+        _ => return Ok(()), // unknown commands are reported by the caller
+    };
+    if o.positional.len() != positional {
+        return Err(format!("`{cmd}` takes {positional} argument(s), got {}", o.positional.len()));
+    }
+    if !takes_root && !o.roots.is_empty() {
+        return Err(format!("`{cmd}` does not take --root"));
+    }
+    if cmd == "scan" && o.roots.len() > 1 {
+        return Err("`scan` takes one --root".into());
+    }
+    if !takes_writes && o.allow_writes {
+        return Err(format!("`{cmd}` does not take --allow-writes"));
+    }
+    Ok(())
 }
 
 fn one_repo(o: &Opts, _err: &mut dyn Write) -> Result<String, String> {
@@ -189,14 +230,16 @@ fn processes(repo: &str, o: &Opts, out: &mut dyn Write) -> Result<(), String> {
 // ------------------------------------------------------- changing commands ----
 
 /// Ask for a typed `yes`. Without a terminal there is nobody to ask, so refuse.
-fn confirm(o: &Opts, out: &mut dyn Write, what: &str) -> Result<(), String> {
+fn confirm(o: &Opts, _out: &mut dyn Write, what: &str) -> Result<(), String> {
     if o.yes {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
         return Err("not running in a terminal; pass --yes to confirm".into());
     }
-    write!(out, "{what}\nType `yes` to continue: ").and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+    // The prompt goes to stderr so `--json` output on stdout stays parseable.
+    let mut prompt = std::io::stderr();
+    write!(prompt, "{what}\nType `yes` to continue: ").and_then(|_| prompt.flush()).map_err(|e| e.to_string())?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
     if line.trim() == "yes" {

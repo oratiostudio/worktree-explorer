@@ -965,11 +965,13 @@ fn compute_health(wts: &[Worktree], branches: &[Branch], stashes: &[Stash], remo
 
 fn walk(dir: &Path, depth: u32, max: u32, repos: &mut Vec<PathBuf>, worktrees: &mut Vec<PathBuf>) {
     let dotgit = dir.join(".git");
-    if dotgit.is_dir() {
+    // A symlinked `.git` is neither: following it would register someone else's repository.
+    let kind = std::fs::symlink_metadata(&dotgit).map(|m| m.file_type());
+    if kind.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
         repos.push(dir.to_path_buf());
         return;
     }
-    if dotgit.is_file() {
+    if kind.as_ref().map(|t| t.is_file()).unwrap_or(false) {
         worktrees.push(dir.to_path_buf());
         return;
     }

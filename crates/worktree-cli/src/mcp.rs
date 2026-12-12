@@ -51,6 +51,36 @@ fn resolve_roots(flags: &[String], env: Option<std::ffi::OsString>) -> Vec<Strin
     }
 }
 
+/// Repos that may be named by a client: found under a configured root, resolving (after symlinks)
+/// to a location inside that root. Repos reachable only through a linked worktree, or through a
+/// `.git` that points elsewhere, are left out: the GUI lists those as strays, but a tool an AI
+/// can call must not act outside the folders it was given.
+fn discover_allowed(roots: &[String]) -> Result<Vec<git::RepoRef>, String> {
+    let mut all: Vec<git::RepoRef> = Vec::new();
+    let mut failures = Vec::new();
+    for r in roots {
+        let Ok(canon_root) = std::fs::canonicalize(r) else {
+            failures.push(format!("{r}: not a readable folder"));
+            continue;
+        };
+        match git::discover(r) {
+            Ok(found) => {
+                for repo in found {
+                    let inside = std::fs::canonicalize(&repo.path).map(|c| c.starts_with(&canon_root)).unwrap_or(false);
+                    if !repo.via_worktree && inside && !all.iter().any(|a| a.path == repo.path) {
+                        all.push(repo);
+                    }
+                }
+            }
+            Err(e) => failures.push(e),
+        }
+    }
+    if all.is_empty() && !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(all)
+}
+
 pub fn serve(mut input: impl BufRead, out: &mut dyn Write, log: &mut dyn Write, cfg: &Config) -> Result<(), String> {
     let mut server = Server { cfg, allowed: None };
     loop {
@@ -107,6 +137,9 @@ impl Server<'_> {
         let Some(id) = id else {
             return None; // notification (e.g. notifications/initialized): never answered
         };
+        if id.is_null() || !(id.is_string() || id.is_number()) {
+            return Some(error_response(Value::Null, -32600, "id must be a string or a number"));
+        }
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         Some(match method {
             "initialize" => {
@@ -161,10 +194,7 @@ impl Server<'_> {
                     Some(r) => vec![self.root_within_config(&r)?],
                     None => self.cfg.roots.clone(),
                 };
-                let mut all = Vec::new();
-                for r in &roots {
-                    all.extend(git::discover(r)?);
-                }
+                let all = discover_allowed(&roots)?;
                 if arg_opt(args, "root")?.is_none() {
                     self.allowed = Some(all.clone());
                 }
@@ -194,7 +224,7 @@ impl Server<'_> {
                 if !s.worktrees.iter().any(|w| same_path(&w.path, &path)) {
                     return Err("that path is not a worktree of this repo".into());
                 }
-                let _ = writeln!(log, "write: remove_worktree repo={repo} path={path} reason={reason:?}");
+                let _ = writeln!(log, "write: remove_worktree repo={repo:?} path={path:?} reason={reason:?}");
                 // The "no process check" acknowledgement is deliberately not reachable from here.
                 action(actions::remove_worktree(&repo, &path, false))
             }
@@ -205,20 +235,14 @@ impl Server<'_> {
                 if !git::snapshot(&repo)?.branches.iter().any(|b| b.name == branch) {
                     return Err("no such local branch in this repo".into());
                 }
-                let _ = writeln!(log, "write: delete_branch repo={repo} name={branch} reason={reason:?}");
+                let _ = writeln!(log, "write: delete_branch repo={repo:?} name={branch:?} reason={reason:?}");
                 action(actions::delete_branch(&repo, &branch))
             }
             "prune_worktrees" => {
                 let repo = self.repo(args)?;
                 let reason = reason(args)?;
-                let _ = writeln!(log, "write: prune_worktrees repo={repo} reason={reason:?}");
+                let _ = writeln!(log, "write: prune_worktrees repo={repo:?} reason={reason:?}");
                 action(actions::prune_worktrees(&repo))
-            }
-            "fetch_repo" => {
-                let repo = self.repo(args)?;
-                let reason = reason(args)?;
-                let _ = writeln!(log, "write: fetch_repo repo={repo} reason={reason:?}");
-                action(actions::fetch(&repo))
             }
             _ => Err("unknown tool".into()),
         }
@@ -228,21 +252,25 @@ impl Server<'_> {
     fn repo(&mut self, args: &Value) -> Result<String, String> {
         let want = arg_req(args, "repo")?;
         if self.allowed.is_none() {
-            let mut all = Vec::new();
-            for r in &self.cfg.roots {
-                all.extend(git::discover(r)?);
-            }
-            self.allowed = Some(all);
+            self.allowed = Some(discover_allowed(&self.cfg.roots)?);
         }
         let found = self.allowed.as_ref().into_iter().flatten().find(|r| same_path(&r.path, &want));
-        match found {
-            Some(r) => Ok(r.path.clone()),
-            None => Err("that repo is not under the folders this server was started with; call list_repos".into()),
+        let not_allowed = || "that repo is not under the folders this server was started with; call list_repos".to_string();
+        let Some(r) = found else { return Err(not_allowed()) };
+        // Checked again on every call: the folder may have been swapped for a link since discovery.
+        let still_inside = std::fs::canonicalize(&r.path)
+            .map(|c| self.cfg.roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).any(|root| c.starts_with(root)))
+            .unwrap_or(false);
+        if !still_inside {
+            self.allowed = None;
+            return Err(not_allowed());
         }
+        Ok(r.path.clone())
     }
 
     fn root_within_config(&self, root: &str) -> Result<String, String> {
-        let want = std::fs::canonicalize(root).map_err(|_| "root does not exist".to_string())?;
+        let outside = || "root is not inside the folders this server was started with".to_string();
+        let want = std::fs::canonicalize(root).map_err(|_| outside())?;
         for r in &self.cfg.roots {
             if let Ok(c) = std::fs::canonicalize(r) {
                 if want.starts_with(&c) {
@@ -250,12 +278,14 @@ impl Server<'_> {
                 }
             }
         }
-        Err("root is outside the folders this server was started with".into())
+        Err(outside())
     }
 }
 
 const READ_TOOLS: [&str; 3] = ["list_repos", "repo_snapshot", "active_processes"];
-const WRITE_TOOLS: [&str; 4] = ["remove_worktree", "delete_branch", "prune_worktrees", "fetch_repo"];
+// No fetch tool on purpose: `git fetch` runs helpers named in a repo's own config (core.sshCommand,
+// credential.helper, ...), which a model must not be able to trigger. Fetch stays a CLI command.
+const WRITE_TOOLS: [&str; 3] = ["remove_worktree", "delete_branch", "prune_worktrees"];
 
 fn arg_opt(args: &Value, key: &str) -> Result<Option<String>, String> {
     match args.get(key) {
@@ -317,10 +347,10 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
                "inputSchema": {"type": "object", "properties": props, "required": req, "additionalProperties": false},
                "annotations": {"readOnlyHint": true, "openWorldHint": false}})
     };
-    let write = |name: &str, desc: &str, props: Value, req: Vec<&str>, open: bool| {
+    let write = |name: &str, desc: &str, props: Value, req: Vec<&str>| {
         json!({"name": name, "description": desc,
                "inputSchema": {"type": "object", "properties": props, "required": req, "additionalProperties": false},
-               "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": open}})
+               "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}})
     };
     let mut t = vec![
         read("list_repos", "List git repos found under the folders this server was started with.",
@@ -333,14 +363,12 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
     if allow_writes {
         t.push(write("remove_worktree", "Remove one worktree. Refuses anything with uncommitted, unpushed or unmerged work, locks, non-regenerable ignored files (such as .env) or live processes. Cannot be forced.",
                      json!({"repo": repo_prop(), "path": {"type": "string", "description": "Worktree path from repo_snapshot"}, "reason": reason_prop()}),
-                     vec!["repo", "path", "reason"], false));
+                     vec!["repo", "path", "reason"]));
         t.push(write("delete_branch", "Delete one local branch, only if its work is provably elsewhere. Returns an undo command. Cannot be forced.",
                      json!({"repo": repo_prop(), "name": {"type": "string"}, "reason": reason_prop()}),
-                     vec!["repo", "name", "reason"], false));
+                     vec!["repo", "name", "reason"]));
         t.push(write("prune_worktrees", "Remove git's records of worktree folders that no longer exist. Refuses if a folder may be on an unmounted drive.",
-                     json!({"repo": repo_prop(), "reason": reason_prop()}), vec!["repo", "reason"], false));
-        t.push(write("fetch_repo", "Run `git fetch --all --prune`. The only tool that uses the network.",
-                     json!({"repo": repo_prop(), "reason": reason_prop()}), vec!["repo", "reason"], true));
+                     json!({"repo": repo_prop(), "reason": reason_prop()}), vec!["repo", "reason"]));
     }
     t
 }
