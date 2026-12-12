@@ -63,12 +63,25 @@ Linux `.deb` / `.rpm` / `.AppImage`), or build it yourself below.
 
 The command-line tool and MCP server ship separately as `worktree-explorer-cli-<version>-<platform>` archives
 (macOS arm64/x86_64, Linux x86_64, Windows x86_64) with `.sha256` checksums. Unzip it, put the binary on your `PATH`,
-and see [Command line](#command-line) and [Use it from an AI app](#use-it-from-an-ai-app-mcp). Verify a download with
-`shasum -a 256 -c <archive>.sha256` (macOS/Linux) or `Get-FileHash` (Windows).
+and see [Command line](#command-line) and [Use it from an AI app](#use-it-from-an-ai-app-mcp).
 
-> **Builds are not code-signed yet.** On macOS, right-click the app → *Open* the first time (or
-> `xattr -dr com.apple.quarantine "/Applications/Worktree Explorer.app"`). On Windows, SmartScreen shows
-> "unknown publisher" → *More info* → *Run anyway*.
+> **Builds are not code-signed yet.** On macOS, if the app is blocked the first time, open System Settings → Privacy &
+> Security and choose *Open Anyway* (or run `xattr -dr com.apple.quarantine "/Applications/Worktree Explorer.app"`). On
+> Windows, SmartScreen shows "unknown publisher" → *More info* → *Run anyway*.
+
+### Verify a download
+
+Unsigned does not have to mean unverifiable. Every release file has a GitHub **build-provenance attestation**: a signed
+record that this exact file was built from this repository by its release workflow. With the
+[GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <downloaded-file> --repo riogrande100/worktree-explorer
+```
+
+It checks the file's hash against the attestation and fails if the file was changed or came from anywhere else. The CLI
+archives also have `.sha256` files: `shasum -a 256 -c <archive>.sha256` (macOS/Linux) or `Get-FileHash` (Windows). A checksum
+only catches a corrupted download. The attestation is the check that ties a file to this project's build.
 
 **Runtime requirement on every OS:** `git` (2.41 or newer) available on your `PATH`.
 
@@ -110,7 +123,8 @@ npm run tauri build -- --target universal-apple-darwin
 ### Releases (maintainers)
 
 Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds macOS (universal), Windows and
-Linux installers on GitHub-hosted runners and attaches them to a **draft** release for review.
+Linux installers on GitHub-hosted runners and attaches them to a **draft** release for review. Each installer and CLI
+archive gets a build-provenance attestation (keyless, no secrets needed).
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
