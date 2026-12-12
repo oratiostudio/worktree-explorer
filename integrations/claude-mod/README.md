@@ -8,8 +8,10 @@ through its MCP server, started read-only with your scan folder. By default noth
 
 ## Setup
 
-1. Install `worktree-explorer-cli` from the project's Releases page and put it on your `PATH`, or note its location.
-2. Install this mod, then set **Path to worktree-explorer-cli** (and optionally **Folder to scan for repos**).
+1. Get `worktree-explorer-cli`: build it from source (`cargo build --release -p worktree-cli`, see the project README) or,
+   once published, download it from the project's Releases page. Put it on your `PATH`, or note its location.
+2. Load this mod: `claude --plugin-dir /absolute/path/to/worktree-explorer/integrations/claude-mod`, then set
+   **Path to worktree-explorer-cli** (and optionally **Folder to scan for repos**) in its settings.
 3. Type `/worktrees`.
 
 Needs `git` 2.41 or newer. Live-agent badges need `lsof` (macOS and Linux). Diagrams live in the desktop app.
