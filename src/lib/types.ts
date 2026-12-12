@@ -1,0 +1,44 @@
+export type WorktreeStatus = "SAFE" | "NEEDS COMMIT" | "NEEDS PUSH" | "NEEDS MERGE" | "ABANDONED" | "CONFLICTED";
+export type BranchStatus = "default" | "merged" | "ahead" | "diverged" | "gone" | "abandoned";
+export type BranchAction = "Keep" | "Delete" | "Push" | "Open PR" | "Rebase" | "Review" | "Archive";
+
+export interface Dirty { staged: number; modified: number; untracked: number; conflicted: number }
+export interface Owner { kind: "agent" | "assisted" | "human" | "unknown"; hint: string }
+
+export interface Worktree {
+  path: string; name: string; branch: string | null; head: string; detached: boolean; isMain: boolean;
+  locked: string | null; prunable: string | null; missing: boolean; dirty: Dirty;
+  hasUpstream: boolean; upstreamGone: boolean; ignoredFiles: string[]; ahead: number; behind: number; uniqueVsDefault: number; patchEquivalent: boolean;
+  lastCommitTs: number; lastAuthor: string; lastSubject: string; stale: boolean;
+  status: WorktreeStatus; reasons: string[]; owner: Owner;
+}
+
+export interface Branch {
+  name: string; sha: string; upstream: string | null; upstreamGone: boolean;
+  aheadMain: number; behindMain: number; aheadUpstream: number; behindUpstream: number;
+  lastCommitTs: number; author: string; subject: string; isDefault: boolean; isCurrent: boolean;
+  worktree: string | null; merged: boolean; patchEquivalent: boolean; stale: boolean;
+  status: BranchStatus; action: BranchAction; rationale: string; proof: string[]; deletable: boolean;
+}
+
+export interface RemoteBranch {
+  name: string; lastCommitTs: number; author: string; aheadMain: number; behindMain: number;
+  merged: boolean; hasLocal: boolean; note: string;
+}
+export interface Stash { name: string; message: string; ts: number }
+export interface GraphCommit { sha: string; subject: string }
+export interface GraphBranch { name: string; forkIndex: number; older: boolean; commits: GraphCommit[]; ahead: number; hasWorktree: boolean }
+export interface Graph { main: GraphCommit[]; branches: GraphBranch[] }
+export interface HealthItem { label: string; count: number; penalty: number }
+export interface Health { score: number; items: HealthItem[] }
+
+export interface Snapshot {
+  path: string; name: string; defaultBranch: string; base: string; remoteUrl: string | null;
+  currentBranch: string | null; lastFetchTs: number | null; now: number;
+  worktrees: Worktree[]; branches: Branch[]; remoteBranches: RemoteBranch[]; stashes: Stash[];
+  graph: Graph; health: Health;
+}
+export interface RepoRef { path: string; name: string; viaWorktree: boolean }
+
+export interface Proc { pid: number; command: string; cwd: string; kind: "agent" | "editor" | "shell" | "other"; label: string }
+export interface ActionResult { ok: boolean; message: string; undo: string | null }

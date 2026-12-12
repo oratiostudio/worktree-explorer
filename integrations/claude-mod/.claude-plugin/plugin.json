@@ -1,0 +1,38 @@
+{
+  "name": "worktree-explorer",
+  "version": "0.1.0",
+  "description": "A pane beside the chat showing your git repos, worktrees and branches with safety status and live agents. Read-only unless you turn on cleanup.",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "cli_path": {
+      "type": "string",
+      "title": "Path to worktree-explorer-cli",
+      "description": "Absolute path of the worktree-explorer-cli binary (or its name if it is on your PATH).",
+      "default": "worktree-explorer-cli"
+    },
+    "scan_root": {
+      "type": "string",
+      "title": "Folder to scan for repos",
+      "description": "Folder that holds your git repos. Leave empty for ~/GitHub.",
+      "default": ""
+    },
+    "allow_cleanup": {
+      "type": "boolean",
+      "title": "Allow cleanup from the pane",
+      "description": "Show Remove, Delete and Prune buttons in the pane. Each asks for confirmation and runs the CLI's safety checks; nothing unsafe is removed. The chat model never gets write tools.",
+      "default": false
+    }
+  },
+  "mcpServers": {
+    "worktree": {
+      "command": "${user_config.cli_path}",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "WORKTREE_EXPLORER_ROOT": "${user_config.scan_root}"
+      }
+    }
+  }
+}
