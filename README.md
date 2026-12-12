@@ -6,6 +6,28 @@ A desktop app (Tauri 2 · Rust · React · Vite · Mermaid) that shows the state
 It is built for the situation where you move between machines, or run coding agents that create
 worktrees, and end up with a pile of stale worktrees and merged branches nobody pruned.
 
+## Screenshots
+
+Taken against a small throwaway demo repository, so every state is on screen at once: a live program in a
+worktree, uncommitted and unpushed work, an abandoned worktree whose folder is gone, one holding an ignored
+`.env` file that blocks removal, and safe items. Paths shown are anonymized.
+
+![Overview of all repositories](docs/screenshots/overview.png)
+
+**Worktrees**: status, the reason, who is working in each, and which programs are live right now.
+
+![Worktrees table](docs/screenshots/worktrees.png)
+
+**Cleanup**: what is safe to remove, what must be protected first, and what is blocked and why. The equivalent
+shell commands are shown, and nothing runs until you confirm.
+
+![Cleanup tab](docs/screenshots/cleanup.png)
+
+**Topology** and **History**: how worktrees, branches and the remote relate.
+
+![Topology diagram](docs/screenshots/topology.png)
+![History diagram](docs/screenshots/history.png)
+
 ## Features
 
 - **Worktree health** — each worktree is classified `SAFE`, `NEEDS COMMIT`, `NEEDS PUSH`, `NEEDS MERGE`,
