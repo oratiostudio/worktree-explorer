@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/worktree-core", "crates/worktree-cli", "src-tauri"]
