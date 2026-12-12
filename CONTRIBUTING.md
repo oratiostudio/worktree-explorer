@@ -30,3 +30,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Reporting security issues
 
 Don't use public issues — see [SECURITY.md](SECURITY.md).
+
+## Repository settings
+
+`.github/rulesets/protect-main.json` is the branch ruleset for `main`: no deletion or force pushes, changes go
+through a pull request with resolved review threads, and the CI checks must pass. GitHub applies rulesets to
+private repositories only on a paid plan, so import it (Settings, Rules, Rulesets, New ruleset, Import a
+ruleset) once the repository is public or on a plan that supports it. Repository admins can still merge through a
+pull request. CodeQL and dependency review also start running once the repository is public.
