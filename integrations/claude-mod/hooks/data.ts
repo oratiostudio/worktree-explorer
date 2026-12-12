@@ -1,4 +1,4 @@
-import type { BranchRow, Item, Notice, ProcRow, RepoRef, SnapLite, WorktreeRow } from '../types'
+import type { BranchRow, Item, Notice, Pending, ProcRow, RepoRef, SnapLite, WorktreeRow } from '../types'
 
 export const MAX_ROWS = 25
 
@@ -9,7 +9,12 @@ export function textOf(r: McpResult): string {
   return first && first.type === 'text' && typeof first.text === 'string' ? first.text : ''
 }
 
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+// Repo text is untrusted. Control characters (terminal escapes) and bidi overrides (which can make a
+// confirmation read differently from what it acts on) are dropped, and length is capped.
+const HOSTILE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+export const MAX_TEXT = 300
+export const clean = (v: string): string => v.replace(HOSTILE, '').slice(0, MAX_TEXT)
+const str = (v: unknown): string => (typeof v === 'string' ? clean(v) : '')
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
@@ -141,10 +146,11 @@ export function argvFor(cli: string, kind: 'worktree' | 'branch' | 'prune', repo
 }
 
 /** Everything the pane would offer one by one, as one list: worktrees first, then stale records, then branches. */
-export function cleanupPlan(snap: SnapLite, procs: ProcRow[]): Item[] {
+export function cleanupPlan(snap: SnapLite, procs: ProcRow[], procsOk = true): Item[] {
   const items: Item[] = []
   for (const w of snap.worktrees) {
-    if (canRemoveWorktree(w, procs)) items.push({ kind: 'worktree', target: w.path, label: w.branch || w.name })
+    // Without process detection nothing can be shown to be idle, so no worktree is offered.
+    if (procsOk && canRemoveWorktree(w, procs)) items.push({ kind: 'worktree', target: w.path, label: w.branch || w.name })
   }
   const stale = staleCount(snap)
   if (stale > 0) items.push({ kind: 'prune', target: '', label: `${stale} stale record${stale === 1 ? '' : 's'}` })
@@ -168,4 +174,22 @@ export function summarize(results: { item: Item; notice: Notice }[]): Notice {
   if (refused.length > 0) text += ` Refused: ${refused.map(r => `${r.item.label} (${r.notice.text})`).join('; ')}`
   const undo = done.map(r => r.notice.undo).filter(u => u !== '').join('\n')
   return { ok: refused.length === 0, text: text.slice(0, 900), undo: undo.slice(0, 1200) }
+}
+
+/**
+ * What of a confirmed action may still run: only items that are in the plan for the repo and snapshot
+ * on screen right now. Returns null when anything the user agreed to has changed or is gone, so the
+ * caller refuses the whole run instead of acting on something that was not shown.
+ */
+export function stillValid(p: Pending, snap: SnapLite | null, procs: ProcRow[], procsOk: boolean): Item[] | null {
+  if (!snap || p.repo === '' || p.repo !== snap.path || !safeArg(p.repo) || !isAbsolute(p.repo)) return null
+  const want: Item[] = p.kind === 'all' ? (p.items ?? []) : [{ kind: p.kind, target: p.target, label: p.label }]
+  if (want.length === 0) return null
+  const plan = cleanupPlan(snap, procs, procsOk)
+  return want.every(i => plan.some(q => q.kind === i.kind && q.target === i.target)) ? want : null
+}
+
+/** A CLI setting we will run: an absolute path, or a bare program name looked up on PATH. Nothing relative. */
+export function cliOk(v: string): boolean {
+  return v !== '' && safeArg(v) && (isAbsolute(v) || /^[A-Za-z0-9._-]+$/.test(v))
 }

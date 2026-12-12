@@ -4,6 +4,9 @@ import {
   argvFor,
   canDeleteBranch,
   canRemoveWorktree,
+  cliOk,
+  clean,
+  stillValid,
   cleanupPlan,
   describeItem,
   summarize,
@@ -142,4 +145,30 @@ test('a run of several items is summarized with the reasons for each refusal', a
   const mixed = summarize([{ item: item('a'), notice: ok }, { item: item('has-env'), notice: no }])
   expect(mixed.ok).toBe(false)
   expect(mixed.text).toBe('1 of 2 done. Refused: has-env (refusing: ignored files)')
+})
+
+test('terminal escapes and bidi overrides are dropped from repo text, and it is length-capped', async () => {
+  expect(clean('feat/\u001b[31mred\u0007')).toBe('feat/[31mred')
+  expect(clean('a\u202eb\u2066c\nd')).toBe('abcd')
+  expect(clean('x'.repeat(1000)).length).toBe(300)
+  const snap = JSON.stringify({ name: 'r\u001b', path: '/r', worktrees: [{ path: '/r/w', branch: 'b\u202e', status: 'SAFE' }], branches: [] })
+  expect(parseSnapshot(snap).worktrees[0]?.branch).toBe('b')
+})
+
+test('a confirmed action only runs for the repo and snapshot on screen, and only if still offered', async () => {
+  const snap = { name: 'a', path: '/r/a', worktrees: [wt({ path: '/r/a/one', branch: 'one' })], branches: [br({ name: 'old' })] } as never
+  const item = { kind: 'branch' as const, repo: '/r/a', target: 'old', label: 'old' }
+  expect(stillValid({ ...item }, snap, [], true)?.map(i => i.target)).toEqual(['old'])
+  expect(stillValid({ ...item, repo: '/r/b' }, snap, [], true)).toBeNull() // another repo
+  expect(stillValid({ ...item, target: 'gone' }, snap, [], true)).toBeNull() // no longer offered
+  expect(stillValid(item, null, [], true)).toBeNull()
+  expect(stillValid(item, snap, [], true) && stillValid({ kind: 'worktree', repo: '/r/a', target: '/r/a/one', label: 'one' }, snap, [], false)).toBeNull() // no lsof: worktrees never
+  const all = { kind: 'all' as const, repo: '/r/a', target: '', label: 'all', items: [{ kind: 'branch' as const, target: 'old', label: 'old' }, { kind: 'branch' as const, target: 'other', label: 'other' }] }
+  expect(stillValid(all, snap, [], true)).toBeNull() // one of the agreed items is gone: refuse all
+})
+
+test('the CLI setting must be absolute or a plain program name', async () => {
+  expect(cliOk('/usr/local/bin/worktree-explorer-cli')).toBe(true)
+  expect(cliOk('worktree-explorer-cli')).toBe(true)
+  for (const bad of ['', './cli', '../cli', 'bin/cli', '-x', 'a b', 'cli\n']) expect(cliOk(bad)).toBe(false)
 })

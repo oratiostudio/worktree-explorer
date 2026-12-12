@@ -25,3 +25,12 @@ Refused items are skipped and reported. There is no force option. A successful b
 
 The chat model never gets write tools: the bundled MCP server stays read-only, and cleanup runs only when you press
 a button, through the CLI you installed.
+
+## Settings that run programs
+
+**Path to worktree-explorer-cli** is executed with your privileges, both as the bundled MCP server and for cleanup.
+Use an absolute path (or the plain name of a program on your `PATH`). The mod ignores relative paths. Set it in your own
+user settings, and do not accept this value from a settings file that came with a repository you cloned.
+
+Text from repositories (branch names, paths) is shown with control and direction-override characters removed and
+truncated to 300 characters.

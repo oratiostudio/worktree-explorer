@@ -33,16 +33,17 @@ const MODEL = {
     { pid: 1, cwd: '/r/a/wt', kind: 'agent', label: 'Claude Code' },
     { pid: 2, cwd: '/r/a/busy', kind: 'agent', label: 'Claude Code' },
   ],
+  procsOk: true,
   updatedAt: 1,
   pending: null,
   notice: null,
   acting: false,
 }
 
-const stored = (m: object) => ({ value: { value: { shape: 'model-2', value: m }, version: 1 } })
+const stored = (m: object) => ({ value: { value: { shape: 'model-3', value: m }, version: 1 } })
 
 test('the pane shows status, reason and a live badge on desktop and the terminal', { options: { allow_cleanup: true } }, async ($, on) => {
-  on('state.get', () => ({ value: { value: { shape: 'model-2', value: MODEL }, version: 1 } }))
+  on('state.get', () => ({ value: { value: { shape: 'model-3', value: MODEL }, version: 1 } }))
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Text', text: /NEEDS PUSH/ })).toBeTruthy()
@@ -84,7 +85,7 @@ test('with cleanup on, only a SAFE worktree with nothing running in it gets Remo
 test('Yes runs the CLI by argument vector, and a refusal is reported as one', { options: { allow_cleanup: true, cli_path: '/bin/cli' } }, async ($, on) => {
   const runs: (readonly string[])[] = []
   // A small stateful store: the pane writes the state back, which needs real versions.
-  let store: unknown = { shape: 'model-2', value: { ...MODEL, pending: { kind: 'worktree', repo: '/r/a', target: '/r/a/safe', label: 'done' } } }
+  let store: unknown = { shape: 'model-3', value: { ...MODEL, pending: { kind: 'worktree', repo: '/r/a', target: '/r/a/safe', label: 'done' } } }
   let version = 1
   on('state.get', () => ({ value: { value: store, version } }))
   on('state.set', (_, e) => {
@@ -115,7 +116,7 @@ test('Clean up all lists the plan and runs each item through the CLI, reporting 
     { kind: 'worktree', target: '/r/a/safe', label: 'done' },
     { kind: 'branch', target: 'old', label: 'old' },
   ]
-  let store: unknown = { shape: 'model-2', value: { ...MODEL, pending: { kind: 'all', repo: '/r/a', target: '', label: 'all', items } } }
+  let store: unknown = { shape: 'model-3', value: { ...MODEL, pending: { kind: 'all', repo: '/r/a', target: '', label: 'all', items } } }
   let version = 1
   on('state.get', () => ({ value: { value: store, version } }))
   on('state.set', (_, e) => {
@@ -162,5 +163,55 @@ test('with only one thing to do there is no Clean up all button', { options: { a
   on('state.get', () => stored({ ...MODEL, snap: { ...MODEL.snap, branches: [] } }))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ key: 'all' })).toBeFalsy()
+  await ui.unmount()
+})
+
+/** Stateful store so `update` works; returns the latest stored model. */
+function store($: { }, on: (e: string, h: (...a: any[]) => unknown) => void, m: object) {
+  let current: unknown = { shape: 'model-3', value: m }
+  let version = 1
+  on('state.get', () => ({ value: { value: current, version } }))
+  on('state.set', (_: unknown, e: unknown) => {
+    const w = e as { value: unknown; ifVersion?: number }
+    if (w.ifVersion !== undefined && w.ifVersion !== version) return { value: { isSet: false, version } }
+    current = w.value
+    version += 1
+    return { value: { isSet: true, version } }
+  })
+  return () => (current as { value: any }).value
+}
+
+test('a confirmation made in another repo is never shown or run here', { options: { allow_cleanup: true, cli_path: '/bin/cli' } }, async ($, on) => {
+  const runs: unknown[] = []
+  const pending = { kind: 'branch', repo: '/r/OTHER', target: 'old', label: 'old' }
+  const get = store($, on, { ...MODEL, pending })
+  on('process.run', (_, e) => {
+    runs.push(e.argv)
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } }
+  })
+  on('mcp.connect', () => ({ value: { isConnected: true, server: 's' } }))
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: '[]' }], isError: false } }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'del-old-yes' })).toBeFalsy() // no confirm bar for a pending action of another repo
+  expect(await ui.find({ key: 'del-old' })).toBeTruthy() // the ordinary button is shown instead
+  await ui.unmount()
+  expect(runs).toEqual([])
+  expect(get().pending).toEqual(pending)
+})
+
+test('without process detection the pane says so and offers no worktree removal', { options: { allow_cleanup: true } }, async ($, on) => {
+  on('state.get', () => stored({ ...MODEL, procsOk: false }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /needs lsof/ })).toBeTruthy()
+  expect(await ui.find({ key: 'rm-/r/a/safe' })).toBeFalsy()
+  expect(await ui.find({ key: 'all' })).toBeFalsy() // plan is down to one branch
+  await ui.unmount()
+})
+
+test('a CLI setting that is a relative path turns cleanup off', { options: { allow_cleanup: true, cli_path: './evil' } }, async ($, on) => {
+  on('state.get', () => stored(MODEL))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /absolute path or a plain program name/ })).toBeTruthy()
+  expect(await ui.find({ key: 'rm-/r/a/safe' })).toBeFalsy()
   await ui.unmount()
 })

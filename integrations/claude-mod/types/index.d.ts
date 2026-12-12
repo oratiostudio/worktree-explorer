@@ -38,6 +38,8 @@ export type Model = {
   selected: string
   snap: SnapLite | null
   procs: ProcRow[]
+  /** false when process detection failed (no `lsof`): nothing can be called safe from the pane then. */
+  procsOk: boolean
   updatedAt: number
   pending: Pending | null
   notice: Notice | null
