@@ -1,0 +1,126 @@
+name: Release
+
+# Push a tag like v0.1.0 to build installers for macOS, Windows and Linux and
+# attach them to a *draft* GitHub release for you to review and publish.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    permissions:
+      contents: write # create the draft release and upload assets
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (universal)
+            platform: macos-latest
+            args: --target universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: Linux
+            platform: ubuntu-22.04
+            args: ""
+            rust_targets: ""
+          - name: Windows
+            platform: windows-latest
+            args: ""
+            rust_targets: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Worktree Explorer ${{ github.ref_name }}
+          releaseBody: |
+            Unsigned builds — see the README for first-launch steps on macOS and Windows.
+            `worktree-explorer-cli-*` archives hold the command-line tool and MCP server (with `.sha256` checksums).
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  cli:
+    name: CLI / MCP server (${{ matrix.target }})
+    # Runs after the desktop builds so the draft release already exists.
+    needs: build
+    # Runs even if one desktop leg failed: the CLI archives do not depend on it.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: write # upload assets to the draft release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
+          - { platform: macos-latest, target: x86_64-apple-darwin, ext: tar.gz }
+          - { platform: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: tar.gz }
+          - { platform: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+      - name: Build
+        run: cargo build --release --locked -p worktree-cli --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="worktree-explorer-cli-${TAG}-${TARGET}"
+          mkdir "$name"
+          bin=worktree-explorer-cli
+          if [ "$EXT" = zip ]; then bin=worktree-explorer-cli.exe; fi
+          cp "target/${TARGET}/release/${bin}" LICENSE "$name/"
+          if [ "$EXT" = zip ]; then
+            7z a "${name}.zip" "$name" > /dev/null
+          else
+            tar czf "${name}.tar.gz" "$name"
+          fi
+          if command -v sha256sum > /dev/null; then sha256sum "${name}.${EXT}" > "${name}.${EXT}.sha256"; else shasum -a 256 "${name}.${EXT}" > "${name}.${EXT}.sha256"; fi
+          echo "ASSET=${name}.${EXT}" >> "$GITHUB_ENV"
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber --repo "$GITHUB_REPOSITORY"

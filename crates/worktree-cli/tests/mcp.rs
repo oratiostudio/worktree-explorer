@@ -1,0 +1,415 @@
+//! Drives the real `mcp` subcommand over stdio against throwaway repos.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+fn g(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+}
+
+struct Fx {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+/// root/repo with an origin; the server is pointed at `root`.
+fn fixture(name: &str) -> Fx {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    g(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    g(&repo, &["init", "-q"]);
+    std::fs::write(repo.join(".gitignore"), ".env\nnode_modules\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    g(&repo, &["add", "."]);
+    g(&repo, &["commit", "-q", "-m", "init"]);
+    g(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    g(&repo, &["push", "-q", "-u", "origin", "main"]);
+    g(&repo, &["remote", "set-head", "origin", "main"]);
+    g(&repo, &["branch", "feature/merged"]);
+    Fx { root, repo }
+}
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<String>,
+    next_id: u64,
+}
+
+impl Client {
+    fn start(root: &Path, writes: bool) -> Client {
+        Client::start_roots(&[root], writes)
+    }
+
+    fn start_roots(roots: &[&Path], writes: bool) -> Client {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_worktree-explorer-cli"));
+        cmd.arg("mcp");
+        for r in roots {
+            cmd.arg("--root").arg(r);
+        }
+        if writes {
+            cmd.arg("--allow-writes");
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = Client { child, stdin, rx, next_id: 1 };
+        let init = c.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        c.notify("notifications/initialized");
+        c
+    }
+
+    fn raw(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let l = self.rx.recv_timeout(Duration::from_secs(30)).expect("server reply");
+        serde_json::from_str(&l).unwrap()
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.raw(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string());
+        let r = self.recv();
+        assert_eq!(r["id"], id);
+        r
+    }
+
+    fn notify(&mut self, method: &str) {
+        self.raw(&json!({"jsonrpc": "2.0", "method": method}).to_string());
+    }
+
+    /// Returns (isError, text).
+    fn call(&mut self, tool: &str, args: Value) -> (bool, String) {
+        let r = self.request("tools/call", json!({"name": tool, "arguments": args}));
+        assert!(r.get("error").is_none(), "protocol error: {r}");
+        (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn names(r: &Value) -> Vec<String> {
+    r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+}
+
+fn branches(repo: &Path) -> String {
+    let o = Command::new("git").arg("-C").arg(repo).args(["branch", "--format=%(refname:short)"]).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn has_lsof() -> bool {
+    Command::new("lsof").arg("-v").output().is_ok()
+}
+
+#[test]
+fn read_only_server_lists_only_read_tools() {
+    let f = fixture("list-ro");
+    let mut c = Client::start(&f.root, false);
+    let r = c.request("tools/list", json!({}));
+    assert_eq!(names(&r), ["list_repos", "repo_snapshot", "active_processes"]);
+    for t in r["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["annotations"]["readOnlyHint"], true);
+    }
+}
+
+#[test]
+fn write_server_lists_destructive_tools_with_hints() {
+    let f = fixture("list-rw");
+    let mut c = Client::start(&f.root, true);
+    let r = c.request("tools/list", json!({}));
+    assert_eq!(names(&r).len(), 6);
+    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"] != "list_repos" && t["name"] != "repo_snapshot" && t["name"] != "active_processes") {
+        assert_eq!(t["annotations"]["destructiveHint"], true, "{}", t["name"]);
+        assert!(t["inputSchema"]["required"].as_array().unwrap().iter().any(|x| x == "reason"));
+    }
+}
+
+#[test]
+fn every_write_tool_refuses_in_read_only_mode() {
+    let f = fixture("ro-refuse");
+    let r = s(&f.repo).to_string();
+    let mut c = Client::start(&f.root, false);
+    let before = branches(&f.repo);
+    for (tool, args) in [
+        ("delete_branch", json!({"repo": r, "name": "feature/merged", "reason": "x"})),
+        ("remove_worktree", json!({"repo": r, "path": r, "reason": "x"})),
+        ("prune_worktrees", json!({"repo": r, "reason": "x"})),
+    ] {
+        let (is_err, text) = c.call(tool, args);
+        assert!(is_err && text.contains("--allow-writes"), "{tool}: {text}");
+    }
+    assert_eq!(before, branches(&f.repo));
+}
+
+#[test]
+fn there_is_no_fetch_tool_because_fetch_runs_helpers_named_in_repo_config() {
+    let f = fixture("nofetch");
+    let mut c = Client::start(&f.root, true);
+    let r = c.request("tools/list", json!({}));
+    assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| t["name"] != "fetch_repo"));
+    let rr = c.request("tools/call", json!({"name": "fetch_repo", "arguments": {"repo": s(&f.repo), "reason": "x"}}));
+    assert_eq!(rr["error"]["code"], -32602);
+}
+
+#[test]
+fn list_and_snapshot_read_tools_work() {
+    let f = fixture("read");
+    let mut c = Client::start(&f.root, false);
+    let (e, t) = c.call("list_repos", json!({}));
+    assert!(!e && t.contains("\"name\": \"repo\""), "{t}");
+    let (e, t) = c.call("repo_snapshot", json!({"repo": s(&f.repo)}));
+    assert!(!e, "{t}");
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v["defaultBranch"], "main");
+    assert!(v.get("graph").is_none());
+    assert!(v["branches"].as_array().unwrap().iter().any(|b| b["name"] == "feature/merged"));
+}
+
+#[test]
+fn repos_outside_the_roots_are_rejected() {
+    let f = fixture("outside");
+    let other = fixture("outside-other");
+    let mut c = Client::start(&f.root, true);
+    for (tool, args) in [
+        ("repo_snapshot", json!({"repo": s(&other.repo)})),
+        ("delete_branch", json!({"repo": s(&other.repo), "name": "feature/merged", "reason": "x"})),
+        ("list_repos", json!({"root": s(&other.root)})),
+    ] {
+        let (is_err, text) = c.call(tool, args);
+        assert!(is_err && (text.contains("not inside") || text.contains("not under")), "{tool}: {text}");
+    }
+    assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+/// A linked worktree inside the root whose main repo lives elsewhere must not make that repo writable.
+#[test]
+fn a_worktree_inside_the_root_does_not_widen_the_allow_list_to_its_main_repo() {
+    let f = fixture("bypass-root");
+    let other = fixture("bypass-other");
+    g(&other.repo, &["worktree", "add", "-q", "-b", "feat/linked", s(&f.root.join("linked"))]);
+    let mut c = Client::start(&f.root, true);
+    let (e, list) = c.call("list_repos", json!({}));
+    assert!(!e && !list.contains(s(&other.repo)), "{list}");
+    let (e, t) = c.call("delete_branch", json!({"repo": s(&other.repo), "name": "feature/merged", "reason": "x"}));
+    assert!(e && t.contains("not under"), "{t}");
+    assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+/// A `.git` link inside the root that points at a repo elsewhere is not a repo of the root.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_dot_git_does_not_register_someone_elses_repo() {
+    let f = fixture("symlink-root");
+    let other = fixture("symlink-other");
+    let evil = f.root.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::os::unix::fs::symlink(other.repo.join(".git"), evil.join(".git")).unwrap();
+    let mut c = Client::start(&f.root, true);
+    let (_, list) = c.call("list_repos", json!({}));
+    assert!(!list.contains("evil"), "{list}");
+    let (e, _) = c.call("delete_branch", json!({"repo": s(&evil), "name": "feature/merged", "reason": "x"}));
+    assert!(e);
+    assert!(branches(&other.repo).contains("feature/merged"));
+}
+
+#[test]
+fn one_missing_root_does_not_disable_the_others() {
+    let f = fixture("badroot");
+    let missing = f.root.join("does-not-exist");
+    let mut c = Client::start_roots(&[&missing, &f.root], false);
+    let (e, t) = c.call("list_repos", json!({}));
+    assert!(!e && t.contains("\"name\": \"repo\""), "{t}");
+    let (e, _) = c.call("repo_snapshot", json!({"repo": s(&f.repo)}));
+    assert!(!e);
+    // only bad roots: a clear error, not a crash
+    let mut c = Client::start_roots(&[&missing], false);
+    let (e, _) = c.call("list_repos", json!({}));
+    assert!(e);
+}
+
+#[test]
+fn a_root_outside_and_a_root_that_does_not_exist_look_the_same() {
+    let f = fixture("oracle");
+    let mut c = Client::start(&f.root, false);
+    let (_, a) = c.call("list_repos", json!({"root": "/etc"}));
+    let (_, b) = c.call("list_repos", json!({"root": "/definitely/not/here"}));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_null_or_object_id_is_an_invalid_request() {
+    let f = fixture("badid");
+    let mut c = Client::start(&f.root, false);
+    c.raw(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#);
+    assert_eq!(c.recv()["error"]["code"], -32600);
+    c.raw(r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#);
+    assert_eq!(c.recv()["error"]["code"], -32600);
+}
+
+#[test]
+fn delete_branch_needs_a_reason_then_succeeds_for_merged_work() {
+    let f = fixture("reason");
+    let mut c = Client::start(&f.root, true);
+    let (e, t) = c.call("delete_branch", json!({"repo": s(&f.repo), "name": "feature/merged"}));
+    assert!(e && t.contains("reason"), "{t}");
+    assert!(branches(&f.repo).contains("feature/merged"));
+    let (e, t) = c.call("delete_branch", json!({"repo": s(&f.repo), "name": "feature/merged", "reason": "merged"}));
+    assert!(!e && t.contains("undo"), "{t}");
+    assert!(!branches(&f.repo).contains("feature/merged"));
+}
+
+// ---- the same refusals as the app, reached through MCP ----
+
+fn add_worktree(f: &Fx, name: &str) -> PathBuf {
+    let wt = f.root.join(name);
+    g(&f.repo, &["worktree", "add", "-q", "-b", &format!("feat/{name}"), s(&wt)]);
+    wt
+}
+
+#[test]
+fn refuses_dirty_worktree() {
+    let f = fixture("dirty");
+    let wt = add_worktree(&f, "wt-dirty");
+    std::fs::write(wt.join("scratch.txt"), "x").unwrap();
+    let mut c = Client::start(&f.root, true);
+    let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "x"}));
+    assert!(e, "{t}");
+    assert!(wt.join("scratch.txt").exists());
+}
+
+#[test]
+fn refuses_unpushed_work() {
+    let f = fixture("unpushed");
+    let wt = add_worktree(&f, "wt-unpushed");
+    std::fs::write(wt.join("b.txt"), "b").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "wip"]);
+    let mut c = Client::start(&f.root, true);
+    let (e, _) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "x"}));
+    assert!(e);
+    assert!(wt.exists());
+    let (e, _) = c.call("delete_branch", json!({"repo": s(&f.repo), "name": "feat/wt-unpushed", "reason": "x"}));
+    assert!(e);
+    assert!(branches(&f.repo).contains("feat/wt-unpushed"));
+}
+
+#[test]
+fn refuses_ignored_env_file() {
+    let f = fixture("env");
+    let wt = add_worktree(&f, "wt-env");
+    std::fs::write(wt.join(".env"), "SECRET=1").unwrap();
+    let mut c = Client::start(&f.root, true);
+    let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "x"}));
+    assert!(e && t.contains(".env"), "{t}");
+    assert!(wt.join(".env").exists());
+}
+
+#[test]
+fn refuses_worktree_with_a_live_process() {
+    if !has_lsof() {
+        return;
+    }
+    let f = fixture("live");
+    let wt = add_worktree(&f, "wt-live");
+    let mut sleeper = Command::new("sleep").arg("60").current_dir(&wt).spawn().unwrap();
+    let mut c = Client::start(&f.root, true);
+    let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "x"}));
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert!(e && t.contains("still in use by"), "{t}");
+    assert!(wt.exists());
+}
+
+#[test]
+fn refuses_main_checkout_and_unknown_worktree() {
+    let f = fixture("main");
+    let mut c = Client::start(&f.root, true);
+    let (e, _) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&f.repo), "reason": "x"}));
+    assert!(e);
+    assert!(f.repo.join("a.txt").exists());
+    let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&f.root), "reason": "x"}));
+    assert!(e && t.contains("not a worktree"), "{t}");
+}
+
+#[test]
+fn clean_worktree_is_removed_when_checks_pass() {
+    if !has_lsof() {
+        return;
+    }
+    let f = fixture("clean");
+    let wt = add_worktree(&f, "wt-clean");
+    let mut c = Client::start(&f.root, true);
+    let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "done"}));
+    assert!(!e, "{t}");
+    assert!(!wt.exists());
+}
+
+// ---- protocol behaviour ----
+
+#[test]
+fn protocol_edge_cases() {
+    let f = fixture("proto");
+    let mut c = Client::start(&f.root, false);
+    assert_eq!(c.request("ping", json!({}))["result"], json!({}));
+    assert_eq!(c.request("nope/nothing", json!({}))["error"]["code"], -32601);
+    let r = c.request("tools/call", json!({"name": "rm_rf", "arguments": {}}));
+    assert_eq!(r["error"]["code"], -32602);
+    c.raw("not json");
+    assert_eq!(c.recv()["error"]["code"], -32700);
+    c.raw("[]");
+    assert_eq!(c.recv()["error"]["code"], -32600);
+    // a notification never gets a reply: the next response must belong to the next request
+    c.notify("notifications/whatever");
+    assert_eq!(c.request("ping", json!({}))["result"], json!({}));
+}
+
+#[test]
+fn unsupported_protocol_version_gets_the_latest_supported() {
+    let f = fixture("ver");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_worktree-explorer-cli"));
+    let mut child = cmd.arg("mcp").arg("--root").arg(&f.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})).unwrap();
+    drop(stdin);
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
+    let _ = child.wait();
+}

@@ -1,0 +1,4 @@
+# Changes to the code that can delete user data, and to the pipeline, need an owner's review.
+* @riogrande100
+/crates/worktree-core/src/actions.rs @riogrande100
+/.github/ @riogrande100

@@ -1,0 +1,40 @@
+# Contributing
+
+Thanks for helping! A few ground rules keep the project safe, because this app can delete branches and worktrees.
+
+## Setup
+
+See the README for prerequisites. Then:
+
+```bash
+npm install
+npm run tauri dev          # run the desktop app
+npm run build              # typecheck + production frontend build
+cargo test --workspace      # Rust unit + safety tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Pull requests
+
+- Keep changes focused and describe the behaviour change, not just the diff.
+- **Anything that mutates a repository must go through `crates/worktree-core/src/actions.rs`**, re-verify safety at execution
+  time, and come with a test in `crates/worktree-core/tests/actions.rs` showing it refuses the unsafe case. No `--force`.
+- The CLI, the MCP server and the app are thin front ends over `crates/worktree-core`. They must not run `git` themselves or
+  add a way around a refusal (no force flags, no acknowledgement parameters for MCP tools). MCP changes need a test in
+  `crates/worktree-cli/tests/mcp.rs` that drives the real binary.
+- Don't commit real repository paths, dumps from `public/mock/`, tokens, or personal data.
+- CI (build, tests, Clippy, CodeQL, audits) must pass. New or changed GitHub Actions must be pinned to a full
+  commit SHA with the version in a trailing comment.
+- At least one review is required before merging to `main`.
+
+## Reporting security issues
+
+Don't use public issues — see [SECURITY.md](SECURITY.md).
+
+## Repository settings
+
+`.github/rulesets/protect-main.json` is the branch ruleset for `main`: no deletion or force pushes, changes go
+through a pull request with resolved review threads, and the CI checks must pass. GitHub applies rulesets to
+private repositories only on a paid plan, so import it (Settings, Rules, Rulesets, New ruleset, Import a
+ruleset) once the repository is public or on a plan that supports it. Repository admins can still merge through a
+pull request. CodeQL and dependency review also start running once the repository is public.

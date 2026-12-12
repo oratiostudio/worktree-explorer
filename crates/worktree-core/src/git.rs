@@ -1,0 +1,1071 @@
+//! Read-only git inspection. Everything shells out to the `git` CLI so results
+//! match exactly what you would see in a terminal. Nothing here mutates a repo
+//! (mutations live in `actions.rs`).
+
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SEP: char = '\u{1f}';
+const DAY: i64 = 86_400;
+const WORKTREE_STALE_DAYS: i64 = 14;
+const BRANCH_STALE_DAYS: i64 = 45;
+const MAX_CHERRY_CHECKS: usize = 80;
+const MAX_REMOTE_BRANCHES: usize = 300;
+
+// ---------------------------------------------------------------- types ----
+
+#[derive(Serialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Dirty {
+    pub staged: u32,
+    pub modified: u32,
+    pub untracked: u32,
+    pub conflicted: u32,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Owner {
+    /// "agent" | "assisted" | "human" | "unknown"
+    pub kind: String,
+    pub hint: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Worktree {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub detached: bool,
+    pub is_main: bool,
+    pub locked: Option<String>,
+    pub prunable: Option<String>,
+    pub missing: bool,
+    pub dirty: Dirty,
+    pub has_upstream: bool,
+    pub upstream_gone: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub unique_vs_default: u32,
+    pub patch_equivalent: bool,
+    pub last_commit_ts: i64,
+    pub last_author: String,
+    pub last_subject: String,
+    pub stale: bool,
+    /// Ignored (untracked-by-rule) files that `git worktree remove` would delete, excluding regenerable build output.
+    pub ignored_files: Vec<String>,
+    /// SAFE | NEEDS COMMIT | NEEDS PUSH | NEEDS MERGE | ABANDONED | CONFLICTED
+    pub status: String,
+    pub reasons: Vec<String>,
+    pub owner: Owner,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Branch {
+    pub name: String,
+    pub sha: String,
+    pub upstream: Option<String>,
+    pub upstream_gone: bool,
+    pub ahead_main: u32,
+    pub behind_main: u32,
+    pub ahead_upstream: u32,
+    pub behind_upstream: u32,
+    pub last_commit_ts: i64,
+    pub author: String,
+    pub subject: String,
+    pub is_default: bool,
+    pub is_current: bool,
+    pub worktree: Option<String>,
+    pub merged: bool,
+    pub patch_equivalent: bool,
+    pub stale: bool,
+    /// default | merged | ahead | diverged | gone | abandoned
+    pub status: String,
+    /// Keep | Delete | Push | Open PR | Rebase | Review | Archive
+    pub action: String,
+    pub rationale: String,
+    pub proof: Vec<String>,
+    pub deletable: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBranch {
+    pub name: String,
+    pub last_commit_ts: i64,
+    pub author: String,
+    pub ahead_main: u32,
+    pub behind_main: u32,
+    pub merged: bool,
+    pub has_local: bool,
+    pub note: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Stash {
+    pub name: String,
+    pub message: String,
+    pub ts: i64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphBranch {
+    pub name: String,
+    pub fork_index: usize,
+    pub older: bool,
+    pub commits: Vec<GraphCommit>,
+    pub ahead: u32,
+    pub has_worktree: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Graph {
+    pub main: Vec<GraphCommit>,
+    pub branches: Vec<GraphBranch>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthItem {
+    pub label: String,
+    pub count: u32,
+    pub penalty: u32,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+    pub score: u32,
+    pub items: Vec<HealthItem>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub path: String,
+    pub name: String,
+    pub default_branch: String,
+    pub base: String,
+    pub remote_url: Option<String>,
+    pub current_branch: Option<String>,
+    pub last_fetch_ts: Option<i64>,
+    pub now: i64,
+    pub worktrees: Vec<Worktree>,
+    pub branches: Vec<Branch>,
+    pub remote_branches: Vec<RemoteBranch>,
+    pub stashes: Vec<Stash>,
+    pub graph: Graph,
+    pub health: Health,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoRef {
+    pub path: String,
+    pub name: String,
+    pub via_worktree: bool,
+}
+
+// -------------------------------------------------------------- helpers ----
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Every git invocation goes through here. Repositories can be untrusted, so
+/// neutralise config that would make git execute repository-controlled code
+/// (fsmonitor, hooks, external protocols) and never prompt for credentials.
+pub(crate) fn command(dir: &str, read_only: bool) -> Command {
+    let hooks = format!("core.hooksPath={}", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    let mut c = Command::new("git");
+    c.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.fsmonitor=false", "-c", &hooks, "-c", "core.pager=cat", "-c", "protocol.ext.allow=never"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    if read_only {
+        c.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    c
+}
+
+pub(crate) struct Output {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a command with a hard timeout so a hung git/network call can't freeze the app.
+pub(crate) fn exec(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run {}: {e}", cmd.get_program().to_string_lossy()))?;
+    let mut so = child.stdout.take().ok_or("no stdout")?;
+    let mut se = child.stderr.take().ok_or("no stderr")?;
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = t_out.join();
+                    let _ = t_err.join();
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok(Output {
+        ok: status.success(),
+        stdout: String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned(),
+    })
+}
+
+fn run(dir: &str, args: &[&str]) -> Result<String, String> {
+    let mut c = command(dir, true);
+    c.args(args);
+    let o = exec(c, Duration::from_secs(60))?;
+    if o.ok { Ok(o.stdout) } else { Err(o.stderr.trim().to_string()) }
+}
+
+/// Mutating git call (used only by actions.rs). Returns combined output.
+pub(crate) fn run_mut(dir: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut c = command(dir, false);
+    c.args(args);
+    let o = exec(c, timeout)?;
+    let text = format!("{}{}", o.stdout, o.stderr).trim().to_string();
+    if o.ok { Ok(text) } else { Err(text) }
+}
+
+/// Canonical, forward-slash path string (strips Windows' `\\?\` prefix) so paths compare equal to git's output.
+pub fn norm_path(p: &Path) -> String {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+}
+
+/// Drop `user:password@` from a remote URL before it reaches the UI.
+fn redact_url(u: &str) -> String {
+    if let Some(i) = u.find("://") {
+        let (scheme, rest) = u.split_at(i + 3);
+        let end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+            return format!("{scheme}{}", &rest[at + 1..]);
+        }
+    }
+    u.to_string()
+}
+
+fn run_ok(dir: &str, args: &[&str]) -> bool {
+    run(dir, args).is_ok()
+}
+
+fn dir_name(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string())
+}
+
+fn parse_track(track: &str) -> (u32, u32, bool) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    let gone = track.contains("gone");
+    for part in track.split(',') {
+        let part = part.trim();
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind, gone)
+}
+
+struct RefRow {
+    full: String,
+    short: String,
+    sha: String,
+    upstream: String,
+    track: String,
+    ts: i64,
+    author: String,
+    subject: String,
+    ahead: u32,
+    behind: u32,
+}
+
+fn list_refs(path: &str, patterns: &[&str], base: &str) -> Result<Vec<RefRow>, String> {
+    let fmt = format!(
+        "--format=%(refname){s}%(refname:lstrip=2){s}%(objectname){s}%(upstream:short){s}%(upstream:track,nobracket){s}%(committerdate:unix){s}%(authorname){s}%(subject){s}%(ahead-behind:{base})",
+        s = SEP,
+        base = base
+    );
+    let mut args: Vec<&str> = vec!["for-each-ref", &fmt, "--sort=-committerdate"];
+    args.extend_from_slice(patterns);
+    let out = run(path, &args).map_err(|e| format!("could not list refs (git 2.41 or newer is required): {e}"))?;
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split(SEP).collect();
+        if f.len() < 9 {
+            return Err("unexpected `git for-each-ref` output (git 2.41 or newer is required)".into());
+        }
+        // A ref named like an option can never be passed safely to other commands.
+        if f[1].starts_with('-') {
+            continue;
+        }
+        let mut ab = f[8].split_whitespace();
+        let (Some(a), Some(b)) = (ab.next().and_then(|v| v.parse().ok()), ab.next().and_then(|v| v.parse().ok())) else {
+            return Err("could not read ahead/behind counts (git 2.41 or newer is required)".into());
+        };
+        rows.push(RefRow {
+            full: f[0].to_string(),
+            short: f[1].to_string(),
+            sha: f[2].to_string(),
+            upstream: f[3].to_string(),
+            track: f[4].to_string(),
+            ts: f[5].parse().unwrap_or(0),
+            author: f[6].to_string(),
+            subject: f[7].to_string(),
+            ahead: a,
+            behind: b,
+        });
+    }
+    Ok(rows)
+}
+
+/// True when every commit unique to `tip` has a patch-equivalent in `base`
+/// (catches rebase-merges and cherry-picks; squash merges are not detected).
+fn cherry_all_applied(path: &str, base: &str, tip: &str) -> bool {
+    // `git cherry` is blind to merge commits (which can carry conflict resolutions),
+    // so a range containing any merge is never accepted as "already applied".
+    let merges = run(path, &["rev-list", "--merges", "--count", &format!("{base}..{tip}")])
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if merges != Some(0) {
+        return false;
+    }
+    match run(path, &["cherry", base, tip]) {
+        Ok(out) => {
+            let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+            !lines.is_empty() && lines.iter().all(|l| l.starts_with('-'))
+        }
+        Err(_) => false,
+    }
+}
+
+fn detect_default(path: &str) -> Result<(String, String), String> {
+    let from_remote = run(path, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .map(|s| { let t = s.trim(); t.strip_prefix("origin/").unwrap_or(t).to_string() })
+        .filter(|s| !s.is_empty());
+    let default = from_remote
+        .or_else(|| {
+            ["main", "master", "trunk", "develop"].iter().find_map(|b| {
+                let r = format!("refs/heads/{b}");
+                run_ok(path, &["rev-parse", "--verify", "-q", &r]).then(|| b.to_string())
+            })
+        })
+        .ok_or_else(|| "could not determine the default branch".to_string())?;
+    let remote_ref = format!("refs/remotes/origin/{default}");
+    let base = if run_ok(path, &["rev-parse", "--verify", "-q", &remote_ref]) {
+        format!("origin/{default}")
+    } else {
+        default.clone()
+    };
+    Ok((default, base))
+}
+
+// ------------------------------------------------------------ worktrees ----
+
+struct RawWt {
+    path: String,
+    head: String,
+    branch: Option<String>,
+    detached: bool,
+    bare: bool,
+    locked: Option<String>,
+    prunable: Option<String>,
+}
+
+fn parse_worktrees(out: &str) -> Vec<RawWt> {
+    let mut v = Vec::new();
+    for block in out.split("\n\n") {
+        let mut w = RawWt {
+            path: String::new(),
+            head: String::new(),
+            branch: None,
+            detached: false,
+            bare: false,
+            locked: None,
+            prunable: None,
+        };
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                w.path = p.to_string();
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                w.head = h.to_string();
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if line == "detached" {
+                w.detached = true;
+            } else if line == "bare" {
+                w.bare = true;
+            } else if line == "locked" {
+                w.locked = Some("locked".into());
+            } else if let Some(r) = line.strip_prefix("locked ") {
+                w.locked = Some(r.to_string());
+            } else if line == "prunable" {
+                w.prunable = Some("prunable".into());
+            } else if let Some(r) = line.strip_prefix("prunable ") {
+                w.prunable = Some(r.to_string());
+            }
+        }
+        if !w.path.is_empty() {
+            v.push(w);
+        }
+    }
+    v
+}
+
+struct StatusInfo {
+    dirty: Dirty,
+    upstream: bool,
+    upstream_gone: bool,
+    ahead: u32,
+    behind: u32,
+}
+
+fn worktree_status(path: &str) -> StatusInfo {
+    let mut s = StatusInfo { dirty: Dirty::default(), upstream: false, upstream_gone: false, ahead: 0, behind: 0 };
+    let out = run(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).unwrap_or_default();
+    let (mut upstream_set, mut ab_seen) = (false, false);
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            upstream_set = !rest.trim().is_empty();
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            ab_seen = true;
+            for tok in rest.split_whitespace() {
+                if let Some(n) = tok.strip_prefix('+') {
+                    s.ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = tok.strip_prefix('-') {
+                    s.behind = n.parse().unwrap_or(0);
+                }
+            }
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            let xy: Vec<char> = line.chars().skip(2).take(2).collect();
+            if xy.len() == 2 {
+                if xy[0] != '.' {
+                    s.dirty.staged += 1;
+                }
+                if xy[1] != '.' {
+                    s.dirty.modified += 1;
+                }
+            }
+        } else if line.starts_with("u ") {
+            s.dirty.conflicted += 1;
+        } else if line.starts_with("? ") {
+            s.dirty.untracked += 1;
+        }
+    }
+    // An upstream is configured but git reports no ahead/behind: the remote branch is gone.
+    s.upstream = upstream_set && ab_seen;
+    s.upstream_gone = upstream_set && !ab_seen;
+    s
+}
+
+const REGENERABLE_ANYWHERE: &[&str] = &["node_modules", "__pycache__", ".DS_Store"];
+const REGENERABLE_TOP: &[&str] = &[
+    "target", "dist", "build", "out", ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache", ".venv", "venv",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage", ".gradle", "Pods", "DerivedData", ".vite", ".svelte-kit", ".angular",
+];
+
+/// Ignored files in a worktree that are NOT obviously regenerable build output. `git worktree remove`
+/// deletes ignored files without complaint, so `.env`, local databases and similar must block removal.
+pub fn ignored_files(path: &str) -> Vec<String> {
+    let out = match run(path, &["status", "--porcelain=v1", "-z", "--ignored=matching"]) {
+        Ok(o) => o,
+        Err(_) => return vec!["(could not inspect ignored files)".to_string()],
+    };
+    let mut v = Vec::new();
+    for e in out.split('\0') {
+        if let Some(p) = e.strip_prefix("!! ") {
+            let p = p.trim_end_matches('/');
+            let top = p.split('/').next().unwrap_or(p);
+            let regen = p.split('/').any(|c| REGENERABLE_ANYWHERE.contains(&c))
+                || REGENERABLE_TOP.contains(&top)
+                || p.ends_with(".pyc");
+            if !regen {
+                v.push(p.to_string());
+            }
+        }
+    }
+    v.truncate(12);
+    v
+}
+
+fn owner_of(path: &str, branch: Option<&str>, is_main: bool, author: &str, trailers: &str) -> Owner {
+    let p = path.to_lowercase();
+    let b = branch.unwrap_or("").to_lowercase();
+    let t = trailers.to_lowercase();
+    let agent = |hint: &str| Owner { kind: "agent".into(), hint: hint.into() };
+    if p.contains("/.claude/") {
+        return agent("Claude Code worktree (path)");
+    }
+    if p.contains("copilot-worktrees") || b.starts_with("copilot/") {
+        return agent("GitHub Copilot");
+    }
+    if p.contains("/.codex/") || b.starts_with("codex/") {
+        return agent("Codex");
+    }
+    if b.starts_with("claude/") || b.starts_with("worktree-") {
+        return agent("Claude Code (branch name)");
+    }
+    if t.contains("claude") || t.contains("anthropic") {
+        return Owner { kind: "assisted".into(), hint: "Claude co-author on recent commits".into() };
+    }
+    if t.contains("copilot") {
+        return Owner { kind: "assisted".into(), hint: "Copilot co-author on recent commits".into() };
+    }
+    if is_main {
+        return Owner { kind: "human".into(), hint: "main checkout".into() };
+    }
+    if author.is_empty() {
+        Owner { kind: "unknown".into(), hint: "no commits".into() }
+    } else {
+        Owner { kind: "human".into(), hint: format!("last commit by {author}") }
+    }
+}
+
+// ------------------------------------------------------------- snapshot ----
+
+pub fn snapshot(path: &str) -> Result<Snapshot, String> {
+    let now = now();
+    let (default_branch, base) = detect_default(path)?;
+
+    let common = run(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let last_fetch_ts = std::fs::metadata(Path::new(&common).join("FETCH_HEAD"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let remote_url = run(path, &["remote", "get-url", "origin"]).ok().map(|s| redact_url(s.trim()));
+
+    // --- refs
+    let local = list_refs(path, &["refs/heads"], &base)?;
+    let remote: Vec<RefRow> = list_refs(path, &["refs/remotes/origin"], &base)?
+        .into_iter()
+        .filter(|r| r.full != "refs/remotes/origin/HEAD")
+        .collect();
+
+    // --- worktrees (raw)
+    let all_wts = parse_worktrees(&run(path, &["worktree", "list", "--porcelain"])?);
+    // In a bare repo the first entry is the bare repository itself: there is no main checkout.
+    let has_main_checkout = all_wts.first().map(|w| !w.bare).unwrap_or(false);
+    let raw_wts: Vec<RawWt> = all_wts.into_iter().filter(|w| !w.bare).collect();
+    let mut wt_by_branch: HashMap<String, String> = HashMap::new();
+    for w in &raw_wts {
+        if let Some(b) = &w.branch {
+            wt_by_branch.insert(b.clone(), w.path.clone());
+        }
+    }
+    let current_branch = if has_main_checkout { raw_wts.first().and_then(|w| w.branch.clone()) } else { None };
+    let local_by_name: HashMap<&str, &RefRow> = local.iter().map(|r| (r.short.as_str(), r)).collect();
+
+    // --- worktrees (enriched)
+    let mut worktrees: Vec<Worktree> = Vec::new();
+    for (i, w) in raw_wts.iter().enumerate() {
+        let is_main = i == 0 && has_main_checkout;
+        let missing = !Path::new(&w.path).exists();
+        let st = if missing {
+            StatusInfo { dirty: Dirty::default(), upstream: false, upstream_gone: false, ahead: 0, behind: 0 }
+        } else {
+            worktree_status(&w.path)
+        };
+        let head = if w.head.is_empty() { "HEAD".to_string() } else { w.head.clone() };
+
+        let info = run(path, &["log", "-1", &format!("--format=%ct{s}%an{s}%s", s = SEP), &head]).unwrap_or_default();
+        let f: Vec<&str> = info.trim_end().split(SEP).collect();
+        let last_ts: i64 = f.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let last_author = f.get(1).unwrap_or(&"").to_string();
+        let last_subject = f.get(2).unwrap_or(&"").to_string();
+        let trailers = run(
+            path,
+            &["log", "-n", "8", "--format=%(trailers:key=Co-Authored-By,valueonly,separator=;)", &head],
+        )
+        .unwrap_or_default();
+
+        let unique: u32 = run(path, &["rev-list", "--count", &format!("{base}..{head}")])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let patch_eq = unique > 0 && cherry_all_applied(path, &base, &head);
+        let stale = last_ts > 0 && now - last_ts > WORKTREE_STALE_DAYS * DAY;
+
+        let mut wt = Worktree {
+            path: w.path.clone(),
+            name: dir_name(&w.path),
+            branch: w.branch.clone(),
+            head: head.chars().take(8).collect(),
+            detached: w.detached,
+            is_main,
+            locked: w.locked.clone(),
+            prunable: w.prunable.clone(),
+            missing,
+            dirty: st.dirty,
+            has_upstream: st.upstream,
+            upstream_gone: st.upstream_gone,
+            ahead: st.ahead,
+            behind: st.behind,
+            unique_vs_default: unique,
+            patch_equivalent: patch_eq,
+            last_commit_ts: last_ts,
+            last_author: last_author.clone(),
+            last_subject,
+            stale,
+            ignored_files: Vec::new(),
+            status: String::new(),
+            reasons: Vec::new(),
+            owner: owner_of(&w.path, w.branch.as_deref(), is_main, &last_author, &trailers),
+        };
+        classify_worktree(&mut wt, &base);
+        if !wt.is_main && !wt.missing && (wt.status == "SAFE" || wt.status == "ABANDONED") {
+            wt.ignored_files = ignored_files(&wt.path);
+        }
+        worktrees.push(wt);
+    }
+
+    // --- local branches
+    let mut cherry_budget = MAX_CHERRY_CHECKS;
+    let mut branches: Vec<Branch> = Vec::new();
+    for r in &local {
+        let (ahead_up, behind_up, gone) = parse_track(&r.track);
+        let is_default = r.short == default_branch;
+        let merged = r.ahead == 0 && !is_default;
+        let patch_eq = if r.ahead > 0 && !is_default && cherry_budget > 0 {
+            cherry_budget -= 1;
+            cherry_all_applied(path, &base, &format!("refs/heads/{}", r.short))
+        } else {
+            false
+        };
+        let stale = r.ts > 0 && now - r.ts > BRANCH_STALE_DAYS * DAY;
+        let wt = wt_by_branch.get(&r.short).cloned();
+        let upstream = if r.upstream.is_empty() { None } else { Some(r.upstream.clone()) };
+        let backed_up = upstream.is_some() && !gone && ahead_up == 0;
+
+        let mut proof = Vec::new();
+        if merged {
+            proof.push(format!("every commit is an ancestor of {base}"));
+        }
+        if patch_eq {
+            proof.push(format!("all commits are patch-equivalent to commits in {base}"));
+        }
+        if backed_up {
+            proof.push(format!("pushed: in sync with {}", upstream.clone().unwrap_or_default()));
+        }
+
+        let (status, action, rationale) = if is_default {
+            ("default", "Keep", "default branch".to_string())
+        } else if wt.is_some() {
+            let st = if merged || patch_eq { "merged" } else if gone { "gone" } else if r.behind > 0 && r.ahead > 0 { "diverged" } else { "ahead" };
+            (st, "Keep", format!("checked out in a worktree ({})", dir_name(wt.as_deref().unwrap_or(""))))
+        } else if merged {
+            ("merged", "Delete", format!("fully merged into {base}"))
+        } else if patch_eq {
+            ("merged", "Delete", format!("content already in {base} (rebased or cherry-picked)"))
+        } else if gone {
+            ("gone", "Review", "upstream was deleted — probably squash-merged; verify the PR before deleting".to_string())
+        } else if stale {
+            ("abandoned", "Archive", format!("{} unique commits, no activity for {}+ days", r.ahead, BRANCH_STALE_DAYS))
+        } else if r.behind > 0 {
+            ("diverged", "Rebase", format!("{} ahead / {} behind {base}", r.ahead, r.behind))
+        } else if upstream.is_none() || ahead_up > 0 {
+            ("ahead", "Push", format!("{} commit(s) exist only on this machine", if upstream.is_none() { r.ahead } else { ahead_up }))
+        } else {
+            ("ahead", "Open PR", format!("{} unique commit(s), pushed, not yet merged", r.ahead))
+        };
+
+        let deletable = !is_default
+            && Some(&r.short) != current_branch.as_ref()
+            && wt.is_none()
+            && (merged || patch_eq || backed_up);
+
+        branches.push(Branch {
+            name: r.short.clone(),
+            sha: r.sha.chars().take(8).collect(),
+            upstream,
+            upstream_gone: gone,
+            ahead_main: r.ahead,
+            behind_main: r.behind,
+            ahead_upstream: ahead_up,
+            behind_upstream: behind_up,
+            last_commit_ts: r.ts,
+            author: r.author.clone(),
+            subject: r.subject.clone(),
+            is_default,
+            is_current: Some(&r.short) == current_branch.as_ref(),
+            worktree: wt,
+            merged,
+            patch_equivalent: patch_eq,
+            stale,
+            status: status.into(),
+            action: action.into(),
+            rationale,
+            proof,
+            deletable,
+        });
+    }
+
+    // --- remote branches (multi-machine signal)
+    let mut remote_branches: Vec<RemoteBranch> = Vec::new();
+    for r in remote.iter().take(MAX_REMOTE_BRANCHES) {
+        let name = r.short.strip_prefix("origin/").unwrap_or(&r.short).to_string();
+        if name == default_branch {
+            continue;
+        }
+        let has_local = local_by_name.contains_key(name.as_str());
+        let merged = r.ahead == 0;
+        let note = if merged {
+            "merged — remote branch can be deleted".to_string()
+        } else if !has_local {
+            "exists only on the remote (another machine or never checked out here)".to_string()
+        } else {
+            String::new()
+        };
+        remote_branches.push(RemoteBranch {
+            name,
+            last_commit_ts: r.ts,
+            author: r.author.clone(),
+            ahead_main: r.ahead,
+            behind_main: r.behind,
+            merged,
+            has_local,
+            note,
+        });
+    }
+
+    // --- stashes
+    let stashes: Vec<Stash> = run(path, &["stash", "list", &format!("--format=%gd{s}%gs{s}%ct", s = SEP)])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(SEP).collect();
+            (f.len() >= 3).then(|| Stash { name: f[0].into(), message: f[1].into(), ts: f[2].parse().unwrap_or(0) })
+        })
+        .collect();
+
+    let graph = build_graph(path, &base, &branches);
+    let health = compute_health(&worktrees, &branches, &stashes, &remote_branches);
+
+    Ok(Snapshot {
+        path: path.to_string(),
+        name: dir_name(path),
+        default_branch,
+        base,
+        remote_url,
+        current_branch,
+        last_fetch_ts,
+        now,
+        worktrees,
+        branches,
+        remote_branches,
+        stashes,
+        graph,
+        health,
+    })
+}
+
+fn classify_worktree(w: &mut Worktree, base: &str) {
+    let d = &w.dirty;
+    let dirty_total = d.staged + d.modified + d.untracked;
+    let mut reasons: Vec<String> = Vec::new();
+
+    let status = if d.conflicted > 0 {
+        reasons.push(format!("{} conflicted file(s)", d.conflicted));
+        "CONFLICTED"
+    } else if dirty_total > 0 {
+        let mut parts = Vec::new();
+        if d.staged > 0 { parts.push(format!("{} staged", d.staged)); }
+        if d.modified > 0 { parts.push(format!("{} modified", d.modified)); }
+        if d.untracked > 0 { parts.push(format!("{} untracked", d.untracked)); }
+        reasons.push(parts.join(", "));
+        "NEEDS COMMIT"
+    } else if w.detached && w.unique_vs_default > 0 && !w.patch_equivalent {
+        reasons.push(format!("detached HEAD with {} commit(s) not in {base} — create a branch to keep them", w.unique_vs_default));
+        "NEEDS PUSH"
+    } else if !w.detached && w.ahead > 0 {
+        reasons.push(format!("{} commit(s) not pushed", w.ahead));
+        "NEEDS PUSH"
+    } else if !w.detached && w.upstream_gone && w.unique_vs_default > 0 && !w.patch_equivalent {
+        reasons.push(format!("upstream branch was deleted and {} commit(s) are not in {base} — verify they were merged (squash?) before discarding", w.unique_vs_default));
+        "NEEDS MERGE"
+    } else if !w.detached && !w.has_upstream && w.unique_vs_default > 0 && !w.patch_equivalent {
+        reasons.push(format!("branch has no upstream and {} commit(s) not in {base}", w.unique_vs_default));
+        "NEEDS PUSH"
+    } else if w.unique_vs_default > 0 && !w.patch_equivalent {
+        reasons.push(format!("{} commit(s) pushed but not merged into {base}", w.unique_vs_default));
+        "NEEDS MERGE"
+    } else if !w.is_main && (w.missing || w.prunable.is_some()) {
+        reasons.push("directory is missing — `git worktree prune` will clear it".into());
+        "ABANDONED"
+    } else if !w.is_main && w.stale {
+        reasons.push(format!("clean, no commits for {}+ days", WORKTREE_STALE_DAYS));
+        "ABANDONED"
+    } else {
+        if !w.is_main && w.unique_vs_default == 0 {
+            reasons.push(format!("nothing unique — already in {base}"));
+        } else if w.patch_equivalent {
+            reasons.push(format!("content already in {base}"));
+        } else {
+            reasons.push("clean".into());
+        }
+        "SAFE"
+    };
+
+    if w.behind > 0 && w.is_main {
+        reasons.push(format!("{} behind upstream", w.behind));
+    }
+    if let Some(l) = &w.locked {
+        reasons.push(format!("locked: {l}"));
+    }
+    w.status = status.to_string();
+    w.reasons = reasons;
+}
+
+// ---------------------------------------------------------------- graph ----
+
+fn build_graph(path: &str, base: &str, branches: &[Branch]) -> Graph {
+    let log = run(
+        path,
+        &["log", "--first-parent", "-n", "14", &format!("--format=%H{s}%h{s}%s", s = SEP), base],
+    )
+    .unwrap_or_default();
+    let mut full: Vec<String> = Vec::new();
+    let mut main: Vec<GraphCommit> = Vec::new();
+    for l in log.lines() {
+        let f: Vec<&str> = l.split(SEP).collect();
+        if f.len() >= 3 {
+            full.push(f[0].to_string());
+            main.push(GraphCommit { sha: f[1].to_string(), subject: f[2].to_string() });
+        }
+    }
+    full.reverse();
+    main.reverse();
+
+    let mut gb: Vec<GraphBranch> = Vec::new();
+    let wanted: Vec<&Branch> = branches
+        .iter()
+        .filter(|b| !b.is_default && b.ahead_main > 0 && !b.merged && !b.patch_equivalent)
+        .take(12)
+        .collect();
+    for b in wanted {
+        let tip = format!("refs/heads/{}", b.name);
+        let fork = run(path, &["merge-base", base, &tip]).unwrap_or_default().trim().to_string();
+        let (fork_index, older) = match full.iter().position(|s| *s == fork) {
+            Some(i) => (i, false),
+            None => (0, true),
+        };
+        let range = format!("{base}..{tip}");
+        let log = run(path, &["log", "-n", "3", &format!("--format=%h{s}%s", s = SEP), &range]).unwrap_or_default();
+        let mut commits: Vec<GraphCommit> = log
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(SEP).collect();
+                (f.len() >= 2).then(|| GraphCommit { sha: f[0].into(), subject: f[1].into() })
+            })
+            .collect();
+        commits.reverse();
+        gb.push(GraphBranch {
+            name: b.name.clone(),
+            fork_index,
+            older,
+            commits,
+            ahead: b.ahead_main,
+            has_worktree: b.worktree.is_some(),
+        });
+    }
+    Graph { main, branches: gb }
+}
+
+// --------------------------------------------------------------- health ----
+
+fn compute_health(wts: &[Worktree], branches: &[Branch], stashes: &[Stash], remotes: &[RemoteBranch]) -> Health {
+    let count = |s: &str| wts.iter().filter(|w| w.status == s).count() as u32;
+    let mut items: Vec<HealthItem> = Vec::new();
+    let mut add = |label: &str, count: u32, each: u32, cap: u32| {
+        if count > 0 {
+            items.push(HealthItem { label: label.into(), count, penalty: (count * each).min(cap) });
+        }
+    };
+    add("Conflicted worktrees", count("CONFLICTED"), 15, 30);
+    add("Worktrees with uncommitted work", count("NEEDS COMMIT"), 8, 24);
+    add("Worktrees with unpushed commits", count("NEEDS PUSH"), 8, 24);
+    add("Worktrees awaiting merge", count("NEEDS MERGE"), 3, 12);
+    add("Abandoned worktrees", count("ABANDONED"), 4, 16);
+    add(
+        "Merged branches still around",
+        branches.iter().filter(|b| b.action == "Delete").count() as u32,
+        1,
+        12,
+    );
+    add(
+        "Branches needing review",
+        branches.iter().filter(|b| b.action == "Archive" || b.action == "Review").count() as u32,
+        2,
+        10,
+    );
+    add("Stashes", stashes.len() as u32, 1, 5);
+    add("Merged remote branches not deleted", remotes.iter().filter(|r| r.merged).count() as u32, 1, 8);
+    let penalty: u32 = items.iter().map(|i| i.penalty).sum();
+    Health { score: 100u32.saturating_sub(penalty), items }
+}
+
+// ------------------------------------------------------------ discovery ----
+
+fn walk(dir: &Path, depth: u32, max: u32, repos: &mut Vec<PathBuf>, worktrees: &mut Vec<PathBuf>) {
+    let dotgit = dir.join(".git");
+    // A symlinked `.git` is neither: following it would register someone else's repository.
+    let kind = std::fs::symlink_metadata(&dotgit).map(|m| m.file_type());
+    if kind.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
+        repos.push(dir.to_path_buf());
+        return;
+    }
+    if kind.as_ref().map(|t| t.is_file()).unwrap_or(false) {
+        worktrees.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= max {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" || name == "target" || name == "Library" {
+            continue;
+        }
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            walk(&e.path(), depth + 1, max, repos, worktrees);
+        }
+    }
+}
+
+pub fn discover(root: &str) -> Result<Vec<RepoRef>, String> {
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return Err(format!("{root} is not a directory"));
+    }
+    let mut repos = Vec::new();
+    let mut wts = Vec::new();
+    walk(root_path, 0, 3, &mut repos, &mut wts);
+
+    let canon = |p: &Path| PathBuf::from(norm_path(p));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<RepoRef> = Vec::new();
+    for r in repos {
+        let c = canon(&r);
+        if seen.insert(c.clone()) {
+            out.push(RepoRef { path: c.to_string_lossy().into(), name: dir_name(&c.to_string_lossy()), via_worktree: false });
+        }
+    }
+    // Linked worktrees whose main repo lives outside the scanned root still
+    // surface their repo — those are exactly the strays worth finding.
+    for w in wts {
+        let Ok(common) = run(&w.to_string_lossy(), &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { continue };
+        let common = PathBuf::from(common.trim());
+        if common.file_name().map(|n| n == ".git").unwrap_or(false) {
+            if let Some(parent) = common.parent() {
+                let c = canon(parent);
+                if c.is_dir() && seen.insert(c.clone()) {
+                    out.push(RepoRef { path: c.to_string_lossy().into(), name: dir_name(&c.to_string_lossy()), via_worktree: true });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|r| r.name.to_lowercase());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_track_states() {
+        assert_eq!(parse_track("ahead 2, behind 3"), (2, 3, false));
+        assert_eq!(parse_track("ahead 1"), (1, 0, false));
+        assert_eq!(parse_track("gone"), (0, 0, true));
+        assert_eq!(parse_track(""), (0, 0, false));
+    }
+
+    #[test]
+    fn parses_worktree_list() {
+        let out = "worktree /r\nHEAD aaaa\nbranch refs/heads/main\n\n\
+                   worktree /r/wt\nHEAD bbbb\ndetached\nlocked in use\n\n\
+                   worktree /r/gone\nHEAD cccc\nbranch refs/heads/refs/heads/odd\nprunable gitdir file points to non-existent location\n";
+        let w = parse_worktrees(out);
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[0].branch.as_deref(), Some("main"));
+        assert!(w[1].detached && w[1].locked.as_deref() == Some("in use"));
+        assert_eq!(w[2].branch.as_deref(), Some("refs/heads/odd"), "prefix must be stripped once, not repeatedly");
+        assert!(w[2].prunable.is_some());
+        assert!(parse_worktrees("worktree /bare\nbare\n").first().map(|w| w.bare).unwrap());
+    }
+
+    #[test]
+    fn redacts_credentials_in_urls() {
+        assert_eq!(redact_url("https://user:tok@github.com/o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(redact_url("https://github.com/o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(redact_url("git@github.com:o/r.git"), "git@github.com:o/r.git");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_times_out_instead_of_hanging() {
+        let mut c = Command::new("sleep");
+        c.arg("5");
+        let t = Instant::now();
+        let r = exec(c, Duration::from_millis(200));
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(3));
+    }
+}

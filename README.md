@@ -1,0 +1,229 @@
+# Worktree Explorer
+
+A desktop app (Tauri 2 · Rust · React · Vite · Mermaid) that shows the state of your git repositories,
+**worktrees** and **branches** at a glance — and helps you clean up the leftovers safely.
+
+It is built for the situation where you move between machines, or run coding agents that create
+worktrees, and end up with a pile of stale worktrees and merged branches nobody pruned.
+
+## Screenshots
+
+Taken against a small throwaway demo repository, so every state is on screen at once: a live program in a
+worktree, uncommitted and unpushed work, an abandoned worktree whose folder is gone, one holding an ignored
+`.env` file that blocks removal, and safe items. Paths shown are anonymized.
+
+![Overview of all repositories](docs/screenshots/overview.png)
+
+**Worktrees**: status, the reason, who is working in each, and which programs are live right now.
+
+![Worktrees table](docs/screenshots/worktrees.png)
+
+**Cleanup**: what is safe to remove, what must be protected first, and what is blocked and why. The equivalent
+shell commands are shown, and nothing runs until you confirm.
+
+![Cleanup tab](docs/screenshots/cleanup.png)
+
+**Topology** and **History**: how worktrees, branches and the remote relate.
+
+![Topology diagram](docs/screenshots/topology.png)
+![History diagram](docs/screenshots/history.png)
+
+## Features
+
+- **Worktree health** — each worktree is classified `SAFE`, `NEEDS COMMIT`, `NEEDS PUSH`, `NEEDS MERGE`,
+  `ABANDONED` or `CONFLICTED`, with the reason.
+- **Who is working in it** — owner is inferred from worktree path, branch name and `Co-Authored-By` trailers
+  (agent / agent-assisted / human), and a **live** indicator shows which programs (coding agents, editors,
+  terminals) have a worktree as their working directory *right now*.
+- **Branches** — merged / ahead / diverged / gone / abandoned, ahead-behind counts, upstream state, a
+  recommended action and the proof behind it.
+- **Multi-machine signal** — remote-only branches and unpushed local work stand out.
+- **Cleanup** — select safe items and remove them. Every action is re-verified at execution time and
+  restore commands are shown afterwards.
+- **Topology** and **History** views drawn with Mermaid; **light / dark / dimmed / system** themes using
+  GitHub's Primer design tokens, and diagrams re-theme live.
+
+## Safety model
+
+Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:
+
+- re-reads the repo and re-proves safety at the moment of the action (never trusts the UI's earlier view);
+- never uses `--force`, never deletes remote branches, never touches the main checkout or default branch;
+- refuses worktrees with uncommitted changes, unpushed or unmerged commits, a lock, or a running process inside;
+- uses `git branch -d` for merged branches, and `-D` only when every commit has a patch-equivalent in the default
+  branch (rebase-merges and cherry-picks);
+- returns an undo command (`git worktree add …` / `git branch <name> <sha>`) for everything it removes.
+
+Squash merges cannot be proven from history alone, so those branches are shown as *Review* rather than *Delete*.
+
+## Install
+
+Download the installer for your OS from the [Releases](../../releases) page (macOS `.dmg`, Windows `.msi`/`.exe`,
+Linux `.deb` / `.rpm` / `.AppImage`), or build it yourself below.
+
+The command-line tool and MCP server ship separately as `worktree-explorer-cli-<version>-<platform>` archives
+(macOS arm64/x86_64, Linux x86_64, Windows x86_64) with `.sha256` checksums. Unzip it, put the binary on your `PATH`,
+and see [Command line](#command-line) and [Use it from an AI app](#use-it-from-an-ai-app-mcp). Verify a download with
+`shasum -a 256 -c <archive>.sha256` (macOS/Linux) or `Get-FileHash` (Windows).
+
+> **Builds are not code-signed yet.** On macOS, right-click the app → *Open* the first time (or
+> `xattr -dr com.apple.quarantine "/Applications/Worktree Explorer.app"`). On Windows, SmartScreen shows
+> "unknown publisher" → *More info* → *Run anyway*.
+
+**Runtime requirement on every OS:** `git` (2.41 or newer) available on your `PATH`.
+
+## Build from source
+
+You need **Node.js 20+**, **Rust (stable)** via [rustup](https://rustup.rs), `git`, and the platform packages below.
+
+| OS | Extra prerequisites |
+|----|---------------------|
+| **macOS** | Xcode Command Line Tools: `xcode-select --install` |
+| **Windows 10/11** | [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) ("Desktop development with C++"), the **MSVC** Rust toolchain (`rustup default stable-msvc`), and WebView2 (already installed on Windows 11) |
+| **Linux (Debian/Ubuntu)** | `sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev` |
+| **Linux (Fedora)** | `sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file libxdo-devel libappindicator-gtk3-devel librsvg2-devel && sudo dnf group install "c-development"` |
+| **Linux (Arch)** | `sudo pacman -S webkit2gtk-4.1 base-devel curl wget file openssl xdotool libayatana-appindicator librsvg` |
+
+Then, on the OS you are building for (Tauri does not cross-compile desktop bundles):
+
+```bash
+npm install
+npm run tauri dev       # run the app in development
+npm run tauri build     # production installer for the current OS
+```
+
+Installers land in `target/release/bundle/`:
+
+| OS | Output |
+|----|--------|
+| macOS | `dmg/*.dmg`, `macos/Worktree Explorer.app` |
+| Windows | `msi/*.msi`, `nsis/*-setup.exe` |
+| Linux | `deb/*.deb`, `rpm/*.rpm`, `appimage/*.AppImage` |
+
+macOS universal binary (Apple Silicon + Intel):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run tauri build -- --target universal-apple-darwin
+```
+
+### Releases (maintainers)
+
+Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds macOS (universal), Windows and
+Linux installers on GitHub-hosted runners and attaches them to a **draft** release for review.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+### Tests and checks
+
+```bash
+npm run build                                            # typecheck + frontend build
+cargo test --workspace                                   # unit + safety tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### Browser-only development
+
+`npm run dev` serves the UI without the Rust backend, reading JSON dumps from `public/mock/` (git-ignored):
+
+```bash
+cargo run -q -p worktree-core --example dump -- ~/GitHub public/mock
+```
+
+Cleanup actions are disabled in this mode.
+
+## Command line
+
+A CLI shares the same core, and therefore the same safety checks, as the app:
+
+```bash
+cargo run -q -p worktree-cli -- scan --root ~/code          # list repos
+cargo run -q -p worktree-cli -- snapshot <repo> [--json]    # worktrees, branches, health
+cargo run -q -p worktree-cli -- processes <repo> [--json]   # live processes in worktrees (macOS/Linux)
+cargo run -q -p worktree-cli -- remove-worktree <repo> <path> [--yes]
+cargo run -q -p worktree-cli -- delete-branch <repo> <branch> [--yes]
+cargo run -q -p worktree-cli -- prune <repo> [--yes]
+cargo run -q -p worktree-cli -- fetch <repo>
+```
+
+Changing commands ask you to type `yes` (without a terminal they refuse unless you pass `--yes`) and
+refuse the same unsafe cases as the app; there is no force option. Exit codes: 0 ok, 1 failure or
+refusal, 2 usage error. Fetching from a remote that is a local folder is refused by the hardened git
+environment.
+
+## Use it from an AI app (MCP)
+
+`worktree-explorer-cli mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so any MCP-capable
+app (Claude Desktop, Claude Code, and others) can inspect your repos. It is **read-only by default**.
+
+```bash
+cargo build --release -p worktree-cli      # binary: target/release/worktree-explorer-cli
+```
+
+Claude Code:
+
+```bash
+claude mcp add worktree-explorer -- /absolute/path/to/worktree-explorer-cli mcp --root ~/code
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "worktree-explorer": {
+      "command": "/absolute/path/to/worktree-explorer-cli",
+      "args": ["mcp", "--root", "/absolute/path/to/your/code"]
+    }
+  }
+}
+```
+
+| Tool | Needs `--allow-writes` | What it does |
+| --- | --- | --- |
+| `list_repos`, `repo_snapshot`, `active_processes` | no | Inspect repos, worktrees, branches, safety status and live processes |
+| `remove_worktree`, `delete_branch`, `prune_worktrees` | yes | Guarded cleanup; each needs a `reason`, which is written to the server's stderr log |
+
+Rules that hold however the server is started:
+- Only repos found under the `--root` folders (default `~/GitHub`) can be named; anything else is rejected. A repo reached only through a linked worktree or a symlinked `.git` does not count, and the check is repeated on every call.
+- There is deliberately no fetch tool: `git fetch` runs helpers named in a repo's own config, so it stays a CLI command.
+- Writes go through the same checks as the app and the CLI. There is no force option, and the "no process check" acknowledgement
+  is not reachable, so without `lsof` worktree removal is refused.
+- Repo content (branch names, commit messages) reaches the model, so treat it as untrusted. Refusals come from the code, not the model.
+- Destructive tools carry `destructiveHint`, so clients that confirm tool calls will ask you first. Keep that on; enable
+  `--allow-writes` only for sessions where you want cleanup.
+
+## Claude pane (optional)
+
+[`integrations/claude-mod`](integrations/claude-mod) is a Claude mod that opens a read-only pane beside the chat (type `/worktrees`)
+listing repos, worktrees, branches, safety status and live agents. It bundles the MCP server above, which stays read-only.
+Optional cleanup buttons (off by default) confirm first and run the CLI's safety checks. It needs the CLI installed; see its
+README. It is early: diagrams stay in the desktop app.
+
+## Platform support
+
+| | macOS | Linux | Windows |
+|-|-------|-------|---------|
+| Repo / worktree / branch analysis | ✅ | ✅ | ✅ (best effort) |
+| Cleanup actions | ✅ | ✅ | ✅ (best effort) |
+| Live "active now" detection (`lsof`) | ✅ | ✅ | ❌ not available — worktrees show as idle |
+
+Windows is built and tested in CI but has had the least hands-on use; please report issues.
+
+## Quality and security
+
+CI runs on every push and pull request: typecheck, build, Rust tests and Clippy on Ubuntu, macOS and Windows,
+`npm audit` and `cargo audit`, **CodeQL** (JavaScript/TypeScript, Rust, GitHub Actions) and dependency review.
+See [SECURITY.md](SECURITY.md) to report a vulnerability and [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
+
+## License
+
+[MIT](LICENSE)
+
+## Notes
+
+- Results compare against `origin/<default branch>`; run **Fetch** first (the app warns when refs are stale).
+- Live detection uses `lsof` and `ps` and only sees your own processes (macOS/Linux).
+- `@github/mini-throttle` is pinned to 2.1.1 via `overrides` because 2.2.0 was published without its `dist` folder.
