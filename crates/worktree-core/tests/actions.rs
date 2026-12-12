@@ -52,6 +52,10 @@ fn repo_str(f: &Fixture) -> &str {
 
 #[test]
 fn removes_clean_merged_worktree_and_branch() {
+    if !worktree_core::proc::available() {
+        eprintln!("skipped: worktree removal is refused without `lsof` (Windows)");
+        return;
+    }
     let f = fixture("merged");
     let wt = f.root.join("wt-merged");
     g(&f.repo, &["worktree", "add", "-q", "-b", "feat/merged", wt.to_str().unwrap()]);
@@ -140,6 +144,10 @@ fn prunes_missing_worktree_directory() {
 
 #[test]
 fn ignored_files_block_removal_but_build_output_does_not() {
+    if !worktree_core::proc::available() {
+        eprintln!("skipped: worktree removal is refused without `lsof` (Windows)");
+        return;
+    }
     let f = fixture("ignored");
     commit_file(&f.repo, ".gitignore", ".env\nnode_modules/\n");
     g(&f.repo, &["push", "-q", "origin", "main"]);
