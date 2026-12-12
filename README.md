@@ -195,12 +195,48 @@ Rules that hold however the server is started:
 - Destructive tools carry `destructiveHint`, so clients that confirm tool calls will ask you first. Keep that on; enable
   `--allow-writes` only for sessions where you want cleanup.
 
-## Claude pane (optional)
+## Integrations
 
-[`integrations/claude-mod`](integrations/claude-mod) is a Claude mod that opens a read-only pane beside the chat (type `/worktrees`)
-listing repos, worktrees, branches, safety status and live agents. It bundles the MCP server above, which stays read-only.
-Optional cleanup buttons (off by default) confirm first and run the CLI's safety checks. It needs the CLI installed; see its
-README. It is early: diagrams stay in the desktop app.
+Both integrations are thin front ends over `worktree-explorer-cli`: they hold no git logic of their own, so they get the
+same safety checks as the app. Both need the CLI first. Until prebuilt binaries are published, build it from source:
+
+```bash
+cargo build --release -p worktree-cli      # target/release/worktree-explorer-cli
+```
+
+### Claude
+
+Two ways, which work together:
+
+1. **MCP server**, so Claude can read your repos in chat. See [Use it from an AI app (MCP)](#use-it-from-an-ai-app-mcp) above.
+2. **Claude pane**: [`integrations/claude-mod`](integrations/claude-mod) is a Claude mod that opens a pane beside the chat
+   (type `/worktrees`) listing repos, worktrees, branches, safety status and live agents. Optional cleanup buttons
+   (off by default) confirm first and run the CLI's safety checks.
+
+   ```bash
+   claude --plugin-dir /absolute/path/to/worktree-explorer/integrations/claude-mod
+   ```
+
+   Then set **Path to worktree-explorer-cli** in the mod's settings (an absolute path, or the name of a program on your
+   `PATH`) and type `/worktrees`. The mod's [README](integrations/claude-mod/README.md) covers settings and cleanup.
+   It is early: diagrams stay in the desktop app.
+
+### VS Code (prototype)
+
+[`integrations/vscode`](integrations/vscode) is a read-only VS Code extension that shows repos, worktrees and branches for the
+folders you have open, with an **Open** button per worktree. It cannot clean anything up yet, and it is not published.
+Run it from source:
+
+```bash
+cd integrations/vscode
+npm install
+npm run build
+code --extensionDevelopmentPath "$PWD" /path/to/a/folder/with/repos
+```
+
+In the new window, open Settings (User tab), set `worktreeExplorer.cliPath` to your CLI binary, then run
+**Worktree Explorer: Show Worktrees** from the command palette. Its [README](integrations/vscode/README.md) has the
+settings and what is still to do.
 
 ## Platform support
 

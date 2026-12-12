@@ -10,7 +10,8 @@ tool, with no copy of the git logic. It does **not** clean anything up yet.
 
 ## Try it
 
-You need `worktree-explorer-cli` (see the main README) and Node 22.
+You need `worktree-explorer-cli` (build it with `cargo build --release -p worktree-cli`; prebuilt binaries come later)
+and Node 22.
 
 ```bash
 cd integrations/vscode
@@ -19,7 +20,8 @@ npm run build
 code --extensionDevelopmentPath "$PWD" /path/to/a/folder/with/repos
 ```
 
-Then run **Worktree Explorer: Show Worktrees** from the command palette.
+In the new window, open Settings (User tab) and set `worktreeExplorer.cliPath` to the CLI binary's absolute path. Then run
+**Worktree Explorer: Show Worktrees** from the command palette.
 
 ## Settings
 
