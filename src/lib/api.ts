@@ -1,0 +1,44 @@
+import type { ActionResult, Proc, RepoRef, Snapshot } from "./types";
+
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+// Outside Tauri (plain `npm run dev` in a browser) fall back to JSON dumps in
+// public/mock/, so the UI can be developed and screenshotted without the shell.
+async function mock<T>(file: string): Promise<T> {
+  const r = await fetch(`/mock/${file}`);
+  if (!r.ok) throw new Error(`mock ${file} not found — run scripts/dump-mocks.sh`);
+  return r.json();
+}
+
+export const isDesktop = inTauri;
+
+const refuseInBrowser = (): Promise<ActionResult> =>
+  Promise.resolve({ ok: false, message: "Cleanup actions need the desktop app (npm run tauri dev).", undo: null });
+
+export const api = {
+  activeProcesses: (paths: string[]) =>
+    inTauri
+      ? invoke<Proc[]>("active_processes", { paths })
+      : mock<Proc[]>("procs.json").catch(() => [] as Proc[]),
+  removeWorktree: (repo: string, path: string, ackNoProcessCheck = false) =>
+    inTauri ? invoke<ActionResult>("remove_worktree", { repo, path, ackNoProcessCheck }) : refuseInBrowser(),
+  processCheckAvailable: () => (inTauri ? invoke<boolean>("process_check_available") : Promise.resolve(true)),
+  deleteBranch: (repo: string, name: string) => (inTauri ? invoke<ActionResult>("delete_branch", { repo, name }) : refuseInBrowser()),
+  pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
+  fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
+  homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),
+  discover: (root: string) => (inTauri ? invoke<RepoRef[]>("discover_repos", { root }) : mock<RepoRef[]>("repos.json")),
+  snapshot: (path: string) =>
+    inTauri ? invoke<Snapshot>("repo_snapshot", { path }) : mock<Snapshot>(`${path.split(/[\\/]/).pop()}.json`),
+  pickFolder: async (): Promise<string | null> => {
+    if (!inTauri) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ directory: true, multiple: false });
+    return typeof r === "string" ? r : null;
+  },
+};
