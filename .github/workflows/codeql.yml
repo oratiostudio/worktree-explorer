@@ -13,6 +13,9 @@ permissions:
 
 jobs:
   analyze:
+    # GitHub offers code scanning and the dependency graph on private repos only with Advanced Security.
+    # Both run once the repository is public.
+    if: ${{ github.event.repository.private == false }}
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
