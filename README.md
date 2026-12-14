@@ -71,9 +71,20 @@ The command-line tool and MCP server ship separately as `worktree-explorer-cli-<
 (macOS arm64/x86_64, Linux x86_64, Windows x86_64) with `.sha256` checksums. Unzip it, put the binary on your `PATH`,
 and see [Command line](#command-line) and [Use it from an AI app](#use-it-from-an-ai-app-mcp).
 
-> **Builds are not code-signed yet.** On macOS, if the app is blocked the first time, open System Settings → Privacy &
-> Security and choose *Open Anyway* (or run `xattr -dr com.apple.quarantine "/Applications/Worktree Explorer.app"`). On
-> Windows, SmartScreen shows "unknown publisher" → *More info* → *Run anyway*.
+> **Builds are not code-signed yet**, so your OS will warn the first time you open one. Verify the download first (see
+> below), then:
+>
+> **macOS.** Drag the app to `/Applications`. If macOS says the app is "damaged" or offers only *Move to Trash* (there
+> is no *Open* choice), the download carries a quarantine flag. Clear it, then open the app again:
+>
+> ```bash
+> xattr -dr com.apple.quarantine "/Applications/Worktree Explorer.app"
+> ```
+>
+> If macOS instead blocks it with an *Open Anyway* option, go to System Settings → Privacy & Security and choose
+> *Open Anyway*. Only do either for a copy you downloaded from this project's Releases page.
+>
+> **Windows.** SmartScreen shows "unknown publisher": choose *More info* → *Run anyway*.
 
 ### Verify a download
 
