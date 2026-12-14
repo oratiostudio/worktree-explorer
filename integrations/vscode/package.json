@@ -18,7 +18,8 @@
   "contributes": {
     "commands": [
       { "command": "worktreeExplorer.show", "title": "Show Worktrees", "category": "Worktree Explorer" },
-      { "command": "worktreeExplorer.refresh", "title": "Refresh", "category": "Worktree Explorer" }
+      { "command": "worktreeExplorer.refresh", "title": "Refresh", "category": "Worktree Explorer" },
+      { "command": "worktreeExplorer.downloadCli", "title": "Download Command-Line Tool", "category": "Worktree Explorer" }
     ],
     "configuration": {
       "title": "Worktree Explorer",
@@ -27,7 +28,7 @@
           "type": "string",
           "default": "worktree-explorer-cli",
           "scope": "machine",
-          "markdownDescription": "The `worktree-explorer-cli` program. A bare command name found on your PATH, or an absolute path. Machine-wide only: a folder cannot change which program runs."
+          "markdownDescription": "The `worktree-explorer-cli` program: a bare command name on your PATH, or an absolute path. Leave the default to use a copy on your PATH, or one the extension downloads for you. Machine-wide only: a folder cannot change which program runs."
         },
         "worktreeExplorer.scanRoots": {
           "type": "array",

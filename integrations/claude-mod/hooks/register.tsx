@@ -23,6 +23,7 @@ import {
   statusColor,
   textOf,
 } from './data'
+import { CLI_VERSION, installCli } from './install'
 
 const PANE = 'worktree-explorer'
 const SERVER_KEY = 'worktree'
@@ -70,7 +71,7 @@ function withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
 
 async function call($: any, tool: string, args: Record<string, unknown>): Promise<string> {
   const c = await withTimeout($.mcp.connect(SERVER_KEY), 'connecting to the worktree server')
-  if (!c.isConnected) throw new Error('the worktree server is not connected (check the CLI path in the mod settings)')
+  if (!c.isConnected) throw new Error('the worktree server is not connected (check the CLI path in the mod settings, or run /worktrees-install)')
   const r = await withTimeout($.mcp.call(c.server, tool, args), tool)
   const text = textOf(r)
   if (r.isError) throw new Error(text || `${tool} failed`)
@@ -182,6 +183,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'worktrees', description: 'Show git repos, worktrees and branches in a pane' })
+    await $.command.register({ name: 'worktrees-install', description: `Download worktree-explorer-cli v${CLI_VERSION} from its GitHub release, checked against a pinned checksum` })
     await settle($)
     return next(e)
   })
@@ -191,6 +193,18 @@ export const register: Register = (on, options) => {
     if (!inFlight) await settle($)
     await load($) // fresh list every time the command runs
     return { text: isCleanupOn ? 'Worktree pane opened. Cleanup buttons are on; each asks first.' : 'Worktree pane opened. It is read-only; turn on cleanup in the mod settings.' }
+  })
+
+  on('command.run', { command: 'worktrees-install' }, async $ => {
+    try {
+      const r = await installCli($, $.plugin.root)
+      if ('error' in r) return { text: r.error }
+      return {
+        text: `Installed worktree-explorer-cli ${CLI_VERSION} at:\n${r.path}\n\nSet “Path to worktree-explorer-cli” in this mod's settings to that path, then run /reload-plugins and /worktrees.`,
+      }
+    } catch (err) {
+      return { text: `Could not install worktree-explorer-cli: ${err instanceof Error ? err.message : String(err)}` }
+    }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
