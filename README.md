@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icons/app-icon.svg" alt="Worktree Explorer icon" width="128" height="128"></p>
+
 # Worktree Explorer
 
 A desktop app (Tauri 2 · Rust · React · Vite · Mermaid) that shows the state of your git repositories,

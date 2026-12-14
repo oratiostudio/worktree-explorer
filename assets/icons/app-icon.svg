@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Worktree Explorer app icon</title>
+  <defs><linearGradient id="bg" x1="170" y1="100" x2="860" y2="924" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#4A4FC4"/><stop offset="1" stop-color="#1B1A52"/></linearGradient></defs>
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#bg)"/>
+  <g transform="translate(0 -33)"><g fill="none" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"><path d="M512 790V300"/><path d="M512 690C512 600 320 640 320 540V470"/><path d="M512 560C512 470 704 510 704 410V350"/></g><circle cx="512" cy="790" r="58" fill="#FFFFFF"/><circle cx="512" cy="300" r="58" fill="#FFFFFF"/><circle cx="320" cy="450" r="58" fill="#34D399"/><circle cx="704" cy="330" r="58" fill="#FBBF24"/></g>
+</svg>
