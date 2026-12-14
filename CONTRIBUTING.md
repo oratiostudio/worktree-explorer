@@ -10,8 +10,17 @@ See the README for prerequisites. Then:
 npm install
 npm run tauri dev          # run the desktop app
 npm run build              # typecheck + production frontend build
-cargo test --workspace      # Rust unit + safety tests
+npm test                   # UI tests + Rust workspace tests
 cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The VS Code prototype has a separate package and test suite:
+
+```bash
+cd integrations/vscode
+npm ci
+npm run build
+npm test
 ```
 
 ## Pull requests
