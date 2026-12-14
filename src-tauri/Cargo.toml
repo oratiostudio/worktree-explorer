@@ -3,7 +3,7 @@ name = "worktree-explorer"
 version = "0.1.0"
 description = "Desktop app that shows the state of git repos, worktrees and branches, and safely cleans up the leftovers."
 license = "MIT"
-repository = "https://github.com/riogrande100/worktree-explorer"
+repository = "https://github.com/oratiostudio/worktree-explorer"
 edition = "2021"
 
 [lib]

@@ -76,7 +76,7 @@ record that this exact file was built from this repository by its release workfl
 [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify <downloaded-file> --repo riogrande100/worktree-explorer
+gh attestation verify <downloaded-file> --repo oratiostudio/worktree-explorer
 ```
 
 It checks the file's hash against the attestation and fails if the file was changed or came from anywhere else. The CLI
