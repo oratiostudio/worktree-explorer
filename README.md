@@ -245,8 +245,9 @@ Two ways, which work together:
 
 ### VS Code (prototype)
 
-[`integrations/vscode`](integrations/vscode) is a read-only VS Code extension that shows repos, worktrees and branches for the
-folders you have open, with an **Open** button per worktree. It cannot clean anything up yet, and it is not published.
+[`integrations/vscode`](integrations/vscode) is a VS Code extension (read-only unless you turn on cleanup) that shows repos, worktrees and branches for the
+folders you have open, with an **Open** button per worktree. Optional, confirmed cleanup buttons run the CLI's safety
+checks. It is not published.
 Run it from source:
 
 ```bash
