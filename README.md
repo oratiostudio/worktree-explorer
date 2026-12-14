@@ -259,8 +259,12 @@ settings and what is still to do.
 | | macOS | Linux | Windows |
 |-|-------|-------|---------|
 | Repo / worktree / branch analysis | ✅ | ✅ | ✅ (best effort) |
-| Cleanup actions | ✅ | ✅ | ✅ (best effort) |
+| Cleanup actions | ✅ | ✅ | ⚠️ see below |
 | Live "active now" detection (`lsof`) | ✅ | ✅ | ❌ not available — worktrees show as idle |
+
+**Windows cleanup.** Branch deletion and pruning work as on other systems. Removing a worktree needs a process check, and
+Windows has no `lsof`, so the desktop app asks you to tick a box confirming nothing is using the worktree before it will remove
+it. The command line and the MCP server have no such box and refuse to remove worktrees on Windows.
 
 Windows is built and tested in CI but has had the least hands-on use; please report issues.
 
