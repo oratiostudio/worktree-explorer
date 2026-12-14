@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -44,15 +44,26 @@ function run(file: string, args: string[], timeoutMs = 30_000): Promise<string> 
   });
 }
 
+/** Unpacks an archive by feeding its bytes to `tar` on stdin, so the downloaded bytes never touch a file of ours. */
+function untar(archive: Uint8Array, into: string, timeoutMs = 60_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(tarProgram(), ["-xf", "-", "-C", into], { stdio: ["pipe", "ignore", "pipe"], windowsHide: true, timeout: timeoutMs });
+    let err = "";
+    child.stderr.on("data", (d: Buffer) => (err += d.toString()));
+    child.on("error", (e) => reject(e));
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err.trim().split("\n")[0] || "could not unpack the download"))));
+    child.stdin.on("error", () => undefined); // a failing tar reports through its exit code
+    child.stdin.end(archive);
+  });
+}
+
 /** Downloads, verifies and unpacks the CLI into `destDir`, and returns the program's path. */
 export async function installCli(destDir: string, asset: Asset, opts: { baseUrl?: string; fetchImpl?: FetchLike } = {}): Promise<string> {
   const bytes = await downloadVerified(urlFor(asset, opts.baseUrl), asset.sha256, opts.fetchImpl);
-  const { archive, dir } = names(asset);
+  const { dir } = names(asset);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), "worktree-explorer-"));
   try {
-    const archivePath = path.join(work, archive);
-    await fs.writeFile(archivePath, bytes);
-    await run(tarProgram(), ["-xf", archivePath, "-C", work]);
+    await untar(bytes, work);
     const unpacked = path.join(work, dir, asset.bin);
     if (!(await fs.lstat(unpacked)).isFile()) throw new Error("the archive does not contain the expected program");
     await fs.mkdir(destDir, { recursive: true });
