@@ -30,6 +30,12 @@
           "scope": "machine",
           "markdownDescription": "The `worktree-explorer-cli` program: a bare command name on your PATH, or an absolute path. Leave the default to use a copy on your PATH, or one the extension downloads for you. Machine-wide only: a folder cannot change which program runs."
         },
+        "worktreeExplorer.allowCleanup": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "markdownDescription": "Show Remove, Delete and Prune buttons. Each asks for confirmation and runs the command-line tool's safety checks, so nothing unsafe is removed. Machine-wide only: a folder cannot turn it on."
+        },
         "worktreeExplorer.scanRoots": {
           "type": "array",
           "items": { "type": "string" },
