@@ -110,10 +110,37 @@ export function useRepos() {
   const addRepo = async () => {
     const picked = await api.pickFolder();
     if (!picked) return;
-    const next = [...new Set([...manual, normPath(picked)])];
+    const path = normPath(picked);
+    // A folder git cannot read is not added, so a wrong pick never gets stuck in the list.
+    try {
+      await api.snapshot(path);
+    } catch (e) {
+      setScanError(`${path} is not a git repository, so it was not added. ${String(e)}`);
+      return;
+    }
+    setScanError(null);
+    const next = [...new Set([...manual, path])];
     setManual(next); localStorage.setItem("wte.manual", JSON.stringify(next));
     await scan(root, next);
   };
 
-  return { home, root, setRoot, repos, states, activity, scanning, scanError, rescan, addRepo, refresh: loadOne };
+  /** Stops listing a repo that was added by hand. The folder itself is never touched. */
+  const removeRepo = (path: string) => {
+    const p = normPath(path);
+    const next = manual.filter((m) => m !== p);
+    setManual(next); localStorage.setItem("wte.manual", JSON.stringify(next));
+    setRepos((rs) => rs.filter((r) => normPath(r.path) !== p));
+    setStates((s) => Object.fromEntries(Object.entries(s).filter(([k]) => normPath(k) !== p)));
+  };
+
+  /** Picks the folder to scan with the system folder dialog, then scans it. */
+  const chooseRoot = async () => {
+    const picked = await api.pickFolder();
+    if (!picked) return;
+    const r = normPath(picked);
+    setRoot(r); localStorage.setItem("wte.root", r);
+    await scan(r, manual);
+  };
+
+  return { home, root, manual, setRoot, repos, states, activity, scanning, scanError, rescan, addRepo, removeRepo, chooseRoot, refresh: loadOne };
 }

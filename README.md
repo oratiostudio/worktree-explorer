@@ -42,6 +42,10 @@ shell commands are shown, and nothing runs until you confirm.
 - **Multi-machine signal** — remote-only branches and unpushed local work stand out.
 - **Cleanup** — select safe items and remove them. Every action is re-verified at execution time and
   restore commands are shown afterwards.
+  A branch whose remote was deleted is not provably merged (a squash merge looks the same), so it is offered
+  separately as **Clean up locally…**, behind a warning, a tick box and a restore command.
+- **Repos** — pick the scan folder and add repos with the system folder dialog; a repo you added by hand can be
+  removed from the list with its ✕ (the folder is never touched).
 - **Topology** and **History** views drawn with Mermaid; **light / dark / dimmed / system** themes using
   GitHub's Primer design tokens, and diagrams re-theme live.
 

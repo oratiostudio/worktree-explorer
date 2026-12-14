@@ -97,7 +97,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
           )}
         </>
       )}
-      {tab === "branches" && <BranchesTable snap={snap} />}
+      {tab === "branches" && <BranchesTable snap={snap} onChanged={onRefresh} />}
       {tab === "cleanup" && <CleanupTab snap={snap} activity={activity} onChanged={onRefresh} />}
       {tab === "topology" && (
         <Box title="Repo → worktrees → branches → origin" icon={<WorkflowIcon size={16} />}>

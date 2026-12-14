@@ -3,11 +3,12 @@ import { SegmentedControl } from "@primer/react";
 import type { Snapshot } from "../lib/types";
 import { timeAgo } from "../lib/format";
 import { Box, AheadBehind, BranchChip, StatusLabel, actionVariant, branchVariant } from "./ui";
+import { GoneBranchButton } from "./GoneBranchButton";
 import { GitBranchIcon, CloudIcon, StackIcon } from "@primer/octicons-react";
 
 type Filter = "all" | "delete" | "unmerged";
 
-export function BranchesTable({ snap }: { snap: Snapshot }) {
+export function BranchesTable({ snap, onChanged }: { snap: Snapshot; onChanged: () => void }) {
   const [filter, setFilter] = useState<Filter>("all");
   const [openProof, setOpenProof] = useState<string | null>(null);
   const rows = snap.branches.filter((b) =>
@@ -41,6 +42,7 @@ export function BranchesTable({ snap }: { snap: Snapshot }) {
                     <td>
                       <StatusLabel text={b.action} variant={actionVariant[b.action]} />
                       <div className="reason">{b.rationale}</div>
+                      <GoneBranchButton snap={snap} branch={b} onChanged={onChanged} />
                       {b.proof.length > 0 && (
                         <button className="navitem" style={{ width: "auto", padding: "0 0", color: "var(--fgColor-accent)", fontSize: 12 }}
                           onClick={() => setOpenProof(openProof === b.name ? null : b.name)}>

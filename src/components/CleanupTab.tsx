@@ -3,6 +3,7 @@ import { Button, Dialog } from "@primer/react";
 import { CheckIcon, CopyIcon, FileDirectoryIcon, TrashIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Proc, Snapshot } from "../lib/types";
+import { GoneBranchButton } from "./GoneBranchButton";
 import { Box, LiveBadge, StatusLabel, wtVariant, groupProcs } from "./ui";
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -85,7 +86,7 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
   return (
     <>
       <div className="flash info">
-        Nothing changes until you select items and confirm. Every action is re-verified against the live repo at the moment it runs, never uses <code>--force</code>, and refuses anything with uncommitted work, unpushed commits, or a running process inside.
+        Nothing changes until you select items and confirm. Every action is re-verified against the live repo at the moment it runs, never uses <code>--force</code> (the one exception is a branch whose remote was deleted, which you must confirm with a warning), and refuses anything with uncommitted work, unpushed commits, or a running process inside.
         {!isDesktop && " (Actions are disabled in the browser preview — use the desktop app.)"}
       </div>
 
@@ -135,7 +136,7 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
       <Box title={`Needs a human decision (${review.length})`}>
         {review.length === 0 ? <div className="empty">None.</div> : (
           <div className="tbl-wrap"><table className="tbl"><tbody>{review.map((b) => (
-            <tr key={b.name}><td className="mono cell-name">{b.name}</td><td>{b.action}</td><td className="reason">{b.rationale}</td></tr>
+            <tr key={b.name}><td className="mono cell-name">{b.name}</td><td>{b.action}</td><td className="reason">{b.rationale}</td><td><GoneBranchButton snap={snap} branch={b} onChanged={onChanged} /></td></tr>
           ))}</tbody></table></div>
         )}
       </Box>

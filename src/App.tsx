@@ -43,7 +43,7 @@ export default function App() {
             </nav>
             <main className="main">
               {selected === null || !r.repos.some((x) => x.path === selected) ? (
-                <Overview repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} onRoot={r.setRoot} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
+                <Overview repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} manual={r.manual} onChooseRoot={r.chooseRoot} onRemove={r.removeRepo} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
               ) : cur?.data ? (
                 <RepoView key={selected} snap={cur.data} home={r.home} themeTick={tick} loading={!!cur.loading} activity={r.activity} onRefresh={() => r.refresh(selected)} />
               ) : (
