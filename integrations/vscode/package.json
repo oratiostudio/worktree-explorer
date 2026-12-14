@@ -6,6 +6,7 @@
   "private": true,
   "license": "MIT",
   "publisher": "worktree-explorer",
+  "icon": "media/icon.png",
   "engines": { "vscode": "^1.90.0" },
   "categories": ["SCM Providers", "Other"],
   "main": "./out/extension.js",

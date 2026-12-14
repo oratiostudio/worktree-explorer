@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="currentColor">
+  <title>Worktree Explorer glyph</title>
+  <g transform="translate(0 -33)"><g fill="none" stroke="currentColor" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"><path d="M512 790V300"/><path d="M512 690C512 600 320 640 320 540V470"/><path d="M512 560C512 470 704 510 704 410V350"/></g><circle cx="512" cy="790" r="68"/><circle cx="512" cy="300" r="68"/><circle cx="320" cy="450" r="68"/><circle cx="704" cy="330" r="68"/></g>
+</svg>
