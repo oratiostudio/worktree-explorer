@@ -9,6 +9,10 @@ updates:
   - package-ecosystem: npm
     directory: /integrations/vscode
     schedule: { interval: weekly }
+    ignore:
+      # The extension targets Node 22; its Node types should match, not run ahead.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       vscode-minor-patch:
         update-types: [minor, patch]
