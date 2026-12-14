@@ -73,6 +73,8 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
 .card { text-align: left; font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--borderColor-default); border-radius: 6px; padding: 16px; background: var(--bgColor-default); display: flex; flex-direction: column; gap: 10px; }
 .card:hover { border-color: var(--borderColor-neutral-emphasis, var(--fgColor-muted)); background: var(--bgColor-muted); }
+.card-remove { position: absolute; top: 8px; right: 8px; border: 0; background: transparent; color: var(--fgColor-muted); cursor: pointer; border-radius: 4px; padding: 4px; display: flex; }
+.card-remove:hover { background: var(--bgColor-neutral-muted); color: var(--fgColor-danger); }
 .card .top { display: flex; align-items: center; gap: 8px; }
 .card .top .name { font-weight: 600; font-size: 16px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fgColor-accent); }
 .card .error { color: var(--fgColor-danger); font-size: 12px; }

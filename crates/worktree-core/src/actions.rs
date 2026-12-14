@@ -171,6 +171,54 @@ pub fn delete_branch(repo: &str, name: &str) -> ActionResult {
     }
 }
 
+/// Deletes a local branch whose upstream was deleted on the remote and that is not provably merged, which
+/// `delete_branch` refuses. This is the one place a branch with commits of its own can go, so it needs the
+/// caller to say the person was warned (`acknowledged`), re-proves that the branch is what was shown, and
+/// returns a command that recreates it at the same commit. Only a branch whose status is "gone" qualifies;
+/// the default, the current and any branch checked out in a worktree are refused as everywhere else.
+pub fn delete_gone_branch(repo: &str, name: &str, acknowledged: bool) -> ActionResult {
+    if !acknowledged {
+        return refuse("this deletes commits that may exist nowhere else; it needs an explicit acknowledgement");
+    }
+    if name.starts_with('-') {
+        return refuse("refusing a branch name that looks like an option");
+    }
+    let snap = match git::snapshot(repo) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    let Some(b) = snap.branches.iter().find(|b| b.name == name) else {
+        return refuse("branch not found");
+    };
+    if b.is_default || b.is_current {
+        return refuse("refusing to delete the default or current branch");
+    }
+    if let Some(wt) = &b.worktree {
+        return refuse(format!("branch is checked out in a worktree ({wt}); remove that first"));
+    }
+    if !b.upstream_gone || b.action != "Review" {
+        return refuse(format!("only a branch whose upstream was deleted can be removed this way ({})", b.rationale));
+    }
+    let full_ref = format!("refs/heads/{name}");
+    let full = git_mut(repo, &["rev-parse", "--verify", &full_ref]).unwrap_or_default().trim().to_string();
+    if full.is_empty() {
+        return refuse("could not resolve the branch tip; not deleting");
+    }
+    if !full.starts_with(&b.sha) {
+        return refuse("branch moved since it was checked; refresh and try again");
+    }
+    match git_mut(repo, &["branch", "-D", "--", name]) {
+        Ok(_) => ok(
+            format!(
+                "deleted branch {name}, which had {} commit(s) not in {} (upstream was already gone)",
+                b.ahead_main, snap.base
+            ),
+            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+        ),
+        Err(e) => refuse(e),
+    }
+}
+
 pub fn prune_worktrees(repo: &str) -> ActionResult {
     let snap = match git::snapshot(repo) {
         Ok(s) => s,

@@ -29,6 +29,8 @@ export const api = {
     inTauri ? invoke<ActionResult>("remove_worktree", { repo, path, ackNoProcessCheck }) : refuseInBrowser(),
   processCheckAvailable: () => (inTauri ? invoke<boolean>("process_check_available") : Promise.resolve(true)),
   deleteBranch: (repo: string, name: string) => (inTauri ? invoke<ActionResult>("delete_branch", { repo, name }) : refuseInBrowser()),
+  deleteGoneBranch: (repo: string, name: string, acknowledged: boolean) =>
+    inTauri ? invoke<ActionResult>("delete_gone_branch", { repo, name, acknowledged }) : refuseInBrowser(),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
   fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
   homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),

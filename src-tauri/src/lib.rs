@@ -32,6 +32,11 @@ async fn delete_branch(repo: String, name: String) -> Result<ActionResult, Strin
 }
 
 #[tauri::command]
+async fn delete_gone_branch(repo: String, name: String, acknowledged: bool) -> Result<ActionResult, String> {
+    blocking(move || actions::delete_gone_branch(&repo, &name, acknowledged)).await
+}
+
+#[tauri::command]
 async fn prune_worktrees(repo: String) -> Result<ActionResult, String> {
     blocking(move || actions::prune_worktrees(&repo)).await
 }
@@ -61,6 +66,7 @@ pub fn run() {
             active_processes,
             remove_worktree,
             delete_branch,
+            delete_gone_branch,
             prune_worktrees,
             fetch_repo,
             process_check_available,

@@ -1,13 +1,14 @@
 import { Button, Spinner, TextInput } from "@primer/react";
-import { FileDirectoryIcon, FileDirectoryOpenFillIcon, PlusIcon, SyncIcon } from "@primer/octicons-react";
+import { FileDirectoryIcon, FileDirectoryOpenFillIcon, PlusIcon, SyncIcon, XIcon } from "@primer/octicons-react";
 import type { Proc, RepoRef } from "../lib/types";
 import type { RepoState } from "../lib/useRepos";
 import { Score, hasAgent } from "./ui";
 import { shortPath } from "../lib/format";
+import { normPath } from "../lib/useRepos";
 
 export function Overview(p: {
   repos: RepoRef[]; states: Record<string, RepoState>; activity: Record<string, Proc[]>; home: string; root: string;
-  onRoot: (v: string) => void; onScan: () => void; onAdd: () => void; onOpen: (path: string) => void; scanning: boolean; scanError: string | null;
+  manual: string[]; onChooseRoot: () => void; onRemove: (path: string) => void; onScan: () => void; onAdd: () => void; onOpen: (path: string) => void; scanning: boolean; scanError: string | null;
 }) {
   const all = Object.values(p.states).map((s) => s.data).filter(Boolean);
   const totals = {
@@ -22,7 +23,8 @@ export function Overview(p: {
       <div className="page-title"><h2>All repositories</h2></div>
       <div className="page-sub">Quick state of every repo, its worktrees, and who is working in them.</div>
       <div className="toolbar">
-        <TextInput leadingVisual={FileDirectoryOpenFillIcon} aria-label="Scan root" value={p.root} onChange={(e) => p.onRoot(e.target.value)} style={{ width: 340 }} />
+        <TextInput leadingVisual={FileDirectoryOpenFillIcon} aria-label="Scan root" value={p.root} readOnly onClick={p.onChooseRoot} style={{ width: 340, cursor: "pointer" }} />
+        <Button onClick={p.onChooseRoot} disabled={p.scanning}>Browse…</Button>
         <Button leadingVisual={SyncIcon} onClick={p.onScan} disabled={p.scanning}>{p.scanning ? "Scanning…" : "Rescan"}</Button>
         <Button leadingVisual={PlusIcon} onClick={p.onAdd}>Add repo…</Button>
       </div>
@@ -35,7 +37,7 @@ export function Overview(p: {
         <div className="stat"><div className="v">{totals.abandoned}</div><div className="l">abandoned worktrees</div></div>
         <div className="stat"><div className="v">{totals.del}</div><div className="l">merged branches to delete</div></div>
       </div>
-      {p.repos.length === 0 && !p.scanning && <div className="empty">No repositories found under {p.root}. Change the scan root or add one.</div>}
+      {p.repos.length === 0 && !p.scanning && <div className="empty">No repositories found under {p.root}. Browse to another folder or add a repo.</div>}
       <div className="cards">
         {p.repos.map((r) => {
           const st = p.states[r.path];
@@ -43,8 +45,10 @@ export function Overview(p: {
           const count = (s: string) => d?.worktrees.filter((w) => w.status === s).length ?? 0;
           const agents = d?.worktrees.filter((w) => w.owner.kind === "agent" || w.owner.kind === "assisted").length ?? 0;
           const live = d?.worktrees.filter((w) => hasAgent(p.activity[w.path])).length ?? 0;
+          const removable = p.manual.includes(normPath(r.path));
           return (
-            <button key={r.path} className="card" onClick={() => p.onOpen(r.path)}>
+            <div key={r.path} style={{ position: "relative", display: "flex" }}>
+            <button className="card" style={{ flex: 1 }} onClick={() => p.onOpen(r.path)}>
               <div className="top"><FileDirectoryIcon size={16} /><span className="name">{r.name}</span>{st?.loading && !d ? <Spinner size="small" /> : <Score value={d ? d.health.score : null} />}</div>
               <div className="sub muted mono" style={{ fontSize: 12 }}>{shortPath(r.path, p.home)}{r.viaWorktree ? " · found via worktree" : ""}</div>
               {st?.error && <div className="error">{st.error}</div>}
@@ -63,6 +67,13 @@ export function Overview(p: {
                 </div>
               )}
             </button>
+            {removable && (
+              <button type="button" className="card-remove" aria-label={`Remove ${r.name} from the list`} title="Remove from the list (the folder is not touched)"
+                onClick={() => p.onRemove(r.path)}>
+                <XIcon size={14} />
+              </button>
+            )}
+            </div>
           );
         })}
       </div>

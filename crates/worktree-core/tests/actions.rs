@@ -241,3 +241,50 @@ fn git_commands_ignore_repo_controlled_fsmonitor() {
     let _ = git::snapshot(repo_str(&f)).unwrap();
     assert!(!marker.exists(), "fsmonitor hook from repo config was executed");
 }
+
+/// A branch whose upstream was deleted on the remote but that has commits of its own: the ordinary delete
+/// refuses it; the explicit, acknowledged one removes it and returns a way back.
+#[test]
+fn deletes_a_gone_branch_only_when_acknowledged() {
+    let f = fixture("gone-branch");
+    g(&f.repo, &["checkout", "-q", "-b", "squashed"]);
+    commit_file(&f.repo, "s.txt", "work");
+    g(&f.repo, &["push", "-q", "-u", "origin", "squashed"]);
+    g(&f.repo, &["checkout", "-q", "main"]);
+    g(&f.repo, &["push", "-q", "origin", "--delete", "squashed"]);
+    g(&f.repo, &["fetch", "-q", "--prune"]);
+    let tip = g(&f.repo, &["rev-parse", "squashed"]);
+
+    let snap = git::snapshot(repo_str(&f)).unwrap();
+    let b = snap.branches.iter().find(|b| b.name == "squashed").unwrap();
+    assert!(b.upstream_gone && b.action == "Review" && !b.deletable);
+    assert!(!actions::delete_branch(repo_str(&f), "squashed").ok, "the ordinary delete must still refuse it");
+    assert!(!actions::delete_gone_branch(repo_str(&f), "squashed", false).ok, "no acknowledgement, no deletion");
+    assert!(!g(&f.repo, &["branch", "--list", "squashed"]).is_empty());
+
+    let r = actions::delete_gone_branch(repo_str(&f), "squashed", true);
+    assert!(r.ok, "{}", r.message);
+    assert!(g(&f.repo, &["branch", "--list", "squashed"]).is_empty());
+    let undo = r.undo.expect("an undo command");
+    assert!(undo.contains(&tip), "undo recreates the branch at its old tip");
+}
+
+#[test]
+fn the_gone_delete_refuses_everything_else() {
+    let f = fixture("gone-refuse");
+    // not gone: a branch with no upstream at all
+    g(&f.repo, &["branch", "local-only"]);
+    commit_file(&f.repo, "x.txt", "ahead");
+    assert!(!actions::delete_gone_branch(repo_str(&f), "local-only", true).ok);
+    assert!(!actions::delete_gone_branch(repo_str(&f), "main", true).ok);
+    assert!(!actions::delete_gone_branch(repo_str(&f), "--force", true).ok);
+    assert!(!actions::delete_gone_branch(repo_str(&f), "nope", true).ok);
+    // gone, but checked out in a worktree
+    let wt = f.root.join("wt-held");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "held", wt.to_str().unwrap()]);
+    commit_file(&wt, "h.txt", "held");
+    g(&wt, &["push", "-q", "-u", "origin", "held"]);
+    g(&f.repo, &["push", "-q", "origin", "--delete", "held"]);
+    g(&f.repo, &["fetch", "-q", "--prune"]);
+    assert!(!actions::delete_gone_branch(repo_str(&f), "held", true).ok);
+}
