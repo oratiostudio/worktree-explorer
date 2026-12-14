@@ -44,10 +44,10 @@ function run(file: string, args: string[], timeoutMs = 30_000): Promise<string> 
   });
 }
 
-/** Unpacks an archive by feeding its bytes to `tar` on stdin, so the downloaded bytes never touch a file of ours. */
-function untar(archive: Uint8Array, into: string, timeoutMs = 60_000): Promise<void> {
+/** Unpacks an archive (GNU tar cannot detect gzip on stdin, so it is told) by feeding its bytes to `tar` on stdin, so the downloaded bytes never touch a file of ours. */
+function untar(archive: Uint8Array, into: string, gzip: boolean, timeoutMs = 60_000): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(tarProgram(), ["-xf", "-", "-C", into], { stdio: ["pipe", "ignore", "pipe"], windowsHide: true, timeout: timeoutMs });
+    const child = spawn(tarProgram(), [gzip ? "-xzf" : "-xf", "-", "-C", into], { stdio: ["pipe", "ignore", "pipe"], windowsHide: true, timeout: timeoutMs });
     let err = "";
     child.stderr.on("data", (d: Buffer) => (err += d.toString()));
     child.on("error", (e) => reject(e));
@@ -63,7 +63,7 @@ export async function installCli(destDir: string, asset: Asset, opts: { baseUrl?
   const { dir } = names(asset);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), "worktree-explorer-"));
   try {
-    await untar(bytes, work);
+    await untar(bytes, work, asset.ext === "tar.gz");
     const unpacked = path.join(work, dir, asset.bin);
     if (!(await fs.lstat(unpacked)).isFile()) throw new Error("the archive does not contain the expected program");
     await fs.mkdir(destDir, { recursive: true });
