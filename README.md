@@ -128,6 +128,9 @@ Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which build
 Linux installers on GitHub-hosted runners and attaches them to a **draft** release for review. Each installer and CLI
 archive gets a build-provenance attestation (keyless, no secrets needed).
 
+After publishing, bump the pinned CLI version and SHA-256s the integrations download (`integrations/vscode/src/release.ts` and
+`integrations/claude-mod/hooks/install.ts`; the values are in the release's `.sha256` files).
+
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
 ```
@@ -214,7 +217,10 @@ Rules that hold however the server is started:
 ## Integrations
 
 Both integrations are thin front ends over `worktree-explorer-cli`: they hold no git logic of their own, so they get the
-same safety checks as the app. Both need the CLI first. Until prebuilt binaries are published, build it from source:
+same safety checks as the app. Both need the CLI. If it is not installed, each can download the v0.1.0 CLI from the
+[release](https://github.com/oratiostudio/worktree-explorer/releases/tag/v0.1.0) for you (macOS arm64/x86_64, Linux
+x86_64, Windows x86_64): the version and every file's SHA-256 are pinned in the source, and a file that does not match is
+discarded. On other platforms, or if you prefer, build it from source:
 
 ```bash
 cargo build --release -p worktree-cli      # target/release/worktree-explorer-cli
@@ -250,8 +256,8 @@ npm run build
 code --extensionDevelopmentPath "$PWD" /path/to/a/folder/with/repos
 ```
 
-In the new window, open Settings (User tab), set `worktreeExplorer.cliPath` to your CLI binary, then run
-**Worktree Explorer: Show Worktrees** from the command palette. Its [README](integrations/vscode/README.md) has the
+In the new window, run **Worktree Explorer: Show Worktrees** from the command palette. If the CLI is not on your `PATH`,
+it offers to download it (or run **Worktree Explorer: Download Command-Line Tool**); or set `worktreeExplorer.cliPath`. Its [README](integrations/vscode/README.md) has the
 settings and what is still to do.
 
 ## Platform support

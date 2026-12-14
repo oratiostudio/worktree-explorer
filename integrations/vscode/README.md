@@ -10,8 +10,10 @@ tool, with no copy of the git logic. It does **not** clean anything up yet.
 
 ## Try it
 
-You need `worktree-explorer-cli` (build it with `cargo build --release -p worktree-cli`; prebuilt binaries come later)
-and Node 22.
+You need Node 22 and `worktree-explorer-cli`. The extension finds the CLI itself: a path you set, else a copy it
+downloaded, else one on your `PATH`; if none, it offers to download v0.1.0 from the project's GitHub release (macOS
+arm64/x86_64, Linux x86_64, Windows x86_64). The file is accepted only if its SHA-256 equals the one pinned in
+`src/release.ts`. Elsewhere, build it with `cargo build --release -p worktree-cli`.
 
 ```bash
 cd integrations/vscode
@@ -20,8 +22,8 @@ npm run build
 code --extensionDevelopmentPath "$PWD" /path/to/a/folder/with/repos
 ```
 
-In the new window, open Settings (User tab) and set `worktreeExplorer.cliPath` to the CLI binary's absolute path. Then run
-**Worktree Explorer: Show Worktrees** from the command palette.
+In the new window, run **Worktree Explorer: Show Worktrees** from the command palette and accept the download if asked
+(**Worktree Explorer: Download Command-Line Tool** does it on demand). To use your own build, set `worktreeExplorer.cliPath`.
 
 ## Settings
 
@@ -45,7 +47,8 @@ flag-bearing `cliPath`. It runs the CLI by argument list, never through a shell.
 
 - Cleanup actions (they would run the CLI after a confirm, as the Claude pane does).
 - Reusing the desktop app's React UI, topology and history views in the webview.
-- Shipping the CLI binary per platform, remote (SSH, WSL) checks, and publishing.
+- Remote (SSH, WSL) checks, other platforms (Linux arm64, Windows arm64), and publishing.
+- Updating the pinned CLI version: after each release, bump `CLI_VERSION` and the hashes in `src/release.ts` (and `hooks/install.ts` in the Claude mod).
 - Tested here by unit tests and against the real CLI from Node. It has **not** been run inside
   a VS Code window yet.
 
