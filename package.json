@@ -41,7 +41,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/riogrande100/worktree-explorer.git"
+    "url": "git+https://github.com/oratiostudio/worktree-explorer.git"
   },
   "engines": {
     "node": ">=20"
