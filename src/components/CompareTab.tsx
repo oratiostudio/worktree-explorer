@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "@primer/react";
 import { DiffIcon } from "@primer/octicons-react";
-import type { Blocked, CompareSource, Comparison, Diff, FileState, FileVersion, Snapshot } from "../lib/types";
+import type { Blocked, CompareSource, Comparison, Diff, EditorStatus, FileState, FileVersion, Snapshot } from "../lib/types";
 import { shortPath } from "../lib/format";
 import { api } from "../lib/api";
 import { Box, BranchChip, StatusLabel } from "./ui";
@@ -14,6 +14,10 @@ const blockedText: Record<Blocked, string> = {
   budget: "this comparison's size budget is used up: content is not shown",
   ignored: "git-ignored file: content is not shown",
 };
+
+const DEFAULT_OPEN = "code {path}";
+const DEFAULT_DIFF = "code --diff {a} {b}";
+const stored = (k: string) => { try { return localStorage.getItem(k) ?? ""; } catch { return ""; } };
 
 function size(n: number | null): string {
   if (n === null) return "";
@@ -40,6 +44,22 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
   const [pick, setPick] = useState<string | null>(null);
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [diff, setDiff] = useState<Diff | null>(null);
+  const [openTpl, setOpenTpl] = useState(() => stored("wte.editorOpen"));
+  const [diffTpl, setDiffTpl] = useState(() => stored("wte.editorDiff"));
+  const [editor, setEditor] = useState<EditorStatus>({ open: false, diff: false });
+  const [note, setNote] = useState<string | null>(null);
+
+  const saveTpl = (key: string, set: (v: string) => void) => (v: string) => { set(v); try { localStorage.setItem(key, v); } catch { /* private mode */ } };
+  useEffect(() => {
+    let live = true;
+    const t = setTimeout(() => {
+      api.editorStatus(openTpl.trim() || null, diffTpl.trim() || null).then((s) => { if (live) setEditor(s); }).catch(() => { if (live) setEditor({ open: false, diff: false }); });
+    }, 250);
+    return () => { live = false; clearTimeout(t); };
+  }, [openTpl, diffTpl]);
+
+  const act = (p: Promise<void>, done: string) => { setNote(null); p.then(() => setNote(done)).catch((e) => setError(String(e?.message ?? e))); };
+  const copy = (text: string) => { navigator.clipboard?.writeText(text).then(() => setNote("Path copied."), () => setError("Could not copy to the clipboard.")); };
 
   // A repo switch or refresh can remove the chosen worktree.
   useEffect(() => {
@@ -80,6 +100,8 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
     return () => { live = false; };
   }, [subjectV, other, ignoreWs]);
 
+  // Committed content has no file on disk to open; only working-tree files that exist can be opened.
+  const onDisk = (v: FileVersion) => source === "workingTree" && (v.state === "subject" || v.state === "identical" || v.state === "differs");
   const branchOf = useMemo(() => new Map(snap.worktrees.map((w) => [w.path, w.branch])), [snap]);
   const seg = (s: CompareSource, label: string) => (
     <Button size="small" variant={source === s ? "primary" : "default"} onClick={() => setSource(s)}>{label}</Button>
@@ -96,8 +118,14 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
               </select>
             </label>
             <span className="cmp-seg">{seg("workingTree", "Working tree")}{seg("committed", "Committed (HEAD)")}</span>
-            <span className="muted">Read-only. Same relative path only.</span>
+            <span className="muted">Read-only. Same relative path only. Edit in your editor.</span>
           </div>
+          <details className="cmp-controls">
+            <summary className="muted">Editor command{editor.open ? "" : " (not found: set one)"}</summary>
+            <label>Open file <input className="cmp-input" value={openTpl} placeholder={DEFAULT_OPEN} onChange={(e) => saveTpl("wte.editorOpen", setOpenTpl)(e.target.value)} /></label>
+            <label>Open diff <input className="cmp-input" value={diffTpl} placeholder={DEFAULT_DIFF} onChange={(e) => saveTpl("wte.editorDiff", setDiffTpl)(e.target.value)} /></label>
+            <span className="muted">Run directly, not through a shell. Placeholders: {"{path}"}, {"{a}"}, {"{b}"}. Quote a program path that has spaces.</span>
+          </details>
           <input className="cmp-input" placeholder="Filter files, e.g. docs/spec" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Filter files" />
           <div className="cmp-files" role="listbox" aria-label="Files">
             {files.list.length === 0 && <div className="cmp-file muted">No matching files.</div>}
@@ -108,12 +136,13 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
       </Box>
 
       {error && <div className="flash err">{error}</div>}
+      {note && !error && <div className="flash info">{note}</div>}
 
       {cmp && (
         <Box title={<span className="mono">{cmp.path}</span>} right={<span className="muted">{source === "workingTree" ? "uncommitted edits included" : "as committed at each HEAD"}</span>}>
           <div className="tbl-wrap">
             <table className="tbl">
-              <thead><tr><th>Worktree</th><th>Branch</th><th>State</th><th>Size</th><th>Notes</th><th /></tr></thead>
+              <thead><tr><th>Worktree</th><th>Branch</th><th>State</th><th>Size</th><th>Notes</th><th>Actions</th></tr></thead>
               <tbody>
                 {cmp.versions.map((v) => {
                   const br = branchOf.get(v.worktree);
@@ -125,7 +154,22 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
                       <td><StatusLabel text={stateText[v.state]} variant={stateVariant[v.state]} /></td>
                       <td className="mono">{size(v.size)}</td>
                       <td>{notes.map((n, i) => <div key={i} className="reason">{n}</div>)}</td>
-                      <td>{v.state === "differs" && <Button size="small" onClick={() => setPick(v.worktree)}>Show diff</Button>}</td>
+                      <td>
+                        <div className="cmp-actions">
+                          {v.state === "differs" && <Button size="small" onClick={() => setPick(v.worktree)}>Show diff</Button>}
+                          {onDisk(v) && (
+                            <>
+                              <Button size="small" disabled={!editor.open} title={editor.open ? "Open this file in your editor" : "No editor found: set the editor command"}
+                                onClick={() => act(api.openInEditor(snap.path, v.worktree, cmp.path, openTpl.trim() || null), "Opened in your editor.")}>Open</Button>
+                              {v.state === "differs" && subjectV && (
+                                <Button size="small" disabled={!editor.diff} title={editor.diff ? "Open both files in your editor's diff view" : "No editor found: set the editor command"}
+                                  onClick={() => act(api.openDiffInEditor(snap.path, subjectV.worktree, v.worktree, cmp.path, diffTpl.trim() || null), "Opened the diff in your editor.")}>Diff in editor</Button>
+                              )}
+                              <Button size="small" onClick={() => copy(`${v.worktree}/${cmp.path}`)}>Copy path</Button>
+                            </>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}

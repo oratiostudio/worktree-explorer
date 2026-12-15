@@ -133,3 +133,5 @@ pre.cmds { margin: 0; padding: 16px; background: var(--bgColor-inset, var(--bgCo
 .cmp-diff .hunk { color: var(--fgColor-accent); background: var(--bgColor-accent-muted); }
 .cmp-diff .meta { color: var(--fgColor-muted); font-weight: 600; }
 tr.cmp-row-on { background: var(--bgColor-accent-muted); }
+.cmp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.cmp-controls details { width: 100%; }

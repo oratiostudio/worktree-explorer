@@ -54,3 +54,4 @@ export interface FileVersion {
 export interface Comparison { subject: string; path: string; source: CompareSource; versions: FileVersion[]; skippedWorktrees: number }
 export interface FileList { files: string[]; truncated: boolean }
 export interface Diff { text: string; truncated: boolean; changedLines: number }
+export interface EditorStatus { open: boolean; diff: boolean }
