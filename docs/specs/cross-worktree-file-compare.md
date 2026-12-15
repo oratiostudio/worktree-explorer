@@ -109,27 +109,34 @@ The check is applied per worktree, since each has its own root.
 Follows `core-split-and-integrations.md`: all logic in `worktree-core`, front ends stay thin.
 
 ```rust
-// worktree-core, read-only
+// worktree-core::compare, read-only
 pub enum Source { WorkingTree, Committed }
+pub enum FileState { Subject, Identical, Differs, Missing, Unreadable }
+pub enum Tracking { Tracked, Untracked, Ignored, None }
+pub enum Blocked { Binary, TooLarge, Budget, Ignored }
 
 pub struct FileVersion {
     pub worktree: String,          // worktree root
-    pub state: FileState,          // identical | differs | missing | untracked | ...
+    pub name: String,
+    pub state: FileState,
+    pub tracking: Tracking,
     pub size: Option<u64>,
-    pub sha256: Option<String>,    // for blocked files, to compare without content
-    pub text: Option<String>,      // only for previewable text
-    pub reason: Option<String>,    // for unreadable / blocked
+    pub blob: Option<String>,      // git blob id, to compare without content
+    pub text: Option<String>,      // only for previewable UTF-8 text
+    pub blocked: Option<Blocked>,  // why content was withheld
+    pub reason: Option<String>,    // for unreadable
 }
 
-pub struct SimilarFile { pub worktree: String, pub path: String, pub similarity: u8 }
+pub struct Comparison { subject, path, source, versions: Vec<FileVersion>, skipped_worktrees: usize }
 
-pub fn file_versions(repo: &str, subject: &str, rel_path: &str, source: Source)
-    -> Result<Vec<FileVersion>, String>;
+pub fn file_versions(repo: &str, subject: &str, rel_path: &str, source: Source) -> Result<Comparison, String>;
+pub fn list_files(repo: &str, worktree: &str, source: Source, query: Option<&str>) -> Result<FileList, String>; // capped at 500
 pub fn similar_files(repo: &str, subject: &str, rel_path: &str, in_worktree: &str)
-    -> Result<Vec<SimilarFile>, String>;
-pub fn list_files(worktree: &str, source: Source, query: Option<&str>)
-    -> Result<Vec<String>, String>;   // for the picker; capped
+    -> Result<Vec<SimilarFile>, String>;    // phase 5
+pub struct SimilarFile { pub worktree: String, pub path: String, pub similarity: u8 }
 ```
+
+Implementation note: the state table in section 3 is expressed as three fields: `state` (relation to the subject), `tracking` (tracked, untracked, ignored) and `blocked` (binary, too_large, budget, ignored). A blocked file still gets `identical` or `differs`, from its git blob id. `blob` is a git blob id (SHA-1 of the bytes) rather than a SHA-256, so core needs no hashing dependency.
 
 - **GUI:** three Tauri commands wrapping the above; a new **Compare** tab in `RepoView`. The diff is computed in the UI from the two `text` values (a small diff library), so core only moves bytes and states.
 - **CLI:** `worktree-explorer-cli compare <repo> <path> [--from <worktree>] [--committed] [--json]`, read-only.

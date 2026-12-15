@@ -1,0 +1,497 @@
+//! Read-only cross-worktree file comparison. See `docs/specs/cross-worktree-file-compare.md`.
+//!
+//! Nothing here writes to a repository or calls into `actions.rs`. Content is only read from
+//! worktree roots git itself reports for the repo, behind the limits below, and only text is
+//! ever returned to a front end.
+
+use crate::git::{self, command, exec_raw, norm_path, run};
+use serde::Serialize;
+use std::io::Read;
+use std::path::{Component, Path};
+use std::time::Duration;
+
+/// Largest file whose text is returned, per side.
+pub const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+/// Total text returned by one `file_versions` call, across all worktrees.
+pub const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+/// Worktrees examined by one call; the rest are counted in `skipped_worktrees`.
+pub const MAX_WORKTREES: usize = 32;
+/// Largest file we will hash to decide identical vs different.
+const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+/// Bytes inspected for a NUL when deciding whether a file is binary.
+const SNIFF_BYTES: usize = 8 * 1024;
+/// Cap on the file picker's result list.
+pub const MAX_LIST_FILES: usize = 500;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    /// Files as they are on disk, uncommitted edits included.
+    WorkingTree,
+    /// Files as committed at each worktree's `HEAD`.
+    Committed,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum FileState {
+    /// The worktree the comparison started from.
+    Subject,
+    /// Same bytes as the subject.
+    Identical,
+    /// Present, different bytes.
+    Differs,
+    /// No file at that path.
+    Missing,
+    /// Could not be read or compared; see `reason`.
+    Unreadable,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Tracking {
+    Tracked,
+    /// On disk, not tracked (working tree only).
+    Untracked,
+    /// On disk, ignored by git (working tree only).
+    Ignored,
+    /// Not present.
+    None,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Blocked {
+    /// NUL byte or not valid UTF-8: content is never returned.
+    Binary,
+    /// Over `MAX_PREVIEW_BYTES`.
+    TooLarge,
+    /// The call's `MAX_TOTAL_BYTES` budget was spent.
+    Budget,
+    /// Ignored files are listed but not previewed.
+    Ignored,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FileVersion {
+    pub worktree: String,
+    pub name: String,
+    pub state: FileState,
+    pub tracking: Tracking,
+    pub size: Option<u64>,
+    /// Git blob id of the bytes, used to compare without returning content.
+    pub blob: Option<String>,
+    /// Present only for previewable UTF-8 text.
+    pub text: Option<String>,
+    pub blocked: Option<Blocked>,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    pub subject: String,
+    pub path: String,
+    pub source: Source,
+    /// Subject first, then the other worktrees.
+    pub versions: Vec<FileVersion>,
+    /// Worktrees beyond `MAX_WORKTREES` that were not examined.
+    pub skipped_worktrees: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FileList {
+    pub files: Vec<String>,
+    /// More matches exist than `MAX_LIST_FILES`.
+    pub truncated: bool,
+}
+
+// ------------------------------------------------------------ validation ----
+
+/// Validate a front-end supplied relative path and return it normalised with `/` separators.
+/// Rejects empty, absolute, drive-prefixed, `..`, NUL and anything under `.git`.
+pub fn validate_rel_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("path is empty".into());
+    }
+    if path.contains('\0') {
+        return Err("path contains a NUL byte".into());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => return Err("path must not contain `..`".into()),
+            Component::RootDir | Component::Prefix(_) => return Err("path must be relative".into()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("path is empty".into());
+    }
+    if parts[0].eq_ignore_ascii_case(".git") {
+        return Err("paths inside .git are not comparable".into());
+    }
+    Ok(parts.join("/"))
+}
+
+/// The worktree root git reports for `wt`, so callers cannot make us read an arbitrary directory.
+fn known_worktree(repo: &str, wt: &str) -> Result<String, String> {
+    let want = norm_path(Path::new(wt));
+    git::worktree_paths(repo)?
+        .into_iter()
+        .find(|p| norm_path(Path::new(p)) == want)
+        .ok_or_else(|| format!("not a worktree of this repository: {wt}"))
+}
+
+// -------------------------------------------------------------- reading ----
+
+/// What one worktree holds at the path, before it is compared with the subject.
+struct Raw {
+    state: FileState, // Missing / Unreadable / Differs (meaning "present")
+    tracking: Tracking,
+    size: Option<u64>,
+    blob: Option<String>,
+    /// Full bytes when the file is previewable-sized.
+    bytes: Option<Vec<u8>>,
+    /// Set when only the first bytes were examined and a NUL showed it is binary.
+    binary_sniffed: bool,
+    reason: Option<String>,
+}
+
+impl Raw {
+    fn new(state: FileState, tracking: Tracking, reason: Option<String>) -> Raw {
+        Raw { state, tracking, size: None, blob: None, bytes: None, binary_sniffed: false, reason }
+    }
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn read_working_tree(root: &str, rel: &str) -> Raw {
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return Raw::new(FileState::Unreadable, Tracking::None, Some("worktree folder is missing".into()));
+    }
+    let full = root_path.join(rel);
+    // Every directory component must resolve inside the worktree: a symlinked directory pointing
+    // elsewhere would otherwise let a path walk out of it.
+    let canon_root = match std::fs::canonicalize(root_path) {
+        Ok(p) => p,
+        Err(e) => return Raw::new(FileState::Unreadable, Tracking::None, Some(e.to_string())),
+    };
+    let parent = full.parent().unwrap_or(root_path);
+    match std::fs::canonicalize(parent) {
+        Ok(p) if p.starts_with(&canon_root) => {}
+        Ok(_) => return Raw::new(FileState::Unreadable, Tracking::None, Some("path escapes the worktree".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Raw::new(FileState::Missing, Tracking::None, None),
+        Err(e) => return Raw::new(FileState::Unreadable, Tracking::None, Some(e.to_string())),
+    }
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Raw::new(FileState::Missing, Tracking::None, None),
+        Err(e) => return Raw::new(FileState::Unreadable, Tracking::None, Some(e.to_string())),
+    };
+    let tracking = working_tracking(root, rel);
+    let mut raw = Raw::new(FileState::Differs, tracking, None);
+
+    if meta.file_type().is_symlink() {
+        // Shown as its target text; never followed.
+        match std::fs::read_link(&full) {
+            Ok(t) => {
+                let b = t.to_string_lossy().into_owned().into_bytes();
+                raw.size = Some(b.len() as u64);
+                raw.blob = Some(blob_id(&b));
+                raw.bytes = Some(b);
+            }
+            Err(e) => return Raw::new(FileState::Unreadable, tracking, Some(e.to_string())),
+        }
+        return raw;
+    }
+    if !meta.is_file() {
+        return Raw::new(FileState::Unreadable, tracking, Some("not a regular file".into()));
+    }
+    let size = meta.len();
+    raw.size = Some(size);
+    // Ignored files are listed and hashed, never read into the preview.
+    if tracking == Tracking::Ignored {
+    } else if size <= MAX_PREVIEW_BYTES {
+        match std::fs::read(&full) {
+            Ok(b) => raw.bytes = Some(b),
+            Err(e) => return Raw::new(FileState::Unreadable, tracking, Some(e.to_string())),
+        }
+    } else {
+        let mut head = vec![0u8; SNIFF_BYTES.min(size as usize)];
+        match std::fs::File::open(&full).and_then(|mut f| f.read_exact(&mut head)) {
+            Ok(()) => raw.binary_sniffed = head.contains(&0),
+            Err(e) => return Raw::new(FileState::Unreadable, tracking, Some(e.to_string())),
+        }
+    }
+    if size <= MAX_HASH_BYTES {
+        raw.blob = hash_file(root, &full);
+    }
+    raw
+}
+
+fn working_tracking(root: &str, rel: &str) -> Tracking {
+    let lit = format!(":(literal){rel}");
+    if run(root, &["ls-files", "-z", "--", &lit]).map(|o| !o.is_empty()).unwrap_or(false) {
+        return Tracking::Tracked;
+    }
+    if run(root, &["check-ignore", "-q", "--no-index", "--", rel]).is_ok() {
+        return Tracking::Ignored;
+    }
+    Tracking::Untracked
+}
+
+fn hash_file(root: &str, full: &Path) -> Option<String> {
+    let mut c = command(root, true);
+    c.args(["hash-object", "--no-filters", "--"]).arg(full);
+    let o = exec_raw(c, GIT_TIMEOUT).ok()?;
+    if !o.ok {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Git's blob object id (SHA-1 of `blob <len>\0<bytes>`), computed locally for symlink targets.
+fn blob_id(bytes: &[u8]) -> String {
+    let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+    data.extend_from_slice(bytes);
+    sha1(&data)
+}
+
+fn sha1(data: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+fn read_committed(root: &str, rel: &str) -> Raw {
+    if !Path::new(root).is_dir() {
+        return Raw::new(FileState::Unreadable, Tracking::None, Some("worktree folder is missing".into()));
+    }
+    if run(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]).is_err() {
+        return Raw::new(FileState::Unreadable, Tracking::None, Some("no commit".into()));
+    }
+    let spec = format!("HEAD:{rel}");
+    let blob = match run(root, &["rev-parse", "--verify", "-q", &spec]) {
+        Ok(o) => o.trim().to_string(),
+        Err(_) => return Raw::new(FileState::Missing, Tracking::None, None),
+    };
+    if run(root, &["cat-file", "-t", &blob]).map(|t| t.trim() != "blob").unwrap_or(true) {
+        return Raw::new(FileState::Unreadable, Tracking::Tracked, Some("not a file".into()));
+    }
+    let size: u64 = match run(root, &["cat-file", "-s", &blob]).ok().and_then(|s| s.trim().parse().ok()) {
+        Some(n) => n,
+        None => return Raw::new(FileState::Unreadable, Tracking::Tracked, Some("could not read size".into())),
+    };
+    let mut raw = Raw::new(FileState::Differs, Tracking::Tracked, None);
+    raw.size = Some(size);
+    raw.blob = Some(blob.clone());
+    if size <= MAX_PREVIEW_BYTES {
+        let mut c = command(root, true);
+        c.args(["cat-file", "blob", &blob]);
+        match exec_raw(c, GIT_TIMEOUT) {
+            Ok(o) if o.ok => raw.bytes = Some(o.stdout),
+            Ok(o) => return Raw::new(FileState::Unreadable, Tracking::Tracked, Some(String::from_utf8_lossy(&o.stderr).trim().to_string())),
+            Err(e) => return Raw::new(FileState::Unreadable, Tracking::Tracked, Some(e)),
+        }
+    }
+    raw
+}
+
+fn read_one(root: &str, rel: &str, source: Source) -> Raw {
+    match source {
+        Source::WorkingTree => read_working_tree(root, rel),
+        Source::Committed => read_committed(root, rel),
+    }
+}
+
+// ------------------------------------------------------------- compare ----
+
+/// Compare `rel_path` in `subject` against every other worktree of `repo`.
+pub fn file_versions(repo: &str, subject: &str, rel_path: &str, source: Source) -> Result<Comparison, String> {
+    let rel = validate_rel_path(rel_path)?;
+    let subject_root = known_worktree(repo, subject)?;
+    let mut roots: Vec<String> = vec![subject_root.clone()];
+    let subj_norm = norm_path(Path::new(&subject_root));
+    for p in git::worktree_paths(repo)? {
+        if norm_path(Path::new(&p)) != subj_norm {
+            roots.push(p);
+        }
+    }
+    let skipped = roots.len().saturating_sub(MAX_WORKTREES);
+    roots.truncate(MAX_WORKTREES);
+
+    let mut budget = MAX_TOTAL_BYTES;
+    let mut subject_blob: Option<String> = None;
+    let mut subject_size: Option<u64> = None;
+    let mut versions = Vec::with_capacity(roots.len());
+
+    for (i, root) in roots.iter().enumerate() {
+        let raw = read_one(root, &rel, source);
+        let is_subject = i == 0;
+        if is_subject {
+            match raw.state {
+                FileState::Missing => return Err(format!("{rel} does not exist in the subject worktree")),
+                FileState::Unreadable => {
+                    return Err(format!("{rel} cannot be read in the subject worktree: {}", raw.reason.unwrap_or_default()))
+                }
+                _ => {}
+            }
+            subject_blob = raw.blob.clone();
+            subject_size = raw.size;
+        }
+
+        let mut v = FileVersion {
+            worktree: root.clone(),
+            name: Path::new(root).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| root.clone()),
+            state: raw.state,
+            tracking: raw.tracking,
+            size: raw.size,
+            blob: raw.blob.clone(),
+            text: None,
+            blocked: None,
+            reason: raw.reason.clone(),
+        };
+
+        if raw.state == FileState::Differs {
+            // Relation to the subject.
+            v.state = if is_subject {
+                FileState::Subject
+            } else {
+                match (&raw.blob, &subject_blob) {
+                    (Some(a), Some(b)) if a == b => FileState::Identical,
+                    (Some(_), Some(_)) => FileState::Differs,
+                    _ if raw.size.is_some() && subject_size.is_some() && raw.size != subject_size => FileState::Differs,
+                    _ => {
+                        v.reason = Some("too large to compare".into());
+                        FileState::Unreadable
+                    }
+                }
+            };
+
+            // Whether the content may be returned.
+            if raw.tracking == Tracking::Ignored {
+                v.blocked = Some(Blocked::Ignored);
+            } else if let Some(bytes) = &raw.bytes {
+                if is_binary(bytes) {
+                    v.blocked = Some(Blocked::Binary);
+                } else if (bytes.len() as u64) > budget {
+                    v.blocked = Some(Blocked::Budget);
+                } else {
+                    budget -= bytes.len() as u64;
+                    // Valid UTF-8 was just checked.
+                    v.text = String::from_utf8(bytes.clone()).ok();
+                }
+            } else if raw.binary_sniffed {
+                v.blocked = Some(Blocked::Binary);
+            } else if raw.size.map(|s| s > MAX_PREVIEW_BYTES).unwrap_or(false) {
+                v.blocked = Some(Blocked::TooLarge);
+            }
+        }
+        versions.push(v);
+    }
+
+    Ok(Comparison { subject: subject_root, path: rel, source, versions, skipped_worktrees: skipped })
+}
+
+/// Files in one worktree, for a picker. `query` is a case-insensitive substring filter.
+pub fn list_files(repo: &str, worktree: &str, source: Source, query: Option<&str>) -> Result<FileList, String> {
+    let root = known_worktree(repo, worktree)?;
+    let out = match source {
+        Source::WorkingTree => run(&root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?,
+        Source::Committed => run(&root, &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?,
+    };
+    let q = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let mut files: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut seen = std::collections::HashSet::new();
+    for f in out.split('\0').filter(|f| !f.is_empty()) {
+        if let Some(q) = &q {
+            if !f.to_lowercase().contains(q.as_str()) {
+                continue;
+            }
+        }
+        if !seen.insert(f) {
+            continue;
+        }
+        if files.len() >= MAX_LIST_FILES {
+            truncated = true;
+            break;
+        }
+        files.push(f.to_string());
+    }
+    files.sort();
+    Ok(FileList { files, truncated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_matches_known_vectors() {
+        // `git hash-object` of "hello\n" is ce013625030ba8dba906f756967f9e9ca394464a.
+        assert_eq!(blob_id(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
+        assert_eq!(blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    }
+
+    #[test]
+    fn validates_paths() {
+        assert_eq!(validate_rel_path("docs/./a.md").unwrap(), "docs/a.md");
+        for bad in ["", "../x", "a/../../x", "/etc/passwd", ".git/config", ".GIT/config", "a\0b"] {
+            assert!(validate_rel_path(bad).is_err(), "{bad:?} should be rejected");
+        }
+        // an option-looking name is just a relative name; git calls here always pass `--`
+        assert_eq!(validate_rel_path("-rf").unwrap(), "-rf");
+    }
+
+    #[test]
+    fn detects_binary() {
+        assert!(is_binary(b"a\0b"));
+        assert!(is_binary(&[0xff, 0xfe, 0x41]));
+        assert!(!is_binary("héllo\n".as_bytes()));
+    }
+}
