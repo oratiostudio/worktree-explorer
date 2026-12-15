@@ -55,6 +55,8 @@ On top of that, the app may *suggest* candidates, never confirm them:
 - Nothing is compared automatically. The user must click a suggestion to open it as a one-off diff; it is never added to the table's state, never cached as a link, and never changes any status.
 - Suggestions are computed only for `missing` rows, only against text files within the size limit, and capped (at most 5 per worktree, bounded scan of at most 2,000 candidate files) so a large repo cannot stall the app. When a cap is hit the UI says so.
 
+Implementation: similarity is the share of non-blank lines two files have in common (Dice coefficient on line multisets, threshold 60%, exact-content matches shown as such). It runs only when the user asks, for a `missing` row in working-tree mode, and reads at most 200 candidates after dropping files whose size cannot match. The user opens a suggestion with a one-off pair compare (`compare_pair`); the table row stays `missing`.
+
 ## 6. Size and file-type limits
 
 Constants live in core, are the same for every front end, and are not overridable by a request parameter.

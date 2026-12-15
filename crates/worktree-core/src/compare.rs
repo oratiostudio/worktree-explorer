@@ -363,14 +363,31 @@ pub fn file_versions(repo: &str, subject: &str, rel_path: &str, source: Source) 
     }
     let skipped = roots.len().saturating_sub(MAX_WORKTREES);
     roots.truncate(MAX_WORKTREES);
+    let entries: Vec<(String, String)> = roots.into_iter().map(|r| (r, rel.clone())).collect();
+    let versions = compare_entries(&entries, source)?;
+    Ok(Comparison { subject: subject_root, path: rel, source, versions, skipped_worktrees: skipped })
+}
 
+/// Compare one file in the subject with a file at a *different* path in another worktree. This is
+/// how the user confirms a suggestion from `similar_files`: a one-off diff, never recorded.
+pub fn compare_pair(repo: &str, subject: &str, subject_path: &str, other: &str, other_path: &str, source: Source) -> Result<Comparison, String> {
+    let (sp, op) = (validate_rel_path(subject_path)?, validate_rel_path(other_path)?);
+    let (sr, or) = (known_worktree(repo, subject)?, known_worktree(repo, other)?);
+    let entries = vec![(sr.clone(), sp.clone()), (or, op)];
+    let versions = compare_entries(&entries, source)?;
+    Ok(Comparison { subject: sr, path: sp, source, versions, skipped_worktrees: 0 })
+}
+
+/// Read each `(worktree root, relative path)` and compare it with the first entry, which is the
+/// subject. Applies the preview, binary and total-byte limits.
+fn compare_entries(entries: &[(String, String)], source: Source) -> Result<Vec<FileVersion>, String> {
     let mut budget = MAX_TOTAL_BYTES;
     let mut subject_blob: Option<String> = None;
     let mut subject_size: Option<u64> = None;
-    let mut versions = Vec::with_capacity(roots.len());
+    let mut versions = Vec::with_capacity(entries.len());
 
-    for (i, root) in roots.iter().enumerate() {
-        let raw = read_one(root, &rel, source);
+    for (i, (root, rel)) in entries.iter().enumerate() {
+        let raw = read_one(root, rel, source);
         let is_subject = i == 0;
         if is_subject {
             match raw.state {
@@ -434,7 +451,7 @@ pub fn file_versions(repo: &str, subject: &str, rel_path: &str, source: Source) 
         versions.push(v);
     }
 
-    Ok(Comparison { subject: subject_root, path: rel, source, versions, skipped_worktrees: skipped })
+    Ok(versions)
 }
 
 /// Files in one worktree, for a picker. `query` is a case-insensitive substring filter.
@@ -482,6 +499,186 @@ pub fn working_file(repo: &str, worktree: &str, rel_path: &str) -> Result<String
         return Err(format!("{rel} is not a regular file"));
     }
     Ok(norm_path(&canon))
+}
+
+// ------------------------------------------------------------- similar ----
+
+/// Suggestions at or above this line-overlap percentage are offered.
+pub const SIMILARITY_THRESHOLD: u8 = 60;
+/// Suggestions returned per worktree.
+pub const MAX_SIMILAR: usize = 5;
+/// Files listed from a worktree when looking for suggestions.
+pub const MAX_SIMILAR_CANDIDATES: usize = 2_000;
+/// Candidate files actually read, after dropping those whose size cannot match.
+const MAX_SIMILAR_READS: usize = 200;
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarFile {
+    pub worktree: String,
+    pub path: String,
+    /// 0 to 100: share of non-blank lines the two files have in common.
+    pub similarity: u8,
+    /// Byte-for-byte equal. Still only a suggestion.
+    pub exact: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Similar {
+    pub matches: Vec<SimilarFile>,
+    /// A cap cut the search short, so a better match may exist.
+    pub capped: bool,
+}
+
+/// Share of non-blank lines two texts have in common (Dice coefficient on line multisets).
+pub fn similarity(a: &str, b: &str) -> u8 {
+    use std::collections::HashMap;
+    if a == b {
+        return 100;
+    }
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    let (mut na, mut nb) = (0i64, 0i64);
+    for l in a.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+        *counts.entry(l).or_insert(0) += 1;
+        na += 1;
+    }
+    let mut common = 0i64;
+    for l in b.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+        nb += 1;
+        if let Some(c) = counts.get_mut(l) {
+            if *c > 0 {
+                *c -= 1;
+                common += 1;
+            }
+        }
+    }
+    if na + nb == 0 {
+        return 0;
+    }
+    ((2 * common * 100) / (na + nb)) as u8
+}
+
+struct Candidate {
+    path: String,
+    size: u64,
+    /// Blob id, in committed mode.
+    oid: Option<String>,
+}
+
+fn candidates(root: &str, source: Source) -> Result<(Vec<Candidate>, bool), String> {
+    let mut out = Vec::new();
+    let mut capped = false;
+    match source {
+        Source::WorkingTree => {
+            let listing = run(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+            for f in listing.split('\0').filter(|f| !f.is_empty()) {
+                if out.len() >= MAX_SIMILAR_CANDIDATES {
+                    capped = true;
+                    break;
+                }
+                if validate_rel_path(f).is_err() {
+                    continue;
+                }
+                let Ok(m) = std::fs::symlink_metadata(Path::new(root).join(f)) else { continue };
+                if m.is_file() {
+                    out.push(Candidate { path: f.to_string(), size: m.len(), oid: None });
+                }
+            }
+        }
+        Source::Committed => {
+            let listing = run(root, &["ls-tree", "-r", "-l", "-z", "HEAD"])?;
+            for e in listing.split('\0').filter(|e| !e.is_empty()) {
+                // "<mode> <type> <oid> <size>\t<path>", size right-aligned
+                let Some((meta, path)) = e.split_once('\t') else { continue };
+                let f: Vec<&str> = meta.split_whitespace().collect();
+                if f.len() != 4 || f[0] == "120000" || f[1] != "blob" || validate_rel_path(path).is_err() {
+                    continue;
+                }
+                let Ok(size) = f[3].parse::<u64>() else { continue };
+                if out.len() >= MAX_SIMILAR_CANDIDATES {
+                    capped = true;
+                    break;
+                }
+                out.push(Candidate { path: path.to_string(), size, oid: Some(f[2].to_string()) });
+            }
+        }
+    }
+    Ok((out, capped))
+}
+
+fn candidate_text(root: &str, canon_root: &Path, c: &Candidate) -> Option<String> {
+    let bytes = match &c.oid {
+        Some(oid) => {
+            let mut cmd = command(root, true);
+            cmd.args(["cat-file", "blob", oid]);
+            let o = exec_raw(cmd, GIT_TIMEOUT).ok()?;
+            if !o.ok {
+                return None;
+            }
+            o.stdout
+        }
+        None => {
+            let full = Path::new(root).join(&c.path);
+            // Same containment rule as reading a compared file.
+            if !std::fs::canonicalize(full.parent()?).ok()?.starts_with(canon_root) {
+                return None;
+            }
+            std::fs::read(&full).ok()?
+        }
+    };
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES || is_binary(&bytes) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Files in `in_worktree` whose content resembles `rel_path` in `subject`, for a path that is missing
+/// there. These are **suggestions only**: nothing is matched, linked or remembered, and the user
+/// must open a candidate themselves with `compare_pair`. Text files within the preview limit only.
+pub fn similar_files(repo: &str, subject: &str, rel_path: &str, in_worktree: &str, source: Source) -> Result<Similar, String> {
+    let rel = validate_rel_path(rel_path)?;
+    let subject_root = known_worktree(repo, subject)?;
+    let root = known_worktree(repo, in_worktree)?;
+    if norm_path(Path::new(&subject_root)) == norm_path(Path::new(&root)) {
+        return Err("choose a different worktree from the one being compared against".into());
+    }
+    if read_one(&root, &rel, source).state != FileState::Missing {
+        return Err(format!("{rel} exists in that worktree; suggestions are only for missing files"));
+    }
+    let subj = read_one(&subject_root, &rel, source);
+    let subj_text = match (subj.state, subj.bytes) {
+        (FileState::Differs, Some(b)) if !is_binary(&b) => String::from_utf8(b).map_err(|_| "the file is not text".to_string())?,
+        _ => return Err("only text files within the 512 KiB preview limit can be matched".into()),
+    };
+
+    let (cands, mut capped) = candidates(&root, source)?;
+    let canon_root = std::fs::canonicalize(&root).map_err(|_| "worktree folder is missing".to_string())?;
+    let sz = subj_text.len() as f64;
+    // A file much smaller or larger than the subject cannot share 60% of its lines.
+    let mut viable: Vec<&Candidate> = cands
+        .iter()
+        .filter(|c| c.size > 0 && c.size <= MAX_PREVIEW_BYTES && (c.size as f64) >= sz * 0.3 && (c.size as f64) <= sz * 3.5)
+        .collect();
+    viable.sort_by(|a, b| (a.size as i64 - sz as i64).abs().cmp(&(b.size as i64 - sz as i64).abs()).then(a.path.cmp(&b.path)));
+    if viable.len() > MAX_SIMILAR_READS {
+        capped = true;
+        viable.truncate(MAX_SIMILAR_READS);
+    }
+    let mut matches: Vec<SimilarFile> = Vec::new();
+    for c in viable {
+        let Some(t) = candidate_text(&root, &canon_root, c) else { continue };
+        let pct = similarity(&subj_text, &t);
+        if pct >= SIMILARITY_THRESHOLD {
+            matches.push(SimilarFile { worktree: root.clone(), path: c.path.clone(), similarity: pct, exact: t == subj_text });
+        }
+    }
+    matches.sort_by(|a, b| b.similarity.cmp(&a.similarity).then(a.path.cmp(&b.path)));
+    if matches.len() > MAX_SIMILAR {
+        capped = true;
+        matches.truncate(MAX_SIMILAR);
+    }
+    Ok(Similar { matches, capped })
 }
 
 // ----------------------------------------------------------------- diff ----
@@ -668,6 +865,16 @@ mod tests {
         let d = unified_diff(&a, &b, "a", "b");
         assert!(d.truncated);
         assert!(d.text.lines().count() <= MAX_DIFF_LINES + 1);
+    }
+
+    #[test]
+    fn similarity_counts_shared_lines() {
+        assert_eq!(similarity("a\nb\nc\nd\n", "a\nb\nc\nd\n"), 100);
+        assert_eq!(similarity("a\nb\nc\nd\n", "a\nb\nc\nX\n"), 75);
+        assert_eq!(similarity("a\nb\n", "x\ny\n"), 0);
+        assert_eq!(similarity("a\n\n\nb\n", "a\nb\n"), 100, "blank lines are ignored");
+        assert_eq!(similarity("a\na\na\n", "a\n"), 50, "repeated lines are not double counted");
+        assert_eq!(similarity("", "  \n"), 0);
     }
 
     #[test]
