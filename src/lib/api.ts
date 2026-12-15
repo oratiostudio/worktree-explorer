@@ -1,4 +1,4 @@
-import type { ActionResult, CompareSource, Comparison, Diff, EditorStatus, FileList, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -33,6 +33,10 @@ export const api = {
     inTauri ? invoke<Comparison>("compare_files", { repo, subject, path, source }) : needsDesktop<Comparison>(),
   compareListFiles: (repo: string, worktree: string, source: CompareSource, query: string) =>
     inTauri ? invoke<FileList>("compare_list_files", { repo, worktree, source, query: query || null }) : needsDesktop<FileList>(),
+  compareSimilar: (repo: string, subject: string, path: string, inWorktree: string, source: CompareSource) =>
+    inTauri ? invoke<Similar>("compare_similar", { repo, subject, path, inWorktree, source }) : needsDesktop<Similar>(),
+  comparePair: (repo: string, subject: string, subjectPath: string, other: string, otherPath: string, source: CompareSource) =>
+    inTauri ? invoke<Comparison>("compare_pair", { repo, subject, subjectPath, other, otherPath, source }) : needsDesktop<Comparison>(),
   compareDiff: (a: string, b: string, aLabel: string, bLabel: string, ignoreWhitespace: boolean) =>
     inTauri ? invoke<Diff>("compare_diff", { a, b, aLabel, bLabel, ignoreWhitespace }) : needsDesktop<Diff>(),
   activeProcesses: (paths: string[]) =>

@@ -55,3 +55,5 @@ export interface Comparison { subject: string; path: string; source: CompareSour
 export interface FileList { files: string[]; truncated: boolean }
 export interface Diff { text: string; truncated: boolean; changedLines: number }
 export interface EditorStatus { open: boolean; diff: boolean }
+export interface SimilarFile { worktree: string; path: string; similarity: number; exact: boolean }
+export interface Similar { matches: SimilarFile[]; capped: boolean }

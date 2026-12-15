@@ -2,7 +2,7 @@ mod editor;
 
 use serde::Serialize;
 use worktree_core::actions::{self, ActionResult};
-use worktree_core::compare::{self, Comparison, Diff, FileList, Source};
+use worktree_core::compare::{self, Comparison, Diff, FileList, Similar, Source};
 use worktree_core::git::{self, RepoRef, Snapshot};
 use worktree_core::proc::{self, Proc};
 
@@ -33,6 +33,18 @@ async fn compare_files(repo: String, subject: String, path: String, source: Sour
 #[tauri::command]
 async fn compare_list_files(repo: String, worktree: String, source: Source, query: Option<String>) -> Result<FileList, String> {
     blocking(move || compare::list_files(&repo, &worktree, source, query.as_deref())).await?
+}
+
+/// Suggestions only: files whose content resembles `path`, for a worktree where `path` is missing.
+#[tauri::command]
+async fn compare_similar(repo: String, subject: String, path: String, in_worktree: String, source: Source) -> Result<Similar, String> {
+    blocking(move || compare::similar_files(&repo, &subject, &path, &in_worktree, source)).await?
+}
+
+/// One-off comparison of two files the user chose to pair; nothing is remembered.
+#[tauri::command]
+async fn compare_pair(repo: String, subject: String, subject_path: String, other: String, other_path: String, source: Source) -> Result<Comparison, String> {
+    blocking(move || compare::compare_pair(&repo, &subject, &subject_path, &other, &other_path, source)).await?
 }
 
 #[tauri::command]
@@ -124,6 +136,8 @@ pub fn run() {
             active_processes,
             compare_files,
             compare_list_files,
+            compare_similar,
+            compare_pair,
             compare_diff,
             editor_status,
             open_in_editor,

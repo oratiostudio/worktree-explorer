@@ -221,3 +221,94 @@ fn working_file_resolves_only_real_files_inside_a_worktree() {
         assert!(compare::working_file(s(&f.repo), s(&f.a), "leak.md").is_err(), "a link out of the worktree is refused");
     }
 }
+
+fn lines(prefix: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{prefix} line {i}\n")).collect()
+}
+
+#[test]
+fn similar_files_suggests_but_never_matches() {
+    let f = fixture("similar");
+    let body = lines("spec", 20);
+    std::fs::write(f.repo.join("docs/spec.md"), &body).unwrap();
+    // worktree a: the file was renamed and lightly edited; worktree b has nothing alike
+    std::fs::write(f.a.join("docs/renamed-spec.md"), body.replace("spec line 3", "edited")).unwrap();
+    std::fs::write(f.a.join("docs/unrelated.md"), lines("other", 20)).unwrap();
+    std::fs::write(f.b.join("docs/unrelated.md"), lines("other", 20)).unwrap();
+
+    // the table is unaffected: same-path matching says "missing"
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/spec.md", Source::WorkingTree).unwrap();
+    assert_eq!(find(&c, &f.a).state, FileState::Missing);
+
+    let r = compare::similar_files(s(&f.repo), s(&f.repo), "docs/spec.md", s(&f.a), Source::WorkingTree).unwrap();
+    assert_eq!(r.matches.len(), 1, "{:?}", r.matches);
+    assert_eq!(r.matches[0].path, "docs/renamed-spec.md");
+    assert!(r.matches[0].similarity >= 90 && !r.matches[0].exact);
+    let r = compare::similar_files(s(&f.repo), s(&f.repo), "docs/spec.md", s(&f.b), Source::WorkingTree).unwrap();
+    assert!(r.matches.is_empty());
+
+    // the suggestion is only ever opened as a one-off pair; the table state is still missing
+    let p = compare::compare_pair(s(&f.repo), s(&f.repo), "docs/spec.md", s(&f.a), "docs/renamed-spec.md", Source::WorkingTree).unwrap();
+    assert_eq!(p.versions.len(), 2);
+    assert_eq!(p.versions[1].state, FileState::Differs);
+    assert!(p.versions[1].text.as_deref().unwrap().contains("edited"));
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/spec.md", Source::WorkingTree).unwrap();
+    assert_eq!(find(&c, &f.a).state, FileState::Missing, "a suggestion never changes a row");
+}
+
+#[test]
+fn similar_files_refuses_what_it_should_not_match() {
+    let f = fixture("similar-refuse");
+    // exists in the other worktree: not a suggestion case
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "docs/a.md", s(&f.a), Source::WorkingTree).is_err());
+    // same worktree
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "docs/a.md", s(&f.repo), Source::WorkingTree).is_err());
+    // binary and over-limit subjects are not matched
+    std::fs::write(f.repo.join("x.bin"), [0u8, 1, 2]).unwrap();
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "x.bin", s(&f.a), Source::WorkingTree).is_err());
+    std::fs::write(f.repo.join("big.txt"), vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "big.txt", s(&f.a), Source::WorkingTree).is_err());
+    // bad paths and unknown worktrees
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "../x", s(&f.a), Source::WorkingTree).is_err());
+    let outside = f.repo.parent().unwrap().join("nowt");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(compare::similar_files(s(&f.repo), s(&f.repo), "docs/a.md", s(&outside), Source::WorkingTree).is_err());
+}
+
+#[test]
+fn similar_files_skips_binary_oversized_and_escaping_candidates_and_caps_results() {
+    let f = fixture("similar-skip");
+    let body = lines("note", 30);
+    std::fs::write(f.repo.join("n.md"), &body).unwrap();
+    std::fs::write(f.a.join("bin.dat"), [0u8; 600]).unwrap();
+    for i in 0..8 {
+        std::fs::write(f.a.join(format!("copy{i}.md")), &body).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let outside = f.repo.parent().unwrap().join("leak");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("n.md"), &body).unwrap();
+        std::os::unix::fs::symlink(&outside, f.a.join("linked")).unwrap();
+    }
+    let r = compare::similar_files(s(&f.repo), s(&f.repo), "n.md", s(&f.a), Source::WorkingTree).unwrap();
+    assert_eq!(r.matches.len(), compare::MAX_SIMILAR);
+    assert!(r.capped, "more than the cap matched, and the result says so");
+    assert!(r.matches.iter().all(|m| m.exact && m.path.starts_with("copy")), "{:?}", r.matches);
+}
+
+#[test]
+fn similar_files_works_on_committed_content() {
+    let f = fixture("similar-committed");
+    let body = lines("c", 20);
+    std::fs::write(f.repo.join("docs/spec.md"), &body).unwrap();
+    g(&f.repo, &["add", "."]);
+    g(&f.repo, &["commit", "-q", "-m", "spec"]);
+    std::fs::write(f.a.join("docs/moved.md"), &body).unwrap();
+    g(&f.a, &["add", "."]);
+    g(&f.a, &["commit", "-q", "-m", "moved"]);
+    let r = compare::similar_files(s(&f.repo), s(&f.repo), "docs/spec.md", s(&f.a), Source::Committed).unwrap();
+    assert_eq!(r.matches.len(), 1);
+    assert_eq!(r.matches[0].path, "docs/moved.md");
+    assert!(r.matches[0].exact);
+}
