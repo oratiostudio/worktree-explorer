@@ -3,16 +3,16 @@
 // byte-for-byte the one published for that version. When the CLI is released again, bump CLI_VERSION and
 // replace the hashes (integrations/vscode/src/release.ts holds the same pins; a test keeps them equal).
 export const REPO = 'oratiostudio/worktree-explorer'
-export const CLI_VERSION = '0.1.0'
+export const CLI_VERSION = '0.2.0'
 export const MAX_DOWNLOAD = 50 * 1024 * 1024
 
 export type Asset = { target: string; ext: 'tar.gz' | 'zip'; bin: string; sha256: string }
 
 const ASSETS: Record<string, Asset> = {
-  'darwin-arm64': { target: 'aarch64-apple-darwin', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: 'c4301ae572a4a8356980f255e16b871c884a337e72c1e06c557fab0db2130ad5' },
-  'darwin-x64': { target: 'x86_64-apple-darwin', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: '72d51c85bc8f7964fb617b10f67f363e43045c6a0146654c530fd16f795495ec' },
-  'linux-x64': { target: 'x86_64-unknown-linux-gnu', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: '13071977443f94e943bc5ca92930d0462456defc0d85d5aa4813dd7f56b4d4ee' },
-  'win32-x64': { target: 'x86_64-pc-windows-msvc', ext: 'zip', bin: 'worktree-explorer-cli.exe', sha256: '8887985c08c541ccbac8a98a822f1b089223827f77cba4b67458cdff7e9c0d83' },
+  'darwin-arm64': { target: 'aarch64-apple-darwin', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: 'a8a177bed00db27f233a0fb7c70459cca733a1111fc3c3e4b4e8a206a12dc5d1' },
+  'darwin-x64': { target: 'x86_64-apple-darwin', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: '5320f288b74e183d41318a8b92bb5e46480cfd70a211b1b05572e45f86c67575' },
+  'linux-x64': { target: 'x86_64-unknown-linux-gnu', ext: 'tar.gz', bin: 'worktree-explorer-cli', sha256: '84e587b185539af8c0fdd1778861a33fc9bccfcac639bcb4212cff72379c37a6' },
+  'win32-x64': { target: 'x86_64-pc-windows-msvc', ext: 'zip', bin: 'worktree-explorer-cli.exe', sha256: 'b0e38a7f7f4e23e1c1eb1739a22d021b3f5253a88d154133d7e3d479d801f49b' },
 }
 
 export const allAssets = (): Asset[] => Object.values(ASSETS)

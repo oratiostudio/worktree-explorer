@@ -11,7 +11,7 @@ tool, with no copy of the git logic. It does **not** clean anything up yet.
 ## Try it
 
 You need Node 22 and `worktree-explorer-cli`. The extension finds the CLI itself: a path you set, else a copy it
-downloaded, else one on your `PATH`; if none, it offers to download v0.1.0 from the project's GitHub release (macOS
+downloaded, else one on your `PATH`; if none, it offers to download v0.2.0 from the project's GitHub release (macOS
 arm64/x86_64, Linux x86_64, Windows x86_64). The file is accepted only if its SHA-256 equals the one pinned in
 `src/release.ts`. Elsewhere, build it with `cargo build --release -p worktree-cli`.
 
