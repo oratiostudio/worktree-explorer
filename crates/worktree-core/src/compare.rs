@@ -467,6 +467,121 @@ pub fn list_files(repo: &str, worktree: &str, source: Source, query: Option<&str
     Ok(FileList { files, truncated })
 }
 
+// ----------------------------------------------------------------- diff ----
+
+/// Longest diff returned, in output lines.
+pub const MAX_DIFF_LINES: usize = 5_000;
+/// Above this many cells the exact line-by-line match is skipped and the changed middle is shown
+/// as one replaced block, so a big edit cannot stall a front end.
+const MAX_LCS_CELLS: usize = 4_000_000;
+const CONTEXT: usize = 3;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Diff {
+    /// Unified diff text; empty when the two texts are equal.
+    pub text: String,
+    /// The output was cut at `MAX_DIFF_LINES`.
+    pub truncated: bool,
+    /// Added plus removed lines (before truncation).
+    pub changed_lines: usize,
+}
+
+/// A unified diff of two texts. Pure: no I/O.
+pub fn unified_diff(a: &str, b: &str, a_label: &str, b_label: &str) -> Diff {
+    if a == b {
+        return Diff { text: String::new(), truncated: false, changed_lines: 0 };
+    }
+    let av: Vec<&str> = a.split_terminator('\n').collect();
+    let bv: Vec<&str> = b.split_terminator('\n').collect();
+    let mut pre = 0;
+    while pre < av.len() && pre < bv.len() && av[pre] == bv[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < av.len() - pre && suf < bv.len() - pre && av[av.len() - 1 - suf] == bv[bv.len() - 1 - suf] {
+        suf += 1;
+    }
+    let (am, bm) = (&av[pre..av.len() - suf], &bv[pre..bv.len() - suf]);
+
+    // ops: (kind, line)
+    let mut ops: Vec<(char, &str)> = av[..pre].iter().map(|l| (' ', *l)).collect();
+    if am.len().saturating_mul(bm.len()) <= MAX_LCS_CELLS {
+        let (n, m) = (am.len(), bm.len());
+        let mut t = vec![0u32; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                t[i * (m + 1) + j] =
+                    if am[i] == bm[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && am[i] == bm[j] {
+                ops.push((' ', am[i]));
+                i += 1;
+                j += 1;
+            } else if j >= m || (i < n && t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1]) {
+                ops.push(('-', am[i]));
+                i += 1;
+            } else {
+                ops.push(('+', bm[j]));
+                j += 1;
+            }
+        }
+    } else {
+        ops.extend(am.iter().map(|l| ('-', *l)));
+        ops.extend(bm.iter().map(|l| ('+', *l)));
+    }
+    ops.extend(av[av.len() - suf..].iter().map(|l| (' ', *l)));
+
+    let changed_lines = ops.iter().filter(|o| o.0 != ' ').count();
+    let mut lines: Vec<String> = vec![format!("--- {a_label}"), format!("+++ {b_label}")];
+    if changed_lines == 0 {
+        lines.push("(same lines; the files differ only in the final newline)".into());
+    }
+    // 1-based line numbers (old, new) at the start of each op.
+    let mut pos = Vec::with_capacity(ops.len());
+    let (mut ol, mut nl) = (1usize, 1usize);
+    for o in &ops {
+        pos.push((ol, nl));
+        if o.0 != '+' {
+            ol += 1;
+        }
+        if o.0 != '-' {
+            nl += 1;
+        }
+    }
+    let changes: Vec<usize> = ops.iter().enumerate().filter(|(_, o)| o.0 != ' ').map(|(i, _)| i).collect();
+    let mut k = 0;
+    while k < changes.len() {
+        let mut last = changes[k];
+        let mut e = k + 1;
+        while e < changes.len() && changes[e] - last <= 2 * CONTEXT {
+            last = changes[e];
+            e += 1;
+        }
+        let start = changes[k].saturating_sub(CONTEXT);
+        let end = (last + CONTEXT + 1).min(ops.len());
+        let old_n = ops[start..end].iter().filter(|o| o.0 != '+').count();
+        let new_n = ops[start..end].iter().filter(|o| o.0 != '-').count();
+        let (os, ns) = pos[start];
+        lines.push(format!("@@ -{},{} +{},{} @@", if old_n == 0 { os.saturating_sub(1) } else { os }, old_n, if new_n == 0 { ns.saturating_sub(1) } else { ns }, new_n));
+        for o in &ops[start..end] {
+            lines.push(format!("{}{}", o.0, o.1));
+        }
+        k = e;
+    }
+    let truncated = lines.len() > MAX_DIFF_LINES;
+    lines.truncate(MAX_DIFF_LINES);
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if truncated {
+        text.push_str("... [diff truncated]\n");
+    }
+    Diff { text, truncated, changed_lines }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +601,37 @@ mod tests {
         }
         // an option-looking name is just a relative name; git calls here always pass `--`
         assert_eq!(validate_rel_path("-rf").unwrap(), "-rf");
+    }
+
+    #[test]
+    fn unified_diff_marks_changes_with_context() {
+        let a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let b = "1\n2\n3\n4\nFIVE\n6\n7\n8\n9\n10\n";
+        let d = unified_diff(a, b, "a/x", "b/x");
+        assert_eq!(d.changed_lines, 2);
+        assert!(d.text.contains("@@ -2,7 +2,7 @@"), "{}", d.text);
+        assert!(d.text.contains("-5\n+FIVE\n"), "{}", d.text);
+        assert!(!d.text.contains("\n 1\n"), "far lines are not context");
+        assert_eq!(unified_diff("same\n", "same\n", "a", "b").text, "");
+        let nl = unified_diff("x\n", "x", "a", "b");
+        assert!(nl.text.contains("final newline"), "{}", nl.text);
+    }
+
+    #[test]
+    fn unified_diff_handles_pure_additions_and_removals() {
+        let d = unified_diff("", "new\n", "a", "b");
+        assert!(d.text.contains("@@ -0,0 +1,1 @@") && d.text.contains("+new"), "{}", d.text);
+        let d = unified_diff("old\n", "", "a", "b");
+        assert!(d.text.contains("@@ -1,1 +0,0 @@") && d.text.contains("-old"), "{}", d.text);
+    }
+
+    #[test]
+    fn unified_diff_is_capped() {
+        let a: String = (0..20_000).map(|i| format!("a{i}\n")).collect();
+        let b: String = (0..20_000).map(|i| format!("b{i}\n")).collect();
+        let d = unified_diff(&a, &b, "a", "b");
+        assert!(d.truncated);
+        assert!(d.text.lines().count() <= MAX_DIFF_LINES + 1);
     }
 
     #[test]
