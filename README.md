@@ -154,8 +154,17 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ```bash
 npm run build                                            # typecheck + frontend build
-cargo test --workspace                                   # unit + safety tests
+npm test                                                 # UI tests + Rust workspace tests
 cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The VS Code prototype has its own checks:
+
+```bash
+cd integrations/vscode
+npm ci
+npm run build
+npm test
 ```
 
 ### Browser-only development
@@ -292,7 +301,7 @@ Windows is built and tested in CI but has had the least hands-on use; please rep
 
 ## Quality and security
 
-CI runs on every push and pull request: typecheck, build, Rust tests and Clippy on Ubuntu, macOS and Windows,
+CI runs on pushes to `main` and on pull requests: typecheck, build, Rust tests and Clippy on Ubuntu, macOS and Windows,
 `npm audit` and `cargo audit`, **CodeQL** (JavaScript/TypeScript, Rust, GitHub Actions) and dependency review.
 See [SECURITY.md](SECURITY.md) to report a vulnerability and [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
 
