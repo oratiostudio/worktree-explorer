@@ -219,6 +219,72 @@ pub fn delete_gone_branch(repo: &str, name: &str, acknowledged: bool) -> ActionR
     }
 }
 
+/// Deletes a local branch that was squash- or rebase-merged through a GitHub pull request, which `delete_branch` cannot prove and
+/// `delete_gone_branch` only allows with a warning. Needs the `pr-merge-check` feature, and makes one network call (`gh pr list`).
+///
+/// The proof is fetched here, at execution time, and never passed in: a merged pull request from this branch into the default
+/// branch whose head commit equals the branch's current tip. If the tip moved after the merge, or `gh` cannot be asked, it refuses.
+/// The default and current branches, a branch checked out in a worktree, and names that look like options are refused as everywhere else.
+#[cfg(feature = "pr-merge-check")]
+pub fn delete_branch_merged_by_pr(repo: &str, name: &str) -> ActionResult {
+    delete_branch_merged_by_pr_with(repo, name, &crate::prmerge::lookup_gh)
+}
+
+/// The lookup is a parameter only so tests can stand in for GitHub. It is private, so no caller can supply its own evidence.
+#[cfg(feature = "pr-merge-check")]
+fn delete_branch_merged_by_pr_with(
+    repo: &str,
+    name: &str,
+    lookup: &crate::prmerge::Lookup<'_>,
+) -> ActionResult {
+    if name.starts_with('-') {
+        return refuse("refusing a branch name that looks like an option");
+    }
+    let snap = match git::snapshot(repo) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    let Some(b) = snap.branches.iter().find(|b| b.name == name) else {
+        return refuse("branch not found");
+    };
+    if b.is_default || b.is_current {
+        return refuse("refusing to delete the default or current branch");
+    }
+    if let Some(wt) = &b.worktree {
+        return refuse(format!("branch is checked out in a worktree ({wt}); remove that first"));
+    }
+    let full_ref = format!("refs/heads/{name}");
+    let tip = |repo: &str| git_mut(repo, &["rev-parse", "--verify", &full_ref]).unwrap_or_default().trim().to_string();
+    let full = tip(repo);
+    if full.is_empty() {
+        return refuse("could not resolve the branch tip; not deleting");
+    }
+    if !full.starts_with(&b.sha) {
+        return refuse("branch moved since it was checked; refresh and try again");
+    }
+    let prs = match lookup(repo, name) {
+        Ok(p) => p,
+        Err(e) => return refuse(format!("not deleting: could not confirm a merged pull request ({e})")),
+    };
+    let Some(pr) = crate::prmerge::proves(&prs, &full, &snap.default_branch) else {
+        return refuse(format!(
+            "not deleting: no merged pull request into {} has this branch's current commit as its head, so its latest commits may not have been merged",
+            snap.default_branch
+        ));
+    };
+    // Re-resolve right before deleting: if the branch moved while GitHub was being asked, stop.
+    if tip(repo) != full {
+        return refuse("branch moved while checking; refresh and try again");
+    }
+    match git_mut(repo, &["branch", "-D", "--", name]) {
+        Ok(_) => ok(
+            format!("deleted branch {name}, merged by pull request #{} into {}", pr.number, snap.default_branch),
+            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+        ),
+        Err(e) => refuse(e),
+    }
+}
+
 pub fn prune_worktrees(repo: &str) -> ActionResult {
     let snap = match git::snapshot(repo) {
         Ok(s) => s,
@@ -237,5 +303,136 @@ pub fn fetch(repo: &str) -> ActionResult {
     match git::run_mut(repo, &["fetch", "--all", "--prune"], Duration::from_secs(180)) {
         Ok(out) => ok(if out.is_empty() { "already up to date".to_string() } else { out }, None),
         Err(e) => refuse(e),
+    }
+}
+
+#[cfg(all(test, feature = "pr-merge-check"))]
+mod pr_merge_tests {
+    use super::*;
+    use crate::prmerge::MergedPr;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repo with an origin where `squashed` was merged into main as a different commit (a squash merge), and the branch kept locally.
+    fn fixture(tag: &str) -> (PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("wc-prmerge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (origin, repo) = (root.join("origin.git"), root.join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        g(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        g(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "init"]);
+        g(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        g(&repo, &["push", "-q", "-u", "origin", "main"]);
+        g(&repo, &["remote", "set-head", "origin", "main"]);
+        g(&repo, &["checkout", "-q", "-b", "squashed"]);
+        std::fs::write(repo.join("b.txt"), "feature\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "feature part one"]);
+        std::fs::write(repo.join("d.txt"), "more\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "feature part two"]);
+        let tip = g(&repo, &["rev-parse", "HEAD"]);
+        g(&repo, &["checkout", "-q", "main"]);
+        // the squash merge: both commits folded into one different commit, so git cannot see the branch as merged
+        std::fs::write(repo.join("b.txt"), "feature\n").unwrap();
+        std::fs::write(repo.join("d.txt"), "more\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "feature (#9)"]);
+        g(&repo, &["push", "-q", "origin", "main"]);
+        (root, repo, tip)
+    }
+
+    fn pr(oid: &str, base: &str) -> Vec<MergedPr> {
+        vec![MergedPr { number: 9, head_ref_oid: oid.into(), base_ref_name: base.into() }]
+    }
+
+    fn branch_exists(repo: &Path, name: &str) -> bool {
+        !g(repo, &["branch", "--list", name]).is_empty()
+    }
+
+    #[test]
+    fn deletes_a_branch_whose_exact_tip_was_merged_by_a_pull_request_and_returns_a_working_undo() {
+        let (root, repo, tip) = fixture("ok");
+        let r = repo.to_str().unwrap();
+        assert!(!delete_branch(r, "squashed").ok, "git alone cannot prove a squash merge");
+        let res = delete_branch_merged_by_pr_with(r, "squashed", &|_, _| Ok(pr(&tip, "main")));
+        assert!(res.ok, "{}", res.message);
+        assert!(res.message.contains("pull request #9"), "{}", res.message);
+        assert!(!branch_exists(&repo, "squashed"));
+        let undo = res.undo.unwrap();
+        assert!(undo.contains(&tip), "{undo}");
+        g(&repo, &["branch", "squashed", &tip]);
+        assert!(branch_exists(&repo, "squashed"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_without_proof_and_leaves_the_branch_alone() {
+        let (root, repo, tip) = fixture("no");
+        let r = repo.to_str().unwrap();
+        let other = "ffffffffffffffffffffffffffffffffffffffff";
+        let cases: Vec<(&str, Result<Vec<MergedPr>, String>)> = vec![
+            ("no merged pull request", Ok(vec![])),
+            ("branch moved after the merge (different head)", Ok(pr(other, "main"))),
+            ("merged into another branch", Ok(pr(&tip, "release"))),
+            ("gh unavailable", Err("gh not found".into())),
+            ("gh output not understood", Err("unexpected output from gh".into())),
+        ];
+        for (why, answer) in cases {
+            let res = delete_branch_merged_by_pr_with(r, "squashed", &|_, _| answer.clone());
+            assert!(!res.ok && res.undo.is_none(), "{why}: {}", res.message);
+            assert!(branch_exists(&repo, "squashed"), "{why}: branch must survive");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_commit_added_after_the_merge_is_not_covered_by_the_pull_request() {
+        let (root, repo, tip) = fixture("moved");
+        let r = repo.to_str().unwrap();
+        g(&repo, &["checkout", "-q", "squashed"]);
+        std::fs::write(repo.join("c.txt"), "later\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "work after the merge"]);
+        g(&repo, &["checkout", "-q", "main"]);
+        let res = delete_branch_merged_by_pr_with(r, "squashed", &|_, _| Ok(pr(&tip, "main")));
+        assert!(!res.ok && res.message.contains("latest commits may not have been merged"), "{}", res.message);
+        assert!(branch_exists(&repo, "squashed"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_default_current_checked_out_and_option_like_branches_are_refused_even_with_a_matching_pull_request() {
+        let (root, repo, tip) = fixture("guards");
+        let r = repo.to_str().unwrap();
+        let main_tip = g(&repo, &["rev-parse", "HEAD"]);
+        let yes = |oid: String| move |_: &str, _: &str| Ok(pr(&oid, "main"));
+        assert!(!delete_branch_merged_by_pr_with(r, "main", &yes(main_tip.clone())).ok, "default");
+        assert!(!delete_branch_merged_by_pr_with(r, "--force", &yes(tip.clone())).ok, "option-like");
+        assert!(!delete_branch_merged_by_pr_with(r, "nope", &yes(tip.clone())).ok, "unknown");
+        g(&repo, &["checkout", "-q", "squashed"]);
+        assert!(!delete_branch_merged_by_pr_with(r, "squashed", &yes(tip.clone())).ok, "current");
+        g(&repo, &["checkout", "-q", "main"]);
+        let wt = repo.parent().unwrap().join("wt");
+        g(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "squashed"]);
+        let res = delete_branch_merged_by_pr_with(r, "squashed", &yes(tip));
+        assert!(!res.ok && res.message.contains("checked out in a worktree"), "{}", res.message);
+        assert!(branch_exists(&repo, "squashed") && wt.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

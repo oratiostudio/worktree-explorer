@@ -28,6 +28,9 @@ npm test
 - Keep changes focused and describe the behaviour change, not just the diff.
 - **Anything that mutates a repository must go through `crates/worktree-core/src/actions.rs`**, re-verify safety at execution
   time, and come with a test in `crates/worktree-core/tests/actions.rs` showing it refuses the unsafe case. No `--force`.
+- `worktree-core` makes no network call except a fetch the caller asks for. The one other is the opt-in `pr-merge-check` feature
+  (`actions::delete_branch_merged_by_pr`, which runs `gh pr list`); keep it behind that feature, look the evidence up inside the
+  action rather than accepting it as a parameter, and test it through the private lookup seam.
 - The CLI, the MCP server and the app are thin front ends over `crates/worktree-core`. They must not run `git` themselves or
   add a way around a refusal (no force flags, no acknowledgement parameters for MCP tools). MCP changes need a test in
   `crates/worktree-cli/tests/mcp.rs` that drives the real binary.

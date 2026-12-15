@@ -1,5 +1,15 @@
 # Security policy
 
+## Opt-in network check: squash-merged branches
+
+`worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot
+prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged` run inside the repository (30 s limit). It
+deletes the local branch only when a merged pull request from that branch into the default branch has a head commit equal to the branch's
+current tip, so commits added after the merge are never covered. The evidence is fetched inside the action and cannot be passed in; it
+refuses when `gh` is missing, signed out or returns anything unexpected, and the default, current and checked-out branches are refused
+as everywhere else. A forged "merged" pull request can only vouch for a commit that GitHub reports as the head of a pull request merged
+on the repository's own remote. Without the feature the crate makes no network call except a fetch the caller asks for.
+
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems. Use GitHub's private reporting instead:
