@@ -42,3 +42,15 @@ export interface RepoRef { path: string; name: string; viaWorktree: boolean }
 
 export interface Proc { pid: number; command: string; cwd: string; kind: "agent" | "editor" | "shell" | "other"; label: string }
 export interface ActionResult { ok: boolean; message: string; undo: string | null }
+
+export type CompareSource = "workingTree" | "committed";
+export type FileState = "subject" | "identical" | "differs" | "missing" | "unreadable";
+export type Tracking = "tracked" | "untracked" | "ignored" | "none";
+export type Blocked = "binary" | "tooLarge" | "budget" | "ignored";
+export interface FileVersion {
+  worktree: string; name: string; state: FileState; tracking: Tracking; size: number | null;
+  blob: string | null; text: string | null; blocked: Blocked | null; reason: string | null;
+}
+export interface Comparison { subject: string; path: string; source: CompareSource; versions: FileVersion[]; skippedWorktrees: number }
+export interface FileList { files: string[]; truncated: boolean }
+export interface Diff { text: string; truncated: boolean; changedLines: number }

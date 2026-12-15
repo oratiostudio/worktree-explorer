@@ -1,4 +1,5 @@
 use worktree_core::actions::{self, ActionResult};
+use worktree_core::compare::{self, Comparison, Diff, FileList, Source};
 use worktree_core::git::{self, RepoRef, Snapshot};
 use worktree_core::proc::{self, Proc};
 
@@ -19,6 +20,21 @@ async fn discover_repos(root: String) -> Result<Vec<RepoRef>, String> {
 #[tauri::command]
 async fn active_processes(paths: Vec<String>) -> Result<Vec<Proc>, String> {
     blocking(move || proc::active(&paths)).await?
+}
+
+#[tauri::command]
+async fn compare_files(repo: String, subject: String, path: String, source: Source) -> Result<Comparison, String> {
+    blocking(move || compare::file_versions(&repo, &subject, &path, source)).await?
+}
+
+#[tauri::command]
+async fn compare_list_files(repo: String, worktree: String, source: Source, query: Option<String>) -> Result<FileList, String> {
+    blocking(move || compare::list_files(&repo, &worktree, source, query.as_deref())).await?
+}
+
+#[tauri::command]
+async fn compare_diff(a: String, b: String, a_label: String, b_label: String, ignore_whitespace: bool) -> Result<Diff, String> {
+    blocking(move || compare::unified_diff_opts(&a, &b, &a_label, &b_label, ignore_whitespace)).await
 }
 
 #[tauri::command]
@@ -64,6 +80,9 @@ pub fn run() {
             repo_snapshot,
             discover_repos,
             active_processes,
+            compare_files,
+            compare_list_files,
+            compare_diff,
             remove_worktree,
             delete_branch,
             delete_gone_branch,

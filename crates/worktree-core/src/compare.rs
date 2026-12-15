@@ -5,7 +5,7 @@
 //! ever returned to a front end.
 
 use crate::git::{self, command, exec_raw, norm_path, run};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -25,7 +25,7 @@ pub const MAX_LIST_FILES: usize = 500;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
     /// Files as they are on disk, uncommitted edits included.
@@ -489,20 +489,36 @@ pub struct Diff {
 
 /// A unified diff of two texts. Pure: no I/O.
 pub fn unified_diff(a: &str, b: &str, a_label: &str, b_label: &str) -> Diff {
+    unified_diff_opts(a, b, a_label, b_label, false)
+}
+
+/// Like `unified_diff`; with `ignore_whitespace`, lines that differ only in whitespace (including
+/// CRLF vs LF) count as equal. For display only: whether files are identical is decided on bytes.
+pub fn unified_diff_opts(a: &str, b: &str, a_label: &str, b_label: &str, ignore_whitespace: bool) -> Diff {
     if a == b {
         return Diff { text: String::new(), truncated: false, changed_lines: 0 };
     }
     let av: Vec<&str> = a.split_terminator('\n').collect();
     let bv: Vec<&str> = b.split_terminator('\n').collect();
+    let key = |l: &str| -> String {
+        if ignore_whitespace {
+            l.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            l.to_string()
+        }
+    };
+    let ak: Vec<String> = av.iter().map(|l| key(l)).collect();
+    let bk: Vec<String> = bv.iter().map(|l| key(l)).collect();
     let mut pre = 0;
-    while pre < av.len() && pre < bv.len() && av[pre] == bv[pre] {
+    while pre < av.len() && pre < bv.len() && ak[pre] == bk[pre] {
         pre += 1;
     }
     let mut suf = 0;
-    while suf < av.len() - pre && suf < bv.len() - pre && av[av.len() - 1 - suf] == bv[bv.len() - 1 - suf] {
+    while suf < av.len() - pre && suf < bv.len() - pre && ak[av.len() - 1 - suf] == bk[bv.len() - 1 - suf] {
         suf += 1;
     }
     let (am, bm) = (&av[pre..av.len() - suf], &bv[pre..bv.len() - suf]);
+    let (amk, bmk) = (&ak[pre..av.len() - suf], &bk[pre..bv.len() - suf]);
 
     // ops: (kind, line)
     let mut ops: Vec<(char, &str)> = av[..pre].iter().map(|l| (' ', *l)).collect();
@@ -512,12 +528,12 @@ pub fn unified_diff(a: &str, b: &str, a_label: &str, b_label: &str) -> Diff {
         for i in (0..n).rev() {
             for j in (0..m).rev() {
                 t[i * (m + 1) + j] =
-                    if am[i] == bm[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+                    if amk[i] == bmk[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
             }
         }
         let (mut i, mut j) = (0, 0);
         while i < n || j < m {
-            if i < n && j < m && am[i] == bm[j] {
+            if i < n && j < m && amk[i] == bmk[j] {
                 ops.push((' ', am[i]));
                 i += 1;
                 j += 1;
@@ -538,7 +554,7 @@ pub fn unified_diff(a: &str, b: &str, a_label: &str, b_label: &str) -> Diff {
     let changed_lines = ops.iter().filter(|o| o.0 != ' ').count();
     let mut lines: Vec<String> = vec![format!("--- {a_label}"), format!("+++ {b_label}")];
     if changed_lines == 0 {
-        lines.push("(same lines; the files differ only in the final newline)".into());
+        lines.push("(no line differences; the files differ only in whitespace or the final newline)".into());
     }
     // 1-based line numbers (old, new) at the start of each op.
     let mut pos = Vec::with_capacity(ops.len());
@@ -615,6 +631,9 @@ mod tests {
         assert_eq!(unified_diff("same\n", "same\n", "a", "b").text, "");
         let nl = unified_diff("x\n", "x", "a", "b");
         assert!(nl.text.contains("final newline"), "{}", nl.text);
+        let ws = unified_diff_opts("a  b\r\nc\n", "a b\nc\n", "a", "b", true);
+        assert_eq!(ws.changed_lines, 0, "{}", ws.text);
+        assert!(unified_diff_opts("a  b\n", "a b\n", "a", "b", false).changed_lines > 0);
     }
 
     #[test]
