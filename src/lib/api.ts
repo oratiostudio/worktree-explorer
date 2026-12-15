@@ -1,4 +1,4 @@
-import type { ActionResult, CompareSource, Comparison, Diff, FileList, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, CompareSource, Comparison, Diff, EditorStatus, FileList, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -23,6 +23,12 @@ const refuseInBrowser = (): Promise<ActionResult> =>
 const needsDesktop = <T>(): Promise<T> => Promise.reject(new Error("The Compare view needs the desktop app (npm run tauri dev)."));
 
 export const api = {
+  editorStatus: (openTemplate: string | null, diffTemplate: string | null) =>
+    inTauri ? invoke<EditorStatus>("editor_status", { openTemplate, diffTemplate }) : Promise.resolve({ open: false, diff: false }),
+  openInEditor: (repo: string, worktree: string, path: string, template: string | null) =>
+    inTauri ? invoke<void>("open_in_editor", { repo, worktree, path, template }) : needsDesktop<void>(),
+  openDiffInEditor: (repo: string, worktreeA: string, worktreeB: string, path: string, template: string | null) =>
+    inTauri ? invoke<void>("open_diff_in_editor", { repo, worktreeA, worktreeB, path, template }) : needsDesktop<void>(),
   compareFiles: (repo: string, subject: string, path: string, source: CompareSource) =>
     inTauri ? invoke<Comparison>("compare_files", { repo, subject, path, source }) : needsDesktop<Comparison>(),
   compareListFiles: (repo: string, worktree: string, source: CompareSource, query: string) =>

@@ -467,6 +467,23 @@ pub fn list_files(repo: &str, worktree: &str, source: Source, query: Option<&str
     Ok(FileList { files, truncated })
 }
 
+/// Absolute path of a regular file in a worktree's working tree, for handing to an editor.
+/// Validates the relative path, requires `worktree` to be a worktree of `repo`, and refuses
+/// anything that is not a regular file or that resolves (through symlinks) outside the worktree.
+pub fn working_file(repo: &str, worktree: &str, rel_path: &str) -> Result<String, String> {
+    let rel = validate_rel_path(rel_path)?;
+    let root = known_worktree(repo, worktree)?;
+    let canon_root = std::fs::canonicalize(&root).map_err(|_| "worktree folder is missing".to_string())?;
+    let canon = std::fs::canonicalize(Path::new(&root).join(&rel)).map_err(|_| format!("{rel} does not exist in that worktree"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("path escapes the worktree".into());
+    }
+    if !canon.is_file() {
+        return Err(format!("{rel} is not a regular file"));
+    }
+    Ok(norm_path(&canon))
+}
+
 // ----------------------------------------------------------------- diff ----
 
 /// Longest diff returned, in output lines.
