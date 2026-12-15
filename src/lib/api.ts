@@ -1,4 +1,4 @@
-import type { ActionResult, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, CompareSource, Comparison, Diff, FileList, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -20,7 +20,15 @@ export const isDesktop = inTauri;
 const refuseInBrowser = (): Promise<ActionResult> =>
   Promise.resolve({ ok: false, message: "Cleanup actions need the desktop app (npm run tauri dev).", undo: null });
 
+const needsDesktop = <T>(): Promise<T> => Promise.reject(new Error("The Compare view needs the desktop app (npm run tauri dev)."));
+
 export const api = {
+  compareFiles: (repo: string, subject: string, path: string, source: CompareSource) =>
+    inTauri ? invoke<Comparison>("compare_files", { repo, subject, path, source }) : needsDesktop<Comparison>(),
+  compareListFiles: (repo: string, worktree: string, source: CompareSource, query: string) =>
+    inTauri ? invoke<FileList>("compare_list_files", { repo, worktree, source, query: query || null }) : needsDesktop<FileList>(),
+  compareDiff: (a: string, b: string, aLabel: string, bLabel: string, ignoreWhitespace: boolean) =>
+    inTauri ? invoke<Diff>("compare_diff", { a, b, aLabel, bLabel, ignoreWhitespace }) : needsDesktop<Diff>(),
   activeProcesses: (paths: string[]) =>
     inTauri
       ? invoke<Proc[]>("active_processes", { paths })
