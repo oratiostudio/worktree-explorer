@@ -6,3 +6,5 @@ pub mod actions;
 pub mod compare;
 pub mod git;
 pub mod proc;
+#[cfg(feature = "pr-merge-check")]
+pub mod prmerge;
