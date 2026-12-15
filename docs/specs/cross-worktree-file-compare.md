@@ -1,6 +1,6 @@
 # Spec: cross-worktree file compare
 
-Status: draft, not implemented.
+Status: implemented in 0.2.0 (phases 1 to 5). Integrations pick it up when their pinned CLI is bumped.
 
 ## 1. Goal
 
@@ -86,7 +86,7 @@ The app is read-only; editing happens in the user's editor.
 
 Implementation: the commands are templates such as `code {path}` and `code --diff {a} {b}`, split into words (double quotes keep spaces) and run directly. The program word must be literal. Paths are resolved by `worktree_core::compare::working_file`, which requires a regular file inside a worktree of the repo, so a symlink out of the worktree is refused. Defaults look in PATH and the usual VS Code install spots, since a desktop app often has a minimal PATH. The templates are stored in the app's local storage.
 
-Open question (section 11): the repository also ships a VS Code extension (`integrations/vscode`). The desktop app itself has no editor-launch code today, so this spec adds one; whether the extension should also get a "compare across worktrees" command is separate.
+The repository also ships a VS Code extension (`integrations/vscode`). The desktop app had no editor-launch code before this feature, so this spec added it; the extension gets no compare command for now (section 11).
 
 ## 8. Path validation
 
@@ -147,11 +147,11 @@ Implementation note: the state table in section 3 is expressed as three fields: 
 - **MCP:** one read-only tool, `compare_file`, returning states and a unified diff per differing pair (same size limits). It gets no editor-launch tool.
 - Editor launching (section 7) is a GUI-only concern and lives in `src-tauri`, not core.
 
-## 11. Open questions
+## 11. Decisions
 
-1. Is a similarity threshold of 60% right for "possible match", or should v1 suggest exact-content (same blob hash) matches only?
-2. Should "Open diff in editor" write both sides to temp files when one side is committed-mode content? (Leaning no: v1 disables it, section 7.)
-3. Does the VS Code extension get its own compare command, or does it only ever open the desktop app's view?
+1. **Similarity threshold:** keep 60% line overlap; exact matches are marked as such. Still only suggestions.
+2. **Diff in editor for committed content:** stays disabled. There is no file on disk, and the app does not write temp files.
+3. **Integrations:** the VS Code extension and Claude mod pick up compare by bumping their pinned CLI to 0.2.0 after the release is published. No new compare UI in the extension for now.
 
 ## 12. Tests
 
