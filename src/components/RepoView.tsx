@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { Button, UnderlineNav } from "@primer/react";
-import { DownloadIcon, SyncIcon, RepoIcon, GitBranchIcon, FileDirectoryIcon, TrashIcon, WorkflowIcon, GitCommitIcon } from "@primer/octicons-react";
+import { DownloadIcon, SyncIcon, RepoIcon, GitBranchIcon, FileDirectoryIcon, TrashIcon, WorkflowIcon, GitCommitIcon, DiffIcon } from "@primer/octicons-react";
 import type { Proc, Snapshot } from "../lib/types";
 import type { Icon } from "@primer/octicons-react";
 import { gitGraphCode, topologyCode } from "../lib/mermaid";
@@ -10,9 +10,10 @@ import { api, isDesktop } from "../lib/api";
 import { WorktreesTable } from "./WorktreesTable";
 import { BranchesTable } from "./BranchesTable";
 import { CleanupTab } from "./CleanupTab";
+import { CompareTab } from "./CompareTab";
 import { MermaidView } from "./MermaidView";
 
-type Tab = "worktrees" | "branches" | "cleanup" | "topology" | "history";
+type Tab = "worktrees" | "branches" | "compare" | "cleanup" | "topology" | "history";
 
 const LEGEND: [string, string, string][] = [
   ["success", "SAFE / merged", ""], ["attention", "needs commit / push", ""], ["done", "needs merge", ""],
@@ -81,6 +82,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
         <UnderlineNav aria-label="Repository views">
           {nav("worktrees", "Worktrees", FileDirectoryIcon, wt.length)}
           {nav("branches", "Branches", GitBranchIcon, snap.branches.length)}
+          {nav("compare", "Compare", DiffIcon)}
           {nav("cleanup", "Cleanup", TrashIcon)}
           {nav("topology", "Topology", WorkflowIcon)}
           {nav("history", "History", GitCommitIcon)}
@@ -98,6 +100,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
         </>
       )}
       {tab === "branches" && <BranchesTable snap={snap} onChanged={onRefresh} />}
+      {tab === "compare" && <CompareTab snap={snap} home={home} />}
       {tab === "cleanup" && <CleanupTab snap={snap} activity={activity} onChanged={onRefresh} />}
       {tab === "topology" && (
         <Box title="Repo → worktrees → branches → origin" icon={<WorkflowIcon size={16} />}>
