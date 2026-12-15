@@ -3,5 +3,6 @@
 //! out to git themselves, so every safety check stays in one place.
 
 pub mod actions;
+pub mod compare;
 pub mod git;
 pub mod proc;

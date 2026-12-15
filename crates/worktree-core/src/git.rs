@@ -219,8 +219,14 @@ pub(crate) struct Output {
     pub stderr: String,
 }
 
+pub(crate) struct RawOutput {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 /// Run a command with a hard timeout so a hung git/network call can't freeze the app.
-pub(crate) fn exec(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+pub(crate) fn exec_raw(mut cmd: Command, timeout: Duration) -> Result<RawOutput, String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("failed to run {}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut so = child.stdout.take().ok_or("no stdout")?;
@@ -252,14 +258,20 @@ pub(crate) fn exec(mut cmd: Command, timeout: Duration) -> Result<Output, String
             Err(e) => return Err(e.to_string()),
         }
     };
+    Ok(RawOutput { ok: status.success(), stdout: t_out.join().unwrap_or_default(), stderr: t_err.join().unwrap_or_default() })
+}
+
+/// Like `exec_raw`, with output decoded lossily as text.
+pub(crate) fn exec(cmd: Command, timeout: Duration) -> Result<Output, String> {
+    let o = exec_raw(cmd, timeout)?;
     Ok(Output {
-        ok: status.success(),
-        stdout: String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned(),
-        stderr: String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned(),
+        ok: o.ok,
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
     })
 }
 
-fn run(dir: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(dir: &str, args: &[&str]) -> Result<String, String> {
     let mut c = command(dir, true);
     c.args(args);
     let o = exec(c, Duration::from_secs(60))?;
@@ -424,6 +436,12 @@ struct RawWt {
     bare: bool,
     locked: Option<String>,
     prunable: Option<String>,
+}
+
+/// Paths of the non-bare worktrees of a repository (the main checkout first), as git reports them.
+pub(crate) fn worktree_paths(repo: &str) -> Result<Vec<String>, String> {
+    let out = run(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktrees(&out).into_iter().filter(|w| !w.bare).map(|w| w.path).collect())
 }
 
 fn parse_worktrees(out: &str) -> Vec<RawWt> {

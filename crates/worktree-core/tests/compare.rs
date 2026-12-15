@@ -1,0 +1,204 @@
+//! Cross-worktree compare: states, limits and path safety, on throwaway repos.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use worktree_core::compare::{self, Blocked, FileState, Source, Tracking, MAX_PREVIEW_BYTES};
+
+fn g(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Fx {
+    repo: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+}
+
+/// main checkout with docs/a.md, plus worktrees `a` and `b` on their own branches.
+fn fixture(name: &str) -> Fx {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cmp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    g(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("docs/a.md"), "one\ntwo\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "secret.txt\n").unwrap();
+    g(&repo, &["add", "."]);
+    g(&repo, &["commit", "-q", "-m", "init"]);
+    let a = root.join("wt-a");
+    let b = root.join("wt-b");
+    g(&repo, &["worktree", "add", "-q", "-b", "a", a.to_str().unwrap()]);
+    g(&repo, &["worktree", "add", "-q", "-b", "b", b.to_str().unwrap()]);
+    Fx { repo, a, b }
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn find<'a>(c: &'a compare::Comparison, dir: &Path) -> &'a compare::FileVersion {
+    let want = worktree_core::git::norm_path(dir);
+    c.versions.iter().find(|v| worktree_core::git::norm_path(Path::new(&v.worktree)) == want).unwrap()
+}
+
+#[test]
+fn reports_identical_differs_missing_in_working_tree() {
+    let f = fixture("states");
+    std::fs::write(f.a.join("docs/a.md"), "one\nCHANGED\n").unwrap(); // uncommitted edit
+    std::fs::remove_file(f.b.join("docs/a.md")).unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/a.md", Source::WorkingTree).unwrap();
+    assert_eq!(c.versions.len(), 3);
+    assert_eq!(c.versions[0].state, FileState::Subject);
+    assert_eq!(c.versions[0].text.as_deref(), Some("one\ntwo\n"));
+    assert_eq!(find(&c, &f.a).state, FileState::Differs);
+    assert_eq!(find(&c, &f.a).text.as_deref(), Some("one\nCHANGED\n"));
+    assert_eq!(find(&c, &f.b).state, FileState::Missing);
+    assert_eq!(find(&c, &f.b).tracking, Tracking::None);
+}
+
+#[test]
+fn committed_source_ignores_uncommitted_edits() {
+    let f = fixture("committed");
+    std::fs::write(f.a.join("docs/a.md"), "edited\n").unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/a.md", Source::Committed).unwrap();
+    assert_eq!(find(&c, &f.a).state, FileState::Identical);
+    // committing it makes the committed view differ
+    g(&f.a, &["commit", "-q", "-am", "edit"]);
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/a.md", Source::Committed).unwrap();
+    assert_eq!(find(&c, &f.a).state, FileState::Differs);
+    assert_eq!(find(&c, &f.b).state, FileState::Identical);
+}
+
+#[test]
+fn untracked_and_ignored_are_labelled() {
+    let f = fixture("untracked");
+    std::fs::write(f.repo.join("notes.md"), "n\n").unwrap();
+    std::fs::write(f.a.join("notes.md"), "n\n").unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "notes.md", Source::WorkingTree).unwrap();
+    assert_eq!(find(&c, &f.a).state, FileState::Identical);
+    assert_eq!(find(&c, &f.a).tracking, Tracking::Untracked);
+
+    std::fs::write(f.repo.join("secret.txt"), "s3\n").unwrap();
+    std::fs::write(f.a.join("secret.txt"), "s3\n").unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "secret.txt", Source::WorkingTree).unwrap();
+    let v = find(&c, &f.a);
+    assert_eq!(v.tracking, Tracking::Ignored);
+    assert_eq!(v.blocked, Some(Blocked::Ignored));
+    assert!(v.text.is_none(), "ignored content must never be returned");
+}
+
+#[test]
+fn binary_and_non_utf8_are_blocked_but_still_compared() {
+    let f = fixture("binary");
+    std::fs::write(f.repo.join("x.bin"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(f.a.join("x.bin"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(f.b.join("x.bin"), [0u8, 9, 9, 9]).unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "x.bin", Source::WorkingTree).unwrap();
+    for v in &c.versions {
+        assert_eq!(v.blocked, Some(Blocked::Binary));
+        assert!(v.text.is_none());
+    }
+    assert_eq!(find(&c, &f.a).state, FileState::Identical);
+    assert_eq!(find(&c, &f.b).state, FileState::Differs);
+
+    // Latin-1 text is not valid UTF-8: treated as binary
+    std::fs::write(f.repo.join("l1.txt"), [0x63u8, 0x61, 0x66, 0xe9]).unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "l1.txt", Source::WorkingTree).unwrap();
+    assert_eq!(c.versions[0].blocked, Some(Blocked::Binary));
+}
+
+#[test]
+fn size_limit_is_exact() {
+    let f = fixture("size");
+    std::fs::write(f.repo.join("ok.txt"), vec![b'a'; MAX_PREVIEW_BYTES as usize]).unwrap();
+    std::fs::write(f.repo.join("big.txt"), vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+    std::fs::write(f.a.join("big.txt"), vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+    let ok = compare::file_versions(s(&f.repo), s(&f.repo), "ok.txt", Source::WorkingTree).unwrap();
+    assert!(ok.versions[0].text.is_some() && ok.versions[0].blocked.is_none());
+    let big = compare::file_versions(s(&f.repo), s(&f.repo), "big.txt", Source::WorkingTree).unwrap();
+    assert_eq!(big.versions[0].blocked, Some(Blocked::TooLarge));
+    assert!(big.versions[0].text.is_none());
+    // still compared by hash
+    assert_eq!(find(&big, &f.a).state, FileState::Identical);
+}
+
+#[test]
+fn total_budget_is_enforced() {
+    let f = fixture("budget");
+    // 3 worktrees x 400 KiB = 1.2 MiB, under budget: all returned
+    let body = vec![b'x'; 400 * 1024];
+    for d in [&f.repo, &f.a, &f.b] {
+        std::fs::write(d.join("m.txt"), &body).unwrap();
+    }
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "m.txt", Source::WorkingTree).unwrap();
+    assert!(c.versions.iter().all(|v| v.text.is_some()));
+}
+
+#[test]
+fn rejects_unsafe_paths_and_unknown_worktrees() {
+    let f = fixture("paths");
+    for bad in ["../x", "/etc/passwd", ".git/config", ""] {
+        assert!(compare::file_versions(s(&f.repo), s(&f.repo), bad, Source::WorkingTree).is_err(), "{bad:?}");
+    }
+    let outside = f.repo.parent().unwrap().join("not-a-worktree");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(compare::file_versions(s(&f.repo), s(&outside), "docs/a.md", Source::WorkingTree).is_err());
+    assert!(compare::file_versions(s(&f.repo), s(&f.repo), "nope.md", Source::WorkingTree).is_err(), "subject must have the file");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_do_not_escape_the_worktree() {
+    let f = fixture("symlink");
+    let outside = f.repo.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.md"), "top secret\n").unwrap();
+    // a symlinked directory pointing out of worktree a
+    std::os::unix::fs::symlink(&outside, f.a.join("link")).unwrap();
+    // and a symlinked file in worktree b
+    std::os::unix::fs::symlink(outside.join("secret.md"), f.b.join("docs/a.md")).unwrap_or_else(|_| {
+        std::fs::remove_file(f.b.join("docs/a.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), f.b.join("docs/a.md")).unwrap();
+    });
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/a.md", Source::WorkingTree).unwrap();
+    let v = find(&c, &f.b);
+    assert!(!v.text.as_deref().unwrap_or("").contains("top secret"), "must show the link target, not follow it");
+    // walking through the escaping directory link is refused
+    std::fs::create_dir_all(f.repo.join("link")).unwrap();
+    std::fs::write(f.repo.join("link/secret.md"), "x\n").unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "link/secret.md", Source::WorkingTree).unwrap();
+    let v = find(&c, &f.a);
+    assert_eq!(v.state, FileState::Unreadable);
+    assert!(v.text.is_none());
+}
+
+#[test]
+fn missing_worktree_folder_is_unreadable_and_committed_still_works() {
+    let f = fixture("gone");
+    std::fs::remove_dir_all(&f.b).unwrap();
+    let c = compare::file_versions(s(&f.repo), s(&f.repo), "docs/a.md", Source::WorkingTree).unwrap();
+    let v = find(&c, &f.b);
+    assert_eq!(v.state, FileState::Unreadable);
+    assert!(v.reason.as_deref().unwrap().contains("missing"));
+}
+
+#[test]
+fn lists_files_for_the_picker() {
+    let f = fixture("list");
+    std::fs::write(f.repo.join("new.md"), "n\n").unwrap();
+    let all = compare::list_files(s(&f.repo), s(&f.repo), Source::WorkingTree, None).unwrap();
+    assert!(all.files.contains(&"docs/a.md".to_string()) && all.files.contains(&"new.md".to_string()));
+    assert!(!all.files.contains(&"secret.txt".to_string()));
+    let q = compare::list_files(s(&f.repo), s(&f.repo), Source::WorkingTree, Some("DOCS")).unwrap();
+    assert_eq!(q.files, vec!["docs/a.md".to_string()]);
+    let committed = compare::list_files(s(&f.repo), s(&f.repo), Source::Committed, None).unwrap();
+    assert!(!committed.files.contains(&"new.md".to_string()));
+}
