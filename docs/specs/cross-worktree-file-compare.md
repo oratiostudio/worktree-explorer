@@ -82,6 +82,8 @@ The app is read-only; editing happens in the user's editor.
 - If no editor is found, the action is disabled with a tooltip saying why. A "Copy path" action is always available.
 - Committed-mode content has no file on disk. "Open in editor" is disabled for that source, and the diff view stays the only way to read it.
 
+Implementation: the commands are templates such as `code {path}` and `code --diff {a} {b}`, split into words (double quotes keep spaces) and run directly. The program word must be literal. Paths are resolved by `worktree_core::compare::working_file`, which requires a regular file inside a worktree of the repo, so a symlink out of the worktree is refused. Defaults look in PATH and the usual VS Code install spots, since a desktop app often has a minimal PATH. The templates are stored in the app's local storage.
+
 Open question (section 11): the repository also ships a VS Code extension (`integrations/vscode`). The desktop app itself has no editor-launch code today, so this spec adds one; whether the extension should also get a "compare across worktrees" command is separate.
 
 ## 8. Path validation

@@ -202,3 +202,22 @@ fn lists_files_for_the_picker() {
     let committed = compare::list_files(s(&f.repo), s(&f.repo), Source::Committed, None).unwrap();
     assert!(!committed.files.contains(&"new.md".to_string()));
 }
+
+#[test]
+fn working_file_resolves_only_real_files_inside_a_worktree() {
+    let f = fixture("wfile");
+    let ok = compare::working_file(s(&f.repo), s(&f.a), "docs/a.md").unwrap();
+    assert!(ok.ends_with("wt-a/docs/a.md"), "{ok}");
+    for bad in ["../x", "/etc/passwd", ".git/config", "docs", "nope.md"] {
+        assert!(compare::working_file(s(&f.repo), s(&f.a), bad).is_err(), "{bad:?}");
+    }
+    let outside = f.repo.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(compare::working_file(s(&f.repo), s(&outside), "x").is_err(), "not a worktree of the repo");
+    #[cfg(unix)]
+    {
+        std::fs::write(outside.join("secret.md"), "s\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), f.a.join("leak.md")).unwrap();
+        assert!(compare::working_file(s(&f.repo), s(&f.a), "leak.md").is_err(), "a link out of the worktree is refused");
+    }
+}

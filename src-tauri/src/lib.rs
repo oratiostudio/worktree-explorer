@@ -1,3 +1,6 @@
+mod editor;
+
+use serde::Serialize;
 use worktree_core::actions::{self, ActionResult};
 use worktree_core::compare::{self, Comparison, Diff, FileList, Source};
 use worktree_core::git::{self, RepoRef, Snapshot};
@@ -35,6 +38,45 @@ async fn compare_list_files(repo: String, worktree: String, source: Source, quer
 #[tauri::command]
 async fn compare_diff(a: String, b: String, a_label: String, b_label: String, ignore_whitespace: bool) -> Result<Diff, String> {
     blocking(move || compare::unified_diff_opts(&a, &b, &a_label, &b_label, ignore_whitespace)).await
+}
+
+#[derive(Serialize)]
+struct EditorStatus {
+    open: bool,
+    diff: bool,
+}
+
+/// Whether the configured (or default) editor commands can be found. Templates are the user's own setting.
+#[tauri::command]
+async fn editor_status(open_template: Option<String>, diff_template: Option<String>) -> Result<EditorStatus, String> {
+    blocking(move || EditorStatus {
+        open: editor::available(open_template.as_deref().unwrap_or(editor::DEFAULT_OPEN)),
+        diff: editor::available(diff_template.as_deref().unwrap_or(editor::DEFAULT_DIFF)),
+    })
+    .await
+}
+
+/// Open one working-tree file in the editor. The file is resolved and checked by core first.
+#[tauri::command]
+async fn open_in_editor(repo: String, worktree: String, path: String, template: Option<String>) -> Result<(), String> {
+    blocking(move || {
+        let file = compare::working_file(&repo, &worktree, &path)?;
+        let argv = editor::build(template.as_deref().unwrap_or(editor::DEFAULT_OPEN), &[("path", &file)])?;
+        editor::launch(&argv)
+    })
+    .await?
+}
+
+/// Open the same path from two worktrees in the editor's diff view.
+#[tauri::command]
+async fn open_diff_in_editor(repo: String, worktree_a: String, worktree_b: String, path: String, template: Option<String>) -> Result<(), String> {
+    blocking(move || {
+        let a = compare::working_file(&repo, &worktree_a, &path)?;
+        let b = compare::working_file(&repo, &worktree_b, &path)?;
+        let argv = editor::build(template.as_deref().unwrap_or(editor::DEFAULT_DIFF), &[("a", &a), ("b", &b)])?;
+        editor::launch(&argv)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -83,6 +125,9 @@ pub fn run() {
             compare_files,
             compare_list_files,
             compare_diff,
+            editor_status,
+            open_in_editor,
+            open_diff_in_editor,
             remove_worktree,
             delete_branch,
             delete_gone_branch,
