@@ -142,7 +142,7 @@ fn read_only_server_lists_only_read_tools() {
     let f = fixture("list-ro");
     let mut c = Client::start(&f.root, false);
     let r = c.request("tools/list", json!({}));
-    assert_eq!(names(&r), ["list_repos", "repo_snapshot", "active_processes"]);
+    assert_eq!(names(&r), ["list_repos", "repo_snapshot", "active_processes", "compare_file"]);
     for t in r["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
     }
@@ -153,8 +153,8 @@ fn write_server_lists_destructive_tools_with_hints() {
     let f = fixture("list-rw");
     let mut c = Client::start(&f.root, true);
     let r = c.request("tools/list", json!({}));
-    assert_eq!(names(&r).len(), 6);
-    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"] != "list_repos" && t["name"] != "repo_snapshot" && t["name"] != "active_processes") {
+    assert_eq!(names(&r).len(), 7);
+    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"] != "list_repos" && t["name"] != "repo_snapshot" && t["name"] != "active_processes" && t["name"] != "compare_file") {
         assert_eq!(t["annotations"]["destructiveHint"], true, "{}", t["name"]);
         assert!(t["inputSchema"]["required"].as_array().unwrap().iter().any(|x| x == "reason"));
     }
@@ -292,6 +292,47 @@ fn delete_branch_needs_a_reason_then_succeeds_for_merged_work() {
     let (e, t) = c.call("delete_branch", json!({"repo": s(&f.repo), "name": "feature/merged", "reason": "merged"}));
     assert!(!e && t.contains("undo"), "{t}");
     assert!(!branches(&f.repo).contains("feature/merged"));
+}
+
+#[test]
+fn compare_file_returns_states_and_diffs_without_full_content() {
+    let f = fixture("compare");
+    let a = f.root.join("wt-a");
+    let b = f.root.join("wt-b");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "a", s(&a)]);
+    g(&f.repo, &["worktree", "add", "-q", "-b", "b", s(&b)]);
+    std::fs::write(a.join("a.txt"), "changed").unwrap();
+    std::fs::remove_file(b.join("a.txt")).unwrap();
+    let mut c = Client::start(&f.root, false);
+    let (e, t) = c.call("compare_file", json!({"repo": s(&f.repo), "path": "a.txt"}));
+    assert!(!e, "{t}");
+    let v: Value = serde_json::from_str(&t).unwrap();
+    let rows = v["versions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["state"], "subject");
+    let ra = rows.iter().find(|r| r["name"] == "wt-a").unwrap();
+    assert_eq!(ra["state"], "differs");
+    assert!(ra["diff"].as_str().unwrap().contains("+changed"), "{ra}");
+    assert!(ra.get("text").is_none(), "full content is not returned");
+    assert_eq!(rows.iter().find(|r| r["name"] == "wt-b").unwrap()["state"], "missing");
+
+    // committed source ignores the uncommitted edit
+    let (e, t) = c.call("compare_file", json!({"repo": s(&f.repo), "path": "a.txt", "source": "committed"}));
+    assert!(!e, "{t}");
+    assert!(t.contains("\"identical\""), "{t}");
+
+    // bad input is refused
+    for args in [
+        json!({"repo": s(&f.repo), "path": "../x"}),
+        json!({"repo": s(&f.repo), "path": "a.txt", "source": "nope"}),
+        json!({"repo": s(&f.repo), "path": "a.txt", "from": s(&f.root)}),
+    ] {
+        let (e, _) = c.call("compare_file", args.clone());
+        assert!(e, "{args}");
+    }
+    // a repo outside the roots is refused like every other tool
+    let (e, _) = c.call("compare_file", json!({"repo": "/", "path": "a.txt"}));
+    assert!(e);
 }
 
 // ---- the same refusals as the app, reached through MCP ----

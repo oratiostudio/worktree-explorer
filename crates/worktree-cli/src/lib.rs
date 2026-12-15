@@ -4,6 +4,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use worktree_core::actions::{self, ActionResult};
+use worktree_core::compare::{self, Comparison, FileState, Source};
 use worktree_core::git::{self, Snapshot};
 use worktree_core::proc;
 
@@ -16,12 +17,19 @@ USAGE:
   worktree-explorer-cli scan [--root DIR] [--json]
   worktree-explorer-cli snapshot <repo> [--json]
   worktree-explorer-cli processes <repo> [--json]
+  worktree-explorer-cli compare <repo> <path> [--from WORKTREE] [--committed] [--diff] [--json]
   worktree-explorer-cli remove-worktree <repo> <worktree-path> [--yes]
   worktree-explorer-cli delete-branch <repo> <branch> [--yes]
   worktree-explorer-cli prune <repo> [--yes]
   worktree-explorer-cli fetch <repo>
   worktree-explorer-cli mcp [--root DIR]... [--allow-writes]
   worktree-explorer-cli --help | --version
+
+`compare` shows how one file (a path relative to the worktree root) differs across every worktree of
+the repo. It is read-only. --from picks the worktree to compare against (default: the main checkout),
+--committed compares each worktree's HEAD instead of the files on disk, and --diff adds a unified diff
+for each worktree that differs. Only same-path files are matched; binary and large files are never
+printed, only compared.
 
 `scan` defaults to ~/GitHub. Needs git 2.41 or newer. `processes` needs `lsof` (macOS/Linux).
 
@@ -40,12 +48,15 @@ pub struct Opts {
     yes: bool,
     roots: Vec<String>,
     allow_writes: bool,
+    from: Option<String>,
+    committed: bool,
+    diff: bool,
     help: bool,
     positional: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { json: false, yes: false, roots: vec![], allow_writes: false, help: false, positional: vec![] };
+    let mut o = Opts { json: false, yes: false, roots: vec![], allow_writes: false, from: None, committed: false, diff: false, help: false, positional: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -60,6 +71,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.roots.push(v.clone());
             }
             "--allow-writes" => o.allow_writes = true,
+            "--committed" => o.committed = true,
+            "--diff" => o.diff = true,
+            "--from" => {
+                let v = it.next().ok_or("--from needs a worktree path")?;
+                if v.starts_with('-') {
+                    return Err(format!("--from needs a worktree path, got `{v}`"));
+                }
+                o.from = Some(v.clone());
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => o.positional.push(a.clone()),
         }
@@ -110,6 +130,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "scan" => scan(&opts, out),
         "snapshot" => one_repo(&opts, err).and_then(|r| snapshot(&r, &opts, out)),
         "processes" => one_repo(&opts, err).and_then(|r| processes(&r, &opts, out)),
+        "compare" => compare_cmd(&opts, out),
         "mcp" => mcp::serve_stdio(&opts, err),
         "remove-worktree" => remove_worktree(&opts, out),
         "delete-branch" => delete_branch(&opts, out),
@@ -136,7 +157,7 @@ fn check_shape(cmd: &str, o: &Opts) -> Result<(), String> {
         "scan" => (0, true, false),
         "mcp" => (0, true, true),
         "snapshot" | "processes" | "prune" | "fetch" => (1, false, false),
-        "remove-worktree" | "delete-branch" => (2, false, false),
+        "remove-worktree" | "delete-branch" | "compare" => (2, false, false),
         _ => return Ok(()), // unknown commands are reported by the caller
     };
     if o.positional.len() != positional {
@@ -147,6 +168,9 @@ fn check_shape(cmd: &str, o: &Opts) -> Result<(), String> {
     }
     if cmd == "scan" && o.roots.len() > 1 {
         return Err("`scan` takes one --root".into());
+    }
+    if cmd != "compare" && (o.from.is_some() || o.committed || o.diff) {
+        return Err(format!("`{cmd}` does not take --from, --committed or --diff"));
     }
     if !takes_writes && o.allow_writes {
         return Err(format!("`{cmd}` does not take --allow-writes"));
@@ -225,6 +249,56 @@ fn processes(repo: &str, o: &Opts, out: &mut dyn Write) -> Result<(), String> {
         writeln!(out, "{:>7}  {:<7} {:<14} {:<16} {}", p.pid, p.kind, p.label, p.command, p.cwd).map_err(|e| e.to_string())?;
     }
     writeln!(out, "{} live processes in worktrees", procs.len()).map_err(|e| e.to_string())
+}
+
+fn compare_cmd(o: &Opts, out: &mut dyn Write) -> Result<(), String> {
+    let [repo, path] = o.positional.as_slice() else {
+        return Err("expected <repo> and <path>".into());
+    };
+    let source = if o.committed { Source::Committed } else { Source::WorkingTree };
+    let subject = o.from.clone().unwrap_or_else(|| repo.clone());
+    let c = compare::file_versions(repo, &subject, path, source)?;
+    if o.json {
+        return emit_json(out, &c);
+    }
+    text_compare(&c, o.diff, out).map_err(|e| e.to_string())
+}
+
+fn text_compare(c: &Comparison, with_diff: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let src = if c.source == Source::Committed { "committed (HEAD)" } else { "working tree" };
+    writeln!(out, "{}   [{src}]   against {}", c.path, c.subject)?;
+    let subject_text = c.versions.first().and_then(|v| v.text.as_deref());
+    for v in &c.versions {
+        let state = match v.state {
+            FileState::Subject => "subject",
+            FileState::Identical => "identical",
+            FileState::Differs => "differs",
+            FileState::Missing => "missing",
+            FileState::Unreadable => "unreadable",
+        };
+        let mut note = Vec::new();
+        if !matches!(v.tracking, compare::Tracking::Tracked | compare::Tracking::None) {
+            note.push(format!("{:?}", v.tracking).to_lowercase());
+        }
+        if let Some(b) = v.blocked {
+            note.push(format!("content withheld: {b:?}").to_lowercase());
+        }
+        if let Some(r) = &v.reason {
+            note.push(r.clone());
+        }
+        let size = v.size.map(|n| format!("{n} B")).unwrap_or_default();
+        writeln!(out, "  {:<10} {:<28} {:>10}  {}", state, v.name, size, note.join("; "))?;
+        if with_diff && v.state == FileState::Differs {
+            if let (Some(a), Some(b)) = (subject_text, v.text.as_deref()) {
+                let d = compare::unified_diff(a, b, &format!("{} (subject)", c.subject), &v.worktree);
+                writeln!(out, "{}", d.text.trim_end())?;
+            }
+        }
+    }
+    if c.skipped_worktrees > 0 {
+        writeln!(out, "{} more worktree(s) were not examined (limit {})", c.skipped_worktrees, compare::MAX_WORKTREES)?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------- changing commands ----

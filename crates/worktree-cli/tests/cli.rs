@@ -216,3 +216,42 @@ fn prune_and_fetch_run() {
     assert!(run_in(&repo, &["fetch", d]).status.success());
     assert_eq!(run_in(&repo, &["fetch", "/definitely/not/a/repo"]).status.code(), Some(1));
 }
+
+#[test]
+fn compare_prints_states_and_diffs_and_is_read_only() {
+    let (root, repo) = fixture("compare");
+    let wt = root.join("wt-x");
+    g(&repo, &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()]);
+    std::fs::write(wt.join("a.txt"), "edited").unwrap();
+    let r = repo.to_str().unwrap();
+
+    let o = cli(&["compare", r, "a.txt", "--diff"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let s = text(&o.stdout);
+    assert!(s.contains("subject") && s.contains("differs") && s.contains("wt-x"), "{s}");
+    assert!(s.contains("-a\n+edited"), "{s}");
+
+    let o = cli(&["compare", r, "a.txt", "--json", "--committed"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["source"], "committed");
+    assert_eq!(v["versions"][1]["state"], "identical");
+
+    // --from picks the subject
+    let o = cli(&["compare", r, "a.txt", "--from", wt.to_str().unwrap(), "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["versions"][0]["name"], "wt-x");
+
+    // the file is never touched
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "edited");
+}
+
+#[test]
+fn compare_rejects_bad_usage_and_unsafe_paths() {
+    let (_, repo) = fixture("compare-bad");
+    let r = repo.to_str().unwrap();
+    assert_eq!(cli(&["compare", r]).status.code(), Some(2));
+    assert_eq!(cli(&["compare", r, "a.txt", "--from"]).status.code(), Some(2));
+    assert_eq!(cli(&["snapshot", r, "--diff"]).status.code(), Some(2));
+    assert_eq!(cli(&["compare", r, "../etc/passwd"]).status.code(), Some(1));
+    assert_eq!(cli(&["compare", r, "nope.txt"]).status.code(), Some(1));
+}

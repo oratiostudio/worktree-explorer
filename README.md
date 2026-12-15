@@ -227,6 +227,7 @@ Claude Desktop (`claude_desktop_config.json`):
 | Tool | Needs `--allow-writes` | What it does |
 | --- | --- | --- |
 | `list_repos`, `repo_snapshot`, `active_processes` | no | Inspect repos, worktrees, branches, safety status and live processes |
+| `compare_file` | no | Compare one file across a repo's worktrees (same path only): state per worktree and a unified diff for text files. Binary and large files are compared but never returned |
 | `remove_worktree`, `delete_branch`, `prune_worktrees` | yes | Guarded cleanup; each needs a `reason`, which is written to the server's stderr log |
 
 Rules that hold however the server is started:
