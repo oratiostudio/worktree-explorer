@@ -9,6 +9,7 @@ use crate::same_path;
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use worktree_core::actions;
+use worktree_core::compare::{self, FileState, Source};
 use worktree_core::git;
 use worktree_core::proc;
 
@@ -216,6 +217,38 @@ impl Server<'_> {
                 let paths: Vec<String> = git::snapshot(&repo)?.worktrees.into_iter().map(|w| w.path).collect();
                 json_text(&proc::active(&paths)?)
             }
+            "compare_file" => {
+                let repo = self.repo(args)?;
+                let path = arg_req(args, "path")?;
+                let from = arg_opt(args, "from")?.unwrap_or_else(|| repo.clone());
+                let source = match arg_opt(args, "source")?.as_deref() {
+                    None | Some("workingTree") => Source::WorkingTree,
+                    Some("committed") => Source::Committed,
+                    Some(_) => return Err("`source` must be \"workingTree\" or \"committed\"".into()),
+                };
+                let c = compare::file_versions(&repo, &from, &path, source)?;
+                let subject_text = c.versions.first().and_then(|v| v.text.clone());
+                // Text is returned as a unified diff per differing worktree, not as full copies.
+                let versions: Vec<Value> = c
+                    .versions
+                    .iter()
+                    .map(|v| {
+                        let diff = match (&subject_text, &v.text) {
+                            (Some(a), Some(b)) if v.state == FileState::Differs => Some(compare::unified_diff(a, b, "subject", &v.name)),
+                            _ => None,
+                        };
+                        json!({
+                            "worktree": v.worktree, "name": v.name, "state": v.state, "tracking": v.tracking,
+                            "size": v.size, "blocked": v.blocked, "reason": v.reason,
+                            "diff": diff.as_ref().map(|d| d.text.as_str()), "diffTruncated": diff.as_ref().map(|d| d.truncated),
+                        })
+                    })
+                    .collect();
+                json_text(&json!({
+                    "subject": c.subject, "path": c.path, "source": c.source,
+                    "skippedWorktrees": c.skipped_worktrees, "versions": versions,
+                }))
+            }
             "remove_worktree" => {
                 let repo = self.repo(args)?;
                 let path = arg_req(args, "path")?;
@@ -282,7 +315,7 @@ impl Server<'_> {
     }
 }
 
-const READ_TOOLS: [&str; 3] = ["list_repos", "repo_snapshot", "active_processes"];
+const READ_TOOLS: [&str; 4] = ["list_repos", "repo_snapshot", "active_processes", "compare_file"];
 // No fetch tool on purpose: `git fetch` runs helpers named in a repo's own config (core.sshCommand,
 // credential.helper, ...), which a model must not be able to trigger. Fetch stays a CLI command.
 const WRITE_TOOLS: [&str; 3] = ["remove_worktree", "delete_branch", "prune_worktrees"];
@@ -359,6 +392,12 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
              json!({"repo": repo_prop()}), vec!["repo"]),
         read("active_processes", "Live processes (agents, editors, shells) whose working directory is inside the repo's worktrees.",
              json!({"repo": repo_prop()}), vec!["repo"]),
+        read("compare_file", "Compare one file (path relative to the worktree root) across every worktree of a repo. Read-only; same-path matching only. Returns each worktree's state (identical, differs, missing, unreadable), whether it is tracked, and a unified diff against the subject for text files that differ. Binary and large files are compared but their content is withheld.",
+             json!({"repo": repo_prop(),
+                    "path": {"type": "string", "description": "File path relative to the worktree root, e.g. docs/spec.md"},
+                    "from": {"type": "string", "description": "Worktree path to compare against (default: the repo's main checkout)"},
+                    "source": {"type": "string", "enum": ["workingTree", "committed"], "description": "workingTree (default) includes uncommitted edits; committed compares each worktree's HEAD"}}),
+             vec!["repo", "path"]),
     ];
     if allow_writes {
         t.push(write("remove_worktree", "Remove one worktree. Refuses anything with uncommitted, unpushed or unmerged work, locks, non-regenerable ignored files (such as .env) or live processes. Cannot be forced.",
