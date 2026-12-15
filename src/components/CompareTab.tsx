@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "@primer/react";
 import { DiffIcon } from "@primer/octicons-react";
-import type { Blocked, CompareSource, Comparison, Diff, EditorStatus, FileState, FileVersion, Snapshot } from "../lib/types";
+import type { Blocked, CompareSource, Comparison, Diff, EditorStatus, FileState, FileVersion, Similar, Snapshot } from "../lib/types";
 import { shortPath } from "../lib/format";
 import { api } from "../lib/api";
 import { Box, BranchChip, StatusLabel } from "./ui";
@@ -48,6 +48,9 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
   const [diffTpl, setDiffTpl] = useState(() => stored("wte.editorDiff"));
   const [editor, setEditor] = useState<EditorStatus>({ open: false, diff: false });
   const [note, setNote] = useState<string | null>(null);
+  // Suggestions are opt-in per worktree and are never shown as a state. `adhoc` is a one-off pair the user chose.
+  const [similar, setSimilar] = useState<Record<string, Similar | "loading">>({});
+  const [adhoc, setAdhoc] = useState<{ title: string; subject: FileVersion; other: FileVersion } | null>(null);
 
   const saveTpl = (key: string, set: (v: string) => void) => (v: string) => { set(v); try { localStorage.setItem(key, v); } catch { /* private mode */ } };
   useEffect(() => {
@@ -78,7 +81,7 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
   }, [snap.path, subject, source, query]);
 
   useEffect(() => {
-    setCmp(null); setPick(null); setDiff(null);
+    setCmp(null); setPick(null); setDiff(null); setSimilar({}); setAdhoc(null);
     if (!path || !subject) return;
     let live = true;
     api.compareFiles(snap.path, subject, path, source)
@@ -87,8 +90,22 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
     return () => { live = false; };
   }, [snap, subject, path, source]);
 
-  const subjectV = cmp?.versions[0];
-  const other: FileVersion | undefined = cmp?.versions.find((v) => v.worktree === pick);
+  const findSimilar = (worktree: string) => {
+    if (!cmp) return;
+    setSimilar((m) => ({ ...m, [worktree]: "loading" }));
+    api.compareSimilar(snap.path, subject, cmp.path, worktree, source)
+      .then((r) => setSimilar((m) => ({ ...m, [worktree]: r })))
+      .catch((e) => { setSimilar((m) => { const n = { ...m }; delete n[worktree]; return n; }); setError(String(e?.message ?? e)); });
+  };
+  const openCandidate = (worktree: string, candidate: string) => {
+    if (!cmp) return;
+    api.comparePair(snap.path, subject, cmp.path, worktree, candidate, source)
+      .then((r) => { setError(null); setPick(null); setAdhoc({ title: `${cmp.path} ↔ ${candidate}`, subject: r.versions[0], other: r.versions[1] }); })
+      .catch((e) => setError(String(e?.message ?? e)));
+  };
+
+  const subjectV = adhoc ? adhoc.subject : cmp?.versions[0];
+  const other: FileVersion | undefined = adhoc ? adhoc.other : cmp?.versions.find((v) => v.worktree === pick);
 
   useEffect(() => {
     setDiff(null);
@@ -153,10 +170,33 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
                       <td>{br ? <BranchChip name={br} /> : <span className="muted">detached</span>}</td>
                       <td><StatusLabel text={stateText[v.state]} variant={stateVariant[v.state]} /></td>
                       <td className="mono">{size(v.size)}</td>
-                      <td>{notes.map((n, i) => <div key={i} className="reason">{n}</div>)}</td>
+                      <td>
+                        {notes.map((n, i) => <div key={i} className="reason">{n}</div>)}
+                        {(() => {
+                          const sim = similar[v.worktree];
+                          if (!sim || sim === "loading") return null;
+                          return (
+                            <div className="cmp-sim">
+                              {sim.matches.length === 0 && <div className="reason">No similar files found{sim.capped ? " (search was limited)" : ""}.</div>}
+                              {sim.matches.map((m) => (
+                                <div key={m.path} className="cmp-sim-row">
+                                  <span className="mono">{m.path}</span>
+                                  <span className="muted"> · {m.exact ? "identical content" : `${m.similarity}% similar`} · possible match, unconfirmed</span>
+                                  <Button size="small" onClick={() => openCandidate(m.worktree, m.path)}>Compare</Button>
+                                </div>
+                              ))}
+                              {sim.matches.length > 0 && sim.capped && <div className="reason">More candidates exist; the search or results were limited.</div>}
+                            </div>
+                          );
+                        })()}
+                      </td>
                       <td>
                         <div className="cmp-actions">
-                          {v.state === "differs" && <Button size="small" onClick={() => setPick(v.worktree)}>Show diff</Button>}
+                          {v.state === "differs" && <Button size="small" onClick={() => { setAdhoc(null); setPick(v.worktree); }}>Show diff</Button>}
+                          {v.state === "missing" && source === "workingTree" && similar[v.worktree] === undefined && (
+                            <Button size="small" title="Look for files here with similar content. Suggestions are never treated as the same file." onClick={() => findSimilar(v.worktree)}>Find possible matches</Button>
+                          )}
+                          {similar[v.worktree] === "loading" && <span className="muted">Searching…</span>}
                           {onDisk(v) && (
                             <>
                               <Button size="small" disabled={!editor.open} title={editor.open ? "Open this file in your editor" : "No editor found: set the editor command"}
@@ -181,7 +221,7 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
       )}
 
       {cmp && other && subjectV && (
-        <Box title={`${subjectV.name} ↔ ${other.name}`} right={
+        <Box title={adhoc ? `${adhoc.title} (you paired these: not a confirmed match)` : `${subjectV.name} ↔ ${other.name}`} right={
           <label className="muted"><input type="checkbox" checked={ignoreWs} onChange={(e) => setIgnoreWs(e.target.checked)} /> Ignore whitespace and line endings</label>
         }>
           {subjectV.text === null || other.text === null ? (
