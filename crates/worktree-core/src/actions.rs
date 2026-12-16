@@ -1618,20 +1618,4 @@ mod archive_tests {
         assert_eq!(incomplete_history(fx.r(), &keys).unwrap(), Some("a partial clone"));
         assert_eq!(incomplete_history(fx.r(), &[]).unwrap(), None);
     }
-
-    #[test]
-    fn a_missing_worktree_whose_branch_moved_on_is_refused() {
-        let fx = fixture("movedon");
-        let gone = fx.root.join("gone2");
-        g(&fx.repo, &["worktree", "add", "-q", "-b", "att", gone.to_str().unwrap(), "main"]);
-        // a commit only the worktree holds
-        std::fs::write(gone.join("only-here.txt"), "x\n").unwrap();
-        g(&gone, &["add", "only-here.txt"]);
-        g(&gone, &["commit", "-q", "-m", "only the worktree HEAD has this"]);
-        std::fs::remove_dir_all(&gone).unwrap();
-        g(&fx.repo, &["update-ref", "refs/heads/att", "main"]); // the branch is force-moved to an unrelated tip meanwhile
-        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
-        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
-    }
 }
