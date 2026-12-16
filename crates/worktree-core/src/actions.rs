@@ -461,7 +461,13 @@ fn archived_backup_cleanup_with(
         saved.push(diff);
     }
 
-    // --- now clean up; the backup exists and was verified
+    // --- now clean up; the backup exists and was verified. GitHub is asked once more before anything is removed: if the repository stopped
+    // being archived while the backup was made, nothing is removed and the backup stays as a copy.
+    match lookup(repo) {
+        Ok(i) if i.archived => {}
+        Ok(_) => return refuse(format!("GitHub no longer reports the repository as archived, so nothing was removed; the backup is kept at {bundle}")),
+        Err(e) => return refuse(format!("could not re-check GitHub before removing anything ({e}), so nothing was removed; the backup is kept at {bundle}")),
+    }
     let mut notes: Vec<String> = Vec::new();
     let (mut removed_wt, mut deleted_br) = (0usize, 0usize);
     for ((w, diff), patch) in plan.worktrees.iter().zip(&saved).zip(&patch_of) {
@@ -500,13 +506,10 @@ fn archived_backup_cleanup_with(
         }
     }
     if plan.stale {
-        match unplanned_stale(repo, &plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect::<Vec<_>>()) {
-            Ok(extra) if extra.is_empty() => match git_mut(repo, &["worktree", "prune"]) {
-                Ok(_) => {}
-                Err(e) => notes.push(format!("could not prune stale worktree records: {e}")),
-            },
-            Ok(extra) => notes.push(format!("did not prune: {} record(s) became stale after planning and were not checked ({})", extra.len(), extra.join(", "))),
-            Err(e) => notes.push(format!("did not prune: {e}")),
+        let planned: Vec<(String, String)> = plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect();
+        match remove_planned_stale_records(repo, &planned) {
+            Ok((_, more)) => notes.extend(more),
+            Err(e) => notes.push(format!("did not remove the stale worktree records: {e}")),
         }
     }
     // The default can change while we work (origin/HEAD moved): it is read again right before EACH deletion, must be a real local branch
@@ -743,24 +746,55 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
     git::run_bytes_cfg(dir, args, timeout, &git::filter_config(dir)?)
 }
 
-/// Stale worktree records right now that the plan did not account for. `git worktree prune` is repository-wide, so it may only run when
-/// this is empty: a record that became stale after planning never had its HEAD, parent folder or bundle coverage checked.
+/// Remove exactly the stale worktree records that were planned, and nothing else. `git worktree prune` is repository-wide, so a record
+/// that became stale after planning (never checked against the bundle) could be dropped with it, and no check can be atomic with it. What
+/// prune does for one record is delete its folder under `<git dir>/worktrees/`, so that is done here for the planned records only, each
+/// after re-checking that the folder is still gone, the record is not locked, and its HEAD is still the commit that was planned.
+/// Returns how many were removed and a note for each one left alone.
 #[cfg(feature = "archive-cleanup")]
-fn unplanned_stale(repo: &str, planned: &[(String, String)]) -> Result<Vec<String>, String> {
-    let snap = git::snapshot_unfiltered(repo).map_err(|e| format!("could not re-read the worktree list ({e})"))?;
-    let full_head = |abbrev: &str| git_mut(repo, &["rev-parse", "--verify", &format!("{abbrev}^{{commit}}")]).ok().map(|h| h.trim().to_string());
-    Ok(snap
-        .worktrees
-        .iter()
-        .filter(|w| !w.is_main && (w.missing || w.prunable.is_some() || !Path::new(&w.path).exists()))
-        // the same record means the same path and the same HEAD: one recreated or moved since planning was never checked
-        // the snapshot's HEAD is abbreviated, so it is resolved to a full id (None if it cannot be, or is ambiguous) and compared exactly
-        .filter(|w| {
-            let now = full_head(&w.head);
-            !planned.iter().any(|(p, h)| canon(p) == canon(&w.path) && now.as_deref() == Some(h.as_str()))
-        })
-        .map(|w| w.path.clone())
-        .collect())
+fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, Vec<String>), String> {
+    let common = git_mut(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not find the git directory ({e})"))?;
+    let admin_root = Path::new(common.trim()).join("worktrees");
+    let key = |p: &str| {
+        let t = canon(p);
+        if cfg!(windows) { t.to_lowercase() } else { t }
+    };
+    let (mut removed, mut notes) = (0usize, Vec::new());
+    let entries = match std::fs::read_dir(&admin_root) {
+        Ok(e) => e,
+        Err(_) => return Ok((0, notes)), // no records at all
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        // the record's own pointer back to its worktree: "<worktree>/.git"
+        let Ok(gitdir) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
+        let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']).to_string();
+        let Some((path, head)) = planned.iter().find(|(p, _)| key(p) == key(&wt)) else { continue };
+        if Path::new(path).exists() {
+            notes.push(format!("{path} exists again, so its record was kept"));
+            continue;
+        }
+        if dir.join("locked").exists() {
+            notes.push(format!("{path} was locked after planning, so its record was kept"));
+            continue;
+        }
+        // its HEAD is a commit id (detached) or a branch name; either way it must still be the planned commit
+        let raw = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
+        let raw = raw.trim();
+        let now = match raw.strip_prefix("ref: ") {
+            Some(r) => git_mut(repo, &["rev-parse", "--verify", r]).map(|h| h.trim().to_string()).unwrap_or_default(),
+            None => raw.to_string(),
+        };
+        if now != *head {
+            notes.push(format!("the record for {path} points at another commit than the one planned, so it was kept"));
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => removed += 1,
+            Err(e) => notes.push(format!("could not remove the record for {path}: {e}")),
+        }
+    }
+    Ok((removed, notes))
 }
 
 /// Has a gitlink (mode 160000, a submodule) ever been in the history of any of `revs`? A submodule's commits are not in a bundle, so an
@@ -1733,17 +1767,25 @@ mod archive_tests {
     }
 
     #[test]
-    fn stale_records_that_appear_after_planning_block_the_repository_wide_prune() {
+    fn only_the_planned_stale_records_are_removed() {
         let fx = fixture("lateprune");
+        let planned = fx.root.join("planned-wt");
         let late = fx.root.join("late-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", planned.to_str().unwrap()]);
         g(&fx.repo, &["worktree", "add", "-q", "--detach", late.to_str().unwrap()]);
-        std::fs::remove_dir_all(&late).unwrap(); // now stale, and the (empty) plan never knew about it
-        let extra = unplanned_stale(fx.r(), &[]).unwrap();
-        assert_eq!(extra.len(), 1, "{extra:?}");
-        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
-        assert!(unplanned_stale(fx.r(), &[(extra[0].clone(), head.trim().to_string())]).unwrap().is_empty());
-        // the same path with another HEAD is a different record
-        assert_eq!(unplanned_stale(fx.r(), &[(extra[0].clone(), "0000000000000000000000000000000000000000".to_string())]).unwrap().len(), 1);
+        std::fs::remove_dir_all(&planned).unwrap();
+        std::fs::remove_dir_all(&late).unwrap(); // stale as well, but the plan never knew about it
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let listed = |what: &str| g(&fx.repo, &["worktree", "list", "--porcelain"]).contains(what);
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(planned.to_str().unwrap().replace('\\', "/"), head.clone())]).unwrap();
+        assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
+        assert!(!listed("planned-wt"), "the planned record is gone");
+        assert!(listed("late-wt"), "an unplanned stale record must survive");
+        // the right path with another HEAD is a different record
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(late.to_str().unwrap().replace('\\', "/"), "0".repeat(40))]).unwrap();
+        assert_eq!(removed, 0);
+        assert!(notes.iter().any(|n| n.contains("another commit")), "{notes:?}");
+        assert!(listed("late-wt"));
     }
 
     #[test]
