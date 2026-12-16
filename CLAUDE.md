@@ -1,5 +1,5 @@
 - Put any change that mutates a repository in `crates/worktree-core/src/actions.rs`, never in the front ends.
-- Do not add a `--force` flag to any repository-mutating action.
+- Do not expose a `--force` flag on repository-mutating actions; the documented archived-cleanup path may use `git worktree remove --force` only after edits are saved to a re-verified patch.
 - Pin new or changed GitHub Actions to a full commit SHA, with the version in a trailing comment.
 - Do not commit real repository paths, mock dumps from `public/mock/`, tokens, or personal data.
 - After changing the master icon, run `npx tauri icon assets/icons/app-icon-1024.png` to regenerate platform icons.
