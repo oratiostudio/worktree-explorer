@@ -123,7 +123,7 @@ pub fn remove_worktree(repo: &str, path: &str, ack_no_process_check: bool) -> Ac
 fn prune_checked(repo: &str, worktrees: &[git::Worktree], label: &str) -> ActionResult {
     let stale: Vec<&git::Worktree> = worktrees.iter().filter(|w| !w.is_main && (w.missing || w.prunable.is_some())).collect();
     for w in &stale {
-        let parent_ok = Path::new(&w.path).parent().map(|p| p.exists()).unwrap_or(false);
+        let parent_ok = Path::new(&w.path).parent().and_then(|p| exists_strict(&p.to_string_lossy()).ok()).unwrap_or(false);
         if !parent_ok {
             return refuse(format!(
                 "refusing to prune: {} lives under a folder that is also missing (unmounted drive?). Reconnect it, or run `git worktree prune` yourself.",
@@ -1016,6 +1016,18 @@ fn recheck_worktree(repo: &str, w: &git::Worktree, saved_diff: &[u8], ack_no_pro
 
 /// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
+/// Does this path exist? Only a confirmed "not found" counts as gone; any other failure (permission, I/O) is an error, because a folder
+/// that cannot be inspected must never be treated as a missing one whose record may be pruned.
+#[cfg(feature = "archive-cleanup")]
+fn exists_strict(path: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {path} ({e})")),
+    }
+}
+
+#[cfg(feature = "archive-cleanup")]
 fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut worktrees = Vec::new();
@@ -1027,11 +1039,25 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, 
             problems.push(format!("{} is locked ({reason}); unlock it with git first", w.name));
             continue;
         }
+        // The default branch is never touched, and neither is a worktree that has it checked out (the main checkout may be on another branch).
+        if let Some(b) = w.branch.as_deref() {
+            let local_default = snap.branches.iter().any(|x| x.is_default && x.name == b);
+            if local_default || github_default == Some(b) {
+                continue;
+            }
+        }
         // The full HEAD is captured once, first, and every check below (containment, gitlinks) and the later recheck use this same value, so
         // a HEAD that moves during planning cannot slip a commit past checks made on an earlier one.
         let mut w = w.clone();
         // a prunable record's folder has lost its link to the repository, so HEAD cannot be read there (and it is refused below anyway)
-        let folder_exists = !w.missing && w.prunable.is_none() && Path::new(&w.path).exists();
+        let on_disk = match exists_strict(&w.path) {
+            Ok(e) => e,
+            Err(e) => {
+                problems.push(format!("{}: {e}", w.name));
+                continue;
+            }
+        };
+        let folder_exists = !w.missing && w.prunable.is_none() && on_disk;
         let head_args: &[&str] = &["rev-parse", "--verify", "HEAD"];
         let resolved = if folder_exists {
             git_mut(&w.path, head_args)
@@ -1062,7 +1088,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, 
             Ok(true) => problems.push(format!("{} uses submodules, whose commits and edits a branch backup cannot hold", w.name)),
             Err(e) => problems.push(format!("{}: {e}", w.name)),
         }
-        let folder_gone = w.missing || !Path::new(&w.path).exists();
+        let folder_gone = w.missing || !on_disk;
         if !folder_gone && w.prunable.is_some() {
             // git calls the record prunable although the folder is there (damaged link metadata): it could hold edits, and pruning
             // would only drop the record and leave them behind, which is not a cleanup this action can back up.
@@ -2039,5 +2065,26 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(sub.to_str().unwrap(), inside.to_str().unwrap(), true, true, &archived);
         assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
         assert!(fx.branch_exists("local-only"));
+    }
+
+    #[test]
+    fn a_worktree_on_the_default_branch_is_left_alone() {
+        let fx = fixture("defaultwt");
+        // the main checkout moves off main, and a linked worktree takes main
+        g(&fx.repo, &["checkout", "-q", "-b", "elsewhere"]);
+        let dw = fx.root.join("default-wt");
+        g(&fx.repo, &["worktree", "add", "-q", dw.to_str().unwrap(), "main"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some("main".into()) })
+        });
+        assert!(dw.exists(), "the worktree holding the default branch was removed: {}", res.message);
+        assert!(fx.branch_exists("main"));
+    }
+
+    #[test]
+    fn exists_strict_tells_gone_from_present() {
+        let fx = fixture("existsstrict");
+        assert!(exists_strict(fx.r()).unwrap());
+        assert!(!exists_strict(fx.root.join("nope").to_str().unwrap()).unwrap());
     }
 }
