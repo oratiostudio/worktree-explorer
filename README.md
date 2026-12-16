@@ -58,7 +58,7 @@ shell commands are shown, and nothing runs until you confirm.
 Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:
 
 - re-reads the repo and re-proves safety at the moment of the action (never trusts the UI's earlier view);
-- never uses `--force`, never deletes remote branches, never touches the main checkout or default branch;
+- never uses `--force` (the one exception is cleanup of a repository GitHub reports as **archived**, which first writes a verified `git bundle` and a patch of uncommitted edits, and uses it only to remove a worktree whose edits are in that patch), never deletes remote branches, never touches the main checkout or default branch;
 - refuses worktrees with uncommitted changes, unpushed or unmerged commits, a lock, or a running process inside;
 - uses `git branch -d` for merged branches, and `-D` only when every commit has a patch-equivalent in the default
   branch (rebase-merges and cherry-picks);

@@ -7,11 +7,14 @@ archived on GitHub accepts no more pushes, so commits that exist only on this ma
 The action asks GitHub through `gh repo view --json isArchived` (30 s limit), inside the action, so the answer cannot be passed in, and refuses
 unless it says `true`. Before anything is deleted it writes every local branch with `git bundle create --branches`, runs `git bundle verify`, checks
 every branch tip is in the bundle, and saves each worktree's tracked edits as a `git diff HEAD --binary` patch. File names carry a hash of the
-repository path; they are created exclusively, so nothing is overwritten and no symlink (dangling or not) is written through. The whole operation is refused, with nothing changed (not even the backup folder is created), for a locked
+repository path. The bundle is written in a private folder created exclusively, then published without overwriting anything (a hard link, or an exclusive
+create where the filesystem has none) and verified again at its final path; patches are created exclusively and re-read byte for byte before any forced
+removal. Nothing is overwritten and no symlink (dangling or not) is written through. This does not defend against a hostile process with write access to
+the backup folder that races between those steps; it keeps accidents and planted links from redirecting or replacing a backup. The whole operation is refused, with nothing changed (not even the backup folder is created), for a locked
 worktree, a running program, merge conflicts, untracked or ignored files (inspected fresh in every worktree), a detached HEAD that no local branch
-contains (stale records included), or any submodule in a branch or worktree being removed (a branch bundle cannot hold submodule commits); and the backup folder may not be inside the repository or a worktree. Immediately before each removal the worktree is checked again
+contains (stale records included), or any submodule (a gitlink, mode 160000, in a branch or worktree being removed or staged in one; a branch bundle cannot hold submodule commits), or a missing worktree whose parent folder is also missing (an unmounted drive); and the backup folder may not be inside the repository or a worktree. Immediately before each removal the worktree is checked again
 (programs, untracked/ignored files, HEAD, and the tracked diff byte for byte against the saved patch) and is kept if anything changed.
-Branches are deleted with `git update-ref -d` against the exact backed-up commit, so a branch that moved in between is kept. `--force` is used only to remove a worktree whose edits are in a saved patch. The default branch, the branch of the main
+Branches are deleted with `git update-ref -d` against the exact full backed-up commit id, so a branch that moved in between is kept. `--force` is used only to remove a worktree whose edits are in a saved patch. The default branch, the branch of the main
 checkout, remote branches and stashes are never touched. The desktop app enables the feature and looks up GitHub only when you press the button;
 the command line and MCP server do not enable it.
 
