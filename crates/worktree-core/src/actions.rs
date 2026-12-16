@@ -495,8 +495,10 @@ fn write_new(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 /// gitlink are not in it. Fails closed: if git cannot say, that is an error, not "no".
 #[cfg(feature = "archive-cleanup")]
 fn has_gitlinks(repo: &str, rev: &str) -> Result<bool, String> {
-    let out = git_mut(repo, &["ls-tree", "-r", "--format=%(objectmode)", rev]).map_err(|e| format!("could not inspect {rev} for submodules ({e})"))?;
-    Ok(out.lines().any(|l| l.trim() == "160000"))
+    // Lists every file's mode, so it gets a longer limit than the usual 60 s: a large tree must not make the whole cleanup refuse.
+    let out = git::run_bytes(repo, &["ls-tree", "-r", "--format=%(objectmode)", rev], Duration::from_secs(600))
+        .map_err(|e| format!("could not inspect {rev} for submodules ({e})"))?;
+    Ok(out.split(|b| *b == b'\n').any(|l| l.trim_ascii() == b"160000"))
 }
 
 /// Write `bytes` to `path` and check what is on disk, byte for byte, and that it is a regular file rather than a link.
