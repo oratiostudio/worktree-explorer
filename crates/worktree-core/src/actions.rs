@@ -488,7 +488,20 @@ fn archived_backup_cleanup_with(
             Err(e) => notes.push(format!("did not prune: {e}")),
         }
     }
+    // The default can change while we work (origin/HEAD moved): it is read again right before deleting, and what it names is never deleted.
+    let default_now = git::snapshot(repo).map(|s| s.default_branch);
     for (name, tip) in &plan.branches {
+        match &default_now {
+            Ok(d) if d != name => {}
+            Ok(_) => {
+                notes.push(format!("kept {name}: it is the default branch now"));
+                continue;
+            }
+            Err(e) => {
+                notes.push(format!("kept {name}: could not re-check the default branch ({e})"));
+                continue;
+            }
+        }
         match delete_branch_at(repo, name, tip) {
             Ok(()) => deleted_br += 1,
             Err(m) => notes.push(format!("kept {name}: {m}")),
@@ -799,13 +812,14 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
                 continue;
             }
         }
-        // A bundle holds branches. A detached HEAD that no branch contains would be lost with the worktree, and for a record
-        // whose folder is already gone, pruning it would drop the only reference to that commit.
-        if w.detached || w.branch.is_none() {
+        // A bundle holds branches. A HEAD that no local branch contains would be lost with the worktree: a detached one, or one whose
+        // branch was moved elsewhere while the folder was gone. For a record whose folder is already gone, pruning it would drop the
+        // only reference to that commit.
+        {
             let contained = git_mut(repo, &["for-each-ref", "--contains", &w.head, "--count=1", "--format=%(refname)", "refs/heads"]);
             if !matches!(&contained, Ok(o) if !o.trim().is_empty()) {
                 problems.push(format!(
-                    "{} has a detached HEAD at {} that no local branch contains, so a branch backup would not hold it; create a branch there first",
+                    "{} has HEAD at {} that no local branch contains (detached, or its branch moved on), so a branch backup would not hold it; create a branch there first",
                     w.name, w.head
                 ));
             }
@@ -1243,7 +1257,7 @@ mod archive_tests {
         g(&fx.repo, &["worktree", "add", "-q", "--detach", d.to_str().unwrap(), "main"]);
         commit(&d, "only-here.txt", "x\n", "commit on a detached HEAD");
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(!res.ok && res.message.contains("detached HEAD"), "{}", res.message);
+        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
         assert!(fx.branch_exists("local-only") && fx.wt.exists() && d.exists() && fx.bundles().is_empty(), "nothing may change");
 
         // the same worktree, detached at a commit a branch already holds, loses nothing
@@ -1372,7 +1386,7 @@ mod archive_tests {
         commit(&d, "only-here.txt", "x\n", "commit on a detached HEAD");
         std::fs::remove_dir_all(&d).unwrap();
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(!res.ok && res.message.contains("detached HEAD"), "{}", res.message);
+        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
         assert!(g(&fx.repo, &["worktree", "list"]).contains("staled"), "the record must not be pruned");
         assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
     }
@@ -1603,5 +1617,21 @@ mod archive_tests {
         assert!(keys.iter().any(|k| k == "extensions.partialclone"), "{keys:?}");
         assert_eq!(incomplete_history(fx.r(), &keys).unwrap(), Some("a partial clone"));
         assert_eq!(incomplete_history(fx.r(), &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_missing_worktree_whose_branch_moved_on_is_refused() {
+        let fx = fixture("movedon");
+        let gone = fx.root.join("gone2");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "att", gone.to_str().unwrap(), "main"]);
+        // a commit only the worktree holds
+        std::fs::write(gone.join("only-here.txt"), "x\n").unwrap();
+        g(&gone, &["add", "only-here.txt"]);
+        g(&gone, &["commit", "-q", "-m", "only the worktree HEAD has this"]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        g(&fx.repo, &["update-ref", "refs/heads/att", "main"]); // the branch is force-moved to an unrelated tip meanwhile
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
     }
 }
