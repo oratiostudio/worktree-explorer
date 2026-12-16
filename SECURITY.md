@@ -18,6 +18,23 @@ Branches are deleted with `git update-ref -d` against the exact full backed-up c
 checkout, remote branches and stashes are never touched. The desktop app enables the feature and looks up GitHub only when you press the button;
 the command line and MCP server do not enable it.
 
+### Known limitations of archived-repository cleanup
+
+These are accepted and documented rather than open bugs. Reports that only restate one of them are not new findings.
+
+- **Checks are not atomic with the removal.** Every check (worktree clean, no program running, HEAD and diff unchanged, GitHub says archived and which branch is
+  the default) is repeated immediately before the step it guards, but git offers no way to make a check and a deletion one operation. A program started, a
+  branch moved, or a default branch changed by someone else inside that gap of milliseconds can still be missed. This needs another actor working on the same
+  repository at the very moment of the cleanup; do not run it while something else is using the repository.
+- **The backup is the safety net, not the checks.** If anything does slip through, the verified bundle (every local branch) and the saved patches (tracked
+  edits) are the way back. Untracked and ignored files are refused rather than backed up, except regenerable build output (`node_modules`, `target`, ...).
+- **Process detection is best effort.** It uses `lsof` (macOS and Linux). Where `lsof` is missing or gives only a partial list, which is always the case on Windows, the
+  action says so and requires an explicit acknowledgement in the dialog.
+- **Owner-only permissions apply on Unix.** On Windows the backup folder keeps whatever access list it inherits.
+- **Not exercised everywhere.** The Unix-only parts (`lsof`, file modes) run in CI only, and the feature has had no field use on a real archived repository.
+  Try it on a throwaway archived repository before relying on it.
+- **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
+
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot

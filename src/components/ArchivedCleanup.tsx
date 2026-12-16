@@ -109,6 +109,9 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
           <div className="reason" style={{ marginBottom: 12 }}>
             Refused outright, with nothing changed, if a worktree is locked, has a program running in it, has merge conflicts, or has untracked or ignored files (a bundle cannot hold those). The one exception is regenerable build output such as <code>node_modules</code> or <code>target</code>, which is deleted with the worktree.
           </div>
+          <div className="flash warn" style={{ marginBottom: 12 }}>
+            This is the one action that removes worktrees with <code>--force</code>. Its safety checks run just before each step but cannot be atomic, so do not use the repository from anywhere else while it runs. The verified backup is what you fall back on. See "Known limitations" in SECURITY.md.
+          </div>
           <label style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
             <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} style={{ marginTop: 4 }} />
             <span>The repository is archived and I have what I need from it. I understand restoring means fetching from the backup.</span>

@@ -755,8 +755,14 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
 fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, Vec<String>), String> {
     let common = git_mut(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not find the git directory ({e})"))?;
     let admin_root = Path::new(common.trim()).join("worktrees");
+    // The folder is gone, so only its parent can be resolved; that settles /var vs /private/var and 8.3 short names, which git's own
+    // record and the worktree list may spell differently.
     let key = |p: &str| {
-        let t = canon(p);
+        let path = Path::new(p);
+        let t = match (path.parent().and_then(|d| std::fs::canonicalize(d).ok()), path.file_name()) {
+            (Some(d), Some(n)) => canon(&d.join(n).to_string_lossy()),
+            _ => canon(p),
+        };
         if cfg!(windows) { t.to_lowercase() } else { t }
     };
     let (mut removed, mut notes) = (0usize, Vec::new());
