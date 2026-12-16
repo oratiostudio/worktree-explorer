@@ -386,7 +386,14 @@ fn archived_backup_cleanup_with(
         let r = fold(&resolve_planned(root).unwrap_or_else(|_| canon(root)));
         dir_cmp == r || dir_cmp.starts_with(&format!("{}/", r.trim_end_matches('/')))
     };
-    if inside(repo) || plan.worktrees.iter().any(|w| inside(&w.path)) || plan.stale_paths.iter().any(|p| inside(p)) {
+    // git accepts a subdirectory as the repository, so the roots that matter are the ones git resolves: the checkout's top level and the
+    // main worktree, not whatever string the caller passed.
+    let toplevel = match git_mut(repo, &["rev-parse", "--show-toplevel"]) {
+        Ok(t) => t.trim().to_string(),
+        Err(_) => String::new(), // a bare repository has none; the main worktree list below still applies
+    };
+    let main_wt: Vec<String> = snap.worktrees.iter().filter(|w| w.is_main).map(|w| w.path.clone()).collect();
+    if inside(repo) || (!toplevel.is_empty() && inside(&toplevel)) || main_wt.iter().any(|p| inside(p)) || plan.worktrees.iter().any(|w| inside(&w.path)) || plan.stale_paths.iter().any(|p| inside(p)) {
         return refuse("the backup folder must be outside the repository and its worktrees, which are about to be cleaned");
     }
     if let Err(e) = std::fs::create_dir_all(backup_dir) {
@@ -2021,5 +2028,16 @@ mod archive_tests {
         write_new(f.to_str().unwrap(), b"data").unwrap();
         sync_path(f.to_str().unwrap()).unwrap();
         assert!(sync_path(fx.backups.join("missing").to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_backup_folder_inside_the_repository_is_refused_when_the_caller_passes_a_subdirectory() {
+        let fx = fixture("subdirrepo");
+        let sub = fx.repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let inside = fx.repo.join("backups-inside");
+        let res = archived_backup_cleanup_with(sub.to_str().unwrap(), inside.to_str().unwrap(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"));
     }
 }
