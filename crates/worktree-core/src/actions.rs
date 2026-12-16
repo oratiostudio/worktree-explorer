@@ -362,9 +362,12 @@ fn archived_backup_cleanup_with(
 
     // --- the backup, checked before anything is removed. Decide where it goes before creating anything,
     // so a refused path leaves no folder behind.
-    let dir_canon = resolve_planned(backup_dir);
+    let dir_canon = match resolve_planned(backup_dir) {
+        Ok(d) => d,
+        Err(e) => return refuse(format!("choose another backup folder: {e}")),
+    };
     let inside = |root: &str| {
-        let r = resolve_planned(root);
+        let r = resolve_planned(root).unwrap_or_else(|_| canon(root));
         dir_canon == r || dir_canon.starts_with(&format!("{}/", r.trim_end_matches('/')))
     };
     if inside(repo) || plan.worktrees.iter().any(|w| inside(&w.path)) || plan.stale_paths.iter().any(|p| inside(p)) {
@@ -588,13 +591,14 @@ fn safe_component(s: &str) -> String {
 }
 
 /// Where `p` will really be once it exists: the deepest existing ancestor is resolved (symlinks, `\\?\`, case), the rest appended.
-/// Nothing is created, so a path that is then refused leaves nothing behind.
+/// Nothing is created, so a path that is then refused leaves nothing behind. Entries are looked at without following links, so a
+/// symlink that leads nowhere is an error here instead of being mistaken for a missing folder that `create_dir_all` would then follow.
 #[cfg(feature = "archive-cleanup")]
-fn resolve_planned(p: &str) -> String {
+fn resolve_planned(p: &str) -> Result<String, String> {
     let abs = std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
     let mut rest: Vec<String> = Vec::new();
     let mut cur = abs.clone();
-    while !cur.exists() {
+    while std::fs::symlink_metadata(&cur).is_err() {
         match (cur.file_name(), cur.parent()) {
             (Some(n), Some(par)) => {
                 rest.push(n.to_string_lossy().into_owned());
@@ -603,14 +607,17 @@ fn resolve_planned(p: &str) -> String {
             _ => break,
         }
     }
-    let mut out = canon(&cur.to_string_lossy());
+    let mut out = match std::fs::canonicalize(&cur) {
+        Ok(c) => canon(&c.to_string_lossy()),
+        Err(e) => return Err(format!("{} cannot be resolved (a symlink that leads nowhere?): {e}", cur.display())),
+    };
     for c in rest.iter().rev() {
         if !out.ends_with('/') {
             out.push('/');
         }
         out.push_str(c);
     }
-    out
+    Ok(out)
 }
 
 /// What would make removing this worktree lose something a branch backup cannot hold, checked fresh from the disk.
@@ -711,7 +718,14 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
             Ok(true) => problems.push(format!("{} uses submodules, whose commits and edits a branch backup cannot hold", w.name)),
             Err(e) => problems.push(format!("{}: {e}", w.name)),
         }
-        if w.missing || w.prunable.is_some() {
+        let folder_gone = w.missing || !Path::new(&w.path).exists();
+        if !folder_gone && w.prunable.is_some() {
+            // git calls the record prunable although the folder is there (damaged link metadata): it could hold edits, and pruning
+            // would only drop the record and leave them behind, which is not a cleanup this action can back up.
+            problems.push(format!("{} is marked prunable by git but its folder still exists; run `git worktree repair` or remove it yourself", w.name));
+            continue;
+        }
+        if folder_gone {
             // A worktree on an unmounted or unreachable drive looks missing too, and pruning its record would drop its only reference.
             let parent_ok = Path::new(&w.path).parent().map(|p| p.exists()).unwrap_or(false);
             if !parent_ok {
@@ -739,6 +753,14 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
     }
     if !problems.is_empty() {
         return Err(format!("not deleting anything: {}", problems.join("; ")));
+    }
+    // `is_default` protects the default branch only if the detected name really is a local branch: origin/HEAD can be stale, and then the
+    // real local main would look like any other branch.
+    if git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", snap.default_branch)]).is_err() {
+        problems.push(format!(
+            "the default branch `{}` is not a local branch (a stale origin/HEAD?), so it cannot be protected; fix origin/HEAD or create the branch first",
+            snap.default_branch
+        ));
     }
     let mut branches: Vec<(String, String)> = Vec::new();
     for b in snap.branches.iter().filter(|b| !b.is_default && !b.is_current && !b.name.starts_with('-')) {
@@ -1366,5 +1388,57 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(res.ok, "{}", res.message);
         assert!(!fx.wt.exists());
+    }
+
+    #[test]
+    fn a_dangling_symlink_in_the_backup_path_is_refused_not_followed() {
+        let fx = fixture("dangling");
+        std::fs::create_dir_all(&fx.root).unwrap();
+        let link = fx.root.join("link");
+        let target = fx.repo.join("inside-repo"); // the link will dangle and point into the repository
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let made = {
+            // a directory junction needs no privilege; it must have a target when made, which is removed again to make it dangle
+            std::fs::create_dir_all(&target).unwrap();
+            let ok = Command::new("cmd").args(["/C", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()]).output().map(|o| o.status.success()).unwrap_or(false);
+            std::fs::remove_dir_all(&target).unwrap();
+            ok
+        };
+        assert!(made, "the test could not create a symlink or junction");
+        let res = archived_backup_cleanup_with(fx.r(), link.join("backups").to_str().unwrap(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("cannot be resolved"), "{}", res.message);
+        assert!(!target.exists(), "nothing may be created through the link");
+        assert!(fx.branch_exists("local-only") && fx.wt.exists());
+    }
+
+    #[test]
+    fn a_prunable_record_whose_folder_still_exists_is_refused() {
+        let fx = fixture("prunable-present");
+        // the worktree's own `.git` link file is gone: git calls the record prunable while the folder, and its edits, are still there
+        std::fs::remove_file(fx.wt.join(".git")).unwrap();
+        let snap = git::snapshot(fx.r()).unwrap();
+        assert!(
+            snap.worktrees.iter().any(|w| !w.is_main && w.prunable.is_some() && Path::new(&w.path).exists()),
+            "the scenario was not built: {:?}",
+            snap.worktrees.iter().map(|w| (&w.path, &w.prunable, w.missing)).collect::<Vec<_>>()
+        );
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("prunable"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn a_stale_origin_head_cannot_leave_the_real_default_branch_deletable() {
+        let fx = fixture("stalehead");
+        g(&fx.repo, &["branch", "old"]);
+        g(&fx.repo, &["update-ref", "refs/remotes/origin/old", "main"]);
+        g(&fx.repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/old"]);
+        g(&fx.repo, &["branch", "-D", "old"]); // the local branch origin/HEAD names is gone
+        g(&fx.repo, &["checkout", "-q", "--detach", "main"]); // and main is not "current" either
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("default branch"), "{}", res.message);
+        assert!(fx.branch_exists("main") && fx.branch_exists("local-only") && fx.bundles().is_empty());
     }
 }
