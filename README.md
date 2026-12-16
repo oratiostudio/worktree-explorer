@@ -49,6 +49,10 @@ shell commands are shown, and nothing runs until you confirm.
 - **Topology** and **History** views drawn with Mermaid; **light / dark / dimmed / system** themes using
   GitHub's Primer design tokens, and diagrams re-theme live.
 
+- **Archived repositories** — press **Check if archived** on the Cleanup tab (it asks GitHub through `gh`). For an archived repo the app can
+  **back up every local branch with `git bundle`, verify it, save uncommitted edits as a patch, and then clean up**, since nothing can be
+  pushed any more. See [SECURITY.md](SECURITY.md).
+
 ## Safety model
 
 Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:
@@ -285,6 +289,19 @@ code --extensionDevelopmentPath "$PWD" /path/to/a/folder/with/repos
 In the new window, run **Worktree Explorer: Show Worktrees** from the command palette. If the CLI is not on your `PATH`,
 it offers to download it (or run **Worktree Explorer: Download Command-Line Tool**); or set `worktreeExplorer.cliPath`. Its [README](integrations/vscode/README.md) has the
 settings and what is still to do.
+
+## Roadmap
+
+Ideas that are not built yet, roughly in the order they would be useful:
+
+- **Hand a worktree to Claude Code.** The MCP server above lets Claude *read* your repos and do guarded cleanup, but the app cannot yet start
+  an agent itself. A **Fix with Claude…** button would open Claude Code (`claude`) in a chosen worktree with a prompt built from what the app
+  already knows (for example: "this worktree has 514 deleted files and no upstream; decide whether the work is superseded by `main`, and
+  commit, discard or move it"). It would only start the CLI in a terminal for you to watch and approve; the app would not run it unattended
+  or give it extra write access.
+- **"Is this superseded?" evidence.** For an old worktree or branch, show whether each commit is patch-equivalent to something already in the
+  default branch, which files differ from `main` today, and whether a merged pull request covers it, so the decision does not need a shell.
+- **Archive-aware bulk cleanup in the CLI and MCP server**, once the desktop flow has been used for a while.
 
 ## Platform support
 

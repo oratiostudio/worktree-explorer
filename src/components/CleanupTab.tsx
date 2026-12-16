@@ -3,6 +3,7 @@ import { Button, Dialog } from "@primer/react";
 import { CheckIcon, CopyIcon, FileDirectoryIcon, TrashIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Proc, Snapshot } from "../lib/types";
+import { ArchivedCleanup } from "./ArchivedCleanup";
 import { GoneBranchButton } from "./GoneBranchButton";
 import { Box, LiveBadge, StatusLabel, wtVariant, groupProcs } from "./ui";
 
@@ -140,6 +141,8 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
           ))}</tbody></table></div>
         )}
       </Box>
+
+      <ArchivedCleanup snap={snap} onChanged={onChanged} />
 
       <Box title="Equivalent shell commands" right={<Button size="small" leadingVisual={copied ? CheckIcon : CopyIcon} onClick={copy}>{copied ? "Copied" : "Copy"}</Button>}>
         <pre className="cmds">{script}</pre>

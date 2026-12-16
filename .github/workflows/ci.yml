@@ -85,11 +85,11 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p worktree-core --all-targets --locked --features pr-merge-check -- -D warnings
+          cargo clippy -p worktree-core --all-targets --locked --features pr-merge-check,archive-cleanup -- -D warnings
       - name: Tests
         run: |
           cargo test --workspace --locked
-          cargo test -p worktree-core --locked --features pr-merge-check
+          cargo test -p worktree-core --locked --features pr-merge-check,archive-cleanup
 
   audit:
     name: Rust dependency audit

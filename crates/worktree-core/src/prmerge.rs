@@ -7,9 +7,9 @@
 //! The evidence is looked up *inside* the action that deletes (`actions::delete_branch_merged_by_pr`), never passed in by a caller,
 //! so a caller cannot fake it. This is the only network call in the crate other than a fetch the caller asks for.
 
+use crate::gh::find_gh;
 use crate::git;
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -37,15 +37,6 @@ pub fn proves<'a>(prs: &'a [MergedPr], full_tip: &str, default_branch: &str) -> 
         return None;
     }
     prs.iter().find(|p| p.head_ref_oid.eq_ignore_ascii_case(full_tip) && p.base_ref_name == default_branch)
-}
-
-fn find_gh() -> PathBuf {
-    let name = if cfg!(windows) { "gh.exe" } else { "gh" };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    // a desktop app started from the Dock or Start menu may not have the shell's PATH
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].iter().map(PathBuf::from));
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Ask GitHub, through `gh` run in the repository, for the merged pull requests whose head branch is `branch`. Read-only.

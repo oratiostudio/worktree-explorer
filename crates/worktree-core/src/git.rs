@@ -300,6 +300,15 @@ pub(crate) fn run_mut(dir: &str, args: &[&str], timeout: Duration) -> Result<Str
     if o.ok { Ok(text) } else { Err(text) }
 }
 
+/// Run a read-only git command and return its stdout byte for byte (no trimming, no text decoding), e.g. a binary-safe patch.
+#[cfg(feature = "archive-cleanup")]
+pub(crate) fn run_bytes(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut c = command(dir, true);
+    c.args(args);
+    let o = exec_raw(c, timeout)?;
+    if o.ok { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+}
+
 /// Canonical, forward-slash path string (strips Windows' `\\?\` prefix) so paths compare equal to git's output.
 pub fn norm_path(p: &Path) -> String {
     let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());

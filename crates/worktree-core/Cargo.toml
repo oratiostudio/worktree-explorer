@@ -10,6 +10,9 @@ edition = "2021"
 # Off by default. Adds `actions::delete_branch_merged_by_pr`, which asks GitHub (through `gh`) whether a pull request from the branch
 # was merged. Without this feature the crate makes no network call except a fetch the caller asks for.
 pr-merge-check = []
+# Off by default. Adds `actions::archived_backup_cleanup`, which asks GitHub (through `gh`) whether the repository is archived and, if so,
+# backs every local branch up with `git bundle` before removing worktrees and branches. Without it the crate makes no network call.
+archive-cleanup = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

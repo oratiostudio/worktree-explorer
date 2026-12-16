@@ -106,6 +106,18 @@ async fn delete_gone_branch(repo: String, name: String, acknowledged: bool) -> R
     blocking(move || actions::delete_gone_branch(&repo, &name, acknowledged)).await
 }
 
+/// Asks GitHub (through `gh`) whether the repository is archived. Only runs when the user asks.
+#[tauri::command]
+async fn check_archived(repo: String) -> Result<bool, String> {
+    blocking(move || worktree_core::archive::is_archived(&repo)).await?
+}
+
+/// Backs every local branch up with `git bundle`, then cleans up an archived repository. See `actions::archived_backup_cleanup`.
+#[tauri::command]
+async fn archived_cleanup(repo: String, backup_dir: String, acknowledged: bool, ack_no_process_check: bool) -> Result<ActionResult, String> {
+    blocking(move || actions::archived_backup_cleanup(&repo, &backup_dir, acknowledged, ack_no_process_check)).await
+}
+
 #[tauri::command]
 async fn prune_worktrees(repo: String) -> Result<ActionResult, String> {
     blocking(move || actions::prune_worktrees(&repo)).await
@@ -145,6 +157,8 @@ pub fn run() {
             remove_worktree,
             delete_branch,
             delete_gone_branch,
+            check_archived,
+            archived_cleanup,
             prune_worktrees,
             fetch_repo,
             process_check_available,

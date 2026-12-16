@@ -1,5 +1,17 @@
 # Security policy
 
+## Opt-in network check: archived repositories
+
+`worktree-core` has a second optional cargo feature, `archive-cleanup`, off by default, that adds `actions::archived_backup_cleanup`. A repository
+archived on GitHub accepts no more pushes, so commits that exist only on this machine can never be published; the safety net is a backup instead.
+The action asks GitHub through `gh repo view --json isArchived` (30 s limit), inside the action, so the answer cannot be passed in, and refuses
+unless it says `true`. Before anything is deleted it writes every local branch with `git bundle create --branches`, runs `git bundle verify`, checks
+every branch tip is in the bundle, and saves each worktree's tracked edits as a `git diff HEAD --binary` patch. The whole operation is refused, with
+nothing changed, for a locked worktree, a running program, merge conflicts, or untracked/ignored files, and the backup folder may not be inside the
+repository or a worktree. `--force` is used only to remove a worktree whose edits are in a saved patch. The default branch, the branch of the main
+checkout, remote branches and stashes are never touched. The desktop app enables the feature and looks up GitHub only when you press the button;
+the command line and MCP server do not enable it.
+
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot
