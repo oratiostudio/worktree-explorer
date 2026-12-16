@@ -378,9 +378,13 @@ fn archived_backup_cleanup_with(
         Ok(d) => d,
         Err(e) => return refuse(format!("choose another backup folder: {e}")),
     };
+    // Windows and macOS file systems are normally case-insensitive: "c:/repo/backups" is "C:/Repo/Backups". Comparing in lower case there can
+    // only refuse more (a case-sensitive volume), never less.
+    let fold = |p: &str| if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_string() };
+    let dir_cmp = fold(&dir_canon);
     let inside = |root: &str| {
-        let r = resolve_planned(root).unwrap_or_else(|_| canon(root));
-        dir_canon == r || dir_canon.starts_with(&format!("{}/", r.trim_end_matches('/')))
+        let r = fold(&resolve_planned(root).unwrap_or_else(|_| canon(root)));
+        dir_cmp == r || dir_cmp.starts_with(&format!("{}/", r.trim_end_matches('/')))
     };
     if inside(repo) || plan.worktrees.iter().any(|w| inside(&w.path)) || plan.stale_paths.iter().any(|p| inside(p)) {
         return refuse("the backup folder must be outside the repository and its worktrees, which are about to be cleaned");
@@ -401,6 +405,15 @@ fn archived_backup_cleanup_with(
         return refuse(format!("cannot create a private folder for the backup ({e}); nothing was deleted"));
     }
     let staged = format!("{private}/backup.bundle");
+    // Every local branch tip as it is right before the bundle is made, the protected ones (default, checked out in the main checkout)
+    // included: the backup promises all of them, so all of them are compared with it below.
+    let all_tips: Vec<(String, String)> = match git_mut(repo, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"]) {
+        Ok(o) => o.lines().filter_map(|l| l.split_once(' ')).map(|(t, r)| (r.to_string(), t.to_string())).collect(),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&private);
+            return refuse(format!("could not list the local branches, nothing was deleted: {e}"));
+        }
+    };
     let published = git_mut(repo, &["bundle", "create", &staged, "--branches"])
         .map_err(|e| format!("backup failed: {e}"))
         .and_then(|_| git_mut(repo, &["bundle", "verify", &staged]).map(|_| ()).map_err(|e| format!("the backup did not verify: {e}")))
@@ -425,6 +438,15 @@ fn archived_backup_cleanup_with(
             return refuse(format!("the backup does not contain {name} at {tip}, nothing was deleted"));
         }
     }
+    for (full_ref, tip) in &all_tips {
+        if !heads.lines().any(|l| l.trim() == format!("{tip} {full_ref}")) {
+            return refuse(format!("the backup does not contain {full_ref} at {tip} (it may have moved while the backup was made), nothing was deleted"));
+        }
+    }
+    // The backup is on stable storage before anything is removed, not only in the page cache.
+    if let Err(e) = sync_path(&bundle) {
+        return refuse(format!("could not flush the backup to disk, nothing was deleted: {e}"));
+    }
     // A worktree's HEAD was only checked against the branches as they were when planning; a branch can move before the bundle was made.
     // Every HEAD that is about to lose its worktree (or its record) must be inside the bundle that was just verified.
     let tips: Vec<&str> = heads.lines().filter_map(|l| l.split_whitespace().next()).collect();
@@ -447,7 +469,7 @@ fn archived_backup_cleanup_with(
         if !diff.is_empty() {
             // the index keeps two worktrees whose folders share a name from overwriting each other's patch
             let patch = format!("{base}/{tag}-{}-{}.patch", i + 1, safe_component(&w.name));
-            if let Err(e) = write_new(&patch, &diff) {
+            if let Err(e) = write_new(&patch, &diff).and_then(|_| sync_path(&patch)) {
                 return refuse(format!("could not write {patch} (it may already exist; nothing is overwritten), nothing was deleted: {e}"));
             }
             if std::fs::metadata(&patch).map(|m| m.len()).ok() != Some(diff.len() as u64) {
@@ -579,7 +601,20 @@ fn write_new(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600); // a backup can hold source and uncommitted secrets: owner only
-    o.open(path)?.write_all(bytes)
+    let mut f = o.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all() // on stable storage before a worktree is removed on the strength of it
+}
+
+/// Flush a finished file (and, on Unix, its folder entry) to stable storage.
+#[cfg(feature = "archive-cleanup")]
+fn sync_path(path: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    #[cfg(unix)]
+    if let Some(dir) = Path::new(path).parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Create the staging folder exclusively, readable by its owner only (on Unix; Windows folders inherit their parent's access list).
@@ -1966,5 +2001,25 @@ mod archive_tests {
         });
         assert!(!res.ok && res.message.contains("no longer reports"), "{}", res.message);
         assert!(fx.branch_exists("local-only"), "{}", res.message);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_backup_folder_inside_the_repository_is_refused_whatever_its_letter_case() {
+        let fx = fixture("casefold");
+        let inside = format!("{}/Backups-Inside", fx.r().to_uppercase());
+        let res = archived_backup_cleanup_with(fx.r(), &inside, true, true, &archived);
+        assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"));
+    }
+
+    #[test]
+    fn a_finished_backup_file_can_be_flushed() {
+        let fx = fixture("syncpath");
+        std::fs::create_dir_all(&fx.backups).unwrap();
+        let f = fx.backups.join("x.bundle");
+        write_new(f.to_str().unwrap(), b"data").unwrap();
+        sync_path(f.to_str().unwrap()).unwrap();
+        assert!(sync_path(fx.backups.join("missing").to_str().unwrap()).is_err());
     }
 }
