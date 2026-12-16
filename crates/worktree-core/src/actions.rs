@@ -333,8 +333,8 @@ fn archived_backup_cleanup_with(
     if !acknowledged {
         return refuse("this deletes branches and worktrees; it needs an explicit acknowledgement");
     }
-    if backup_dir.trim().is_empty() || backup_dir.starts_with('-') {
-        return refuse("choose a folder for the backup");
+    if backup_dir.trim().is_empty() || backup_dir.starts_with('-') || Path::new(backup_dir).components().any(|c| c == std::path::Component::ParentDir) {
+        return refuse("choose a folder for the backup (without `..` in the path)");
     }
     match is_archived(repo) {
         Ok(true) => {}
@@ -345,7 +345,7 @@ fn archived_backup_cleanup_with(
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
-    let plan = match archive_plan(&snap, ack_no_process_check) {
+    let plan = match archive_plan(repo, &snap, ack_no_process_check) {
         Ok(p) => p,
         Err(m) => return refuse(m),
     };
@@ -353,12 +353,9 @@ fn archived_backup_cleanup_with(
         return ok("nothing to clean up", None);
     }
 
-    // --- the backup, checked before anything is removed
-    let dir = Path::new(backup_dir);
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return refuse(format!("cannot create the backup folder: {e}"));
-    }
-    let dir_canon = canon(backup_dir);
+    // --- the backup, checked before anything is removed. Decide where it goes before creating anything,
+    // so a refused path leaves no folder behind.
+    let dir_canon = resolve_planned(backup_dir);
     let inside = |root: &str| {
         let r = canon(root);
         dir_canon == r || dir_canon.starts_with(&format!("{}/", r.trim_end_matches('/')))
@@ -366,9 +363,18 @@ fn archived_backup_cleanup_with(
     if inside(repo) || plan.worktrees.iter().any(|(w, _)| inside(&w.path)) {
         return refuse("the backup folder must be outside the repository and its worktrees, which are about to be cleaned");
     }
+    if let Err(e) = std::fs::create_dir_all(backup_dir) {
+        return refuse(format!("cannot create the backup folder: {e}"));
+    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let safe_name: String = snap.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let bundle = format!("{}/{safe_name}-{stamp}.bundle", dir_canon.trim_end_matches('/'));
+    let safe_name = safe_component(&snap.name);
+    // the repository's own path is part of the name, so two repositories with the same folder name never share a backup
+    let tag = format!("{safe_name}-{:08x}-{stamp}", fnv1a(&canon(repo)));
+    let base = dir_canon.trim_end_matches('/').to_string();
+    let bundle = format!("{base}/{tag}.bundle");
+    if Path::new(&bundle).exists() {
+        return refuse(format!("a backup named {bundle} already exists and is not overwritten; try again in a moment"));
+    }
     if let Err(e) = git_mut(repo, &["bundle", "create", &bundle, "--branches"]) {
         return refuse(format!("backup failed, nothing was deleted: {e}"));
     }
@@ -386,33 +392,45 @@ fn archived_backup_cleanup_with(
             return refuse(format!("the backup does not contain {name} at {tip}, nothing was deleted"));
         }
     }
+    // The exact tracked diff of every worktree is read once here, written out where there is one, and compared again
+    // right before the worktree is removed.
     let mut patches: Vec<String> = Vec::new();
-    for (w, needs_patch) in &plan.worktrees {
-        if !*needs_patch {
-            continue;
-        }
-        let safe: String = w.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let patch = format!("{}/{safe_name}-{stamp}-{safe}.patch", dir_canon.trim_end_matches('/'));
+    let mut saved: Vec<Vec<u8>> = Vec::new();
+    for (i, (w, _)) in plan.worktrees.iter().enumerate() {
         let diff = match git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(120)) {
             Ok(d) => d,
-            Err(e) => return refuse(format!("could not save the changes in {}, nothing was deleted: {e}", w.name)),
+            Err(e) => return refuse(format!("could not read the changes in {}, nothing was deleted: {e}", w.name)),
         };
-        if let Err(e) = std::fs::write(&patch, &diff) {
-            return refuse(format!("could not write {patch}, nothing was deleted: {e}"));
+        if !diff.is_empty() {
+            // the index keeps two worktrees whose folders share a name from overwriting each other's patch
+            let patch = format!("{base}/{tag}-{}-{}.patch", i + 1, safe_component(&w.name));
+            if Path::new(&patch).exists() {
+                return refuse(format!("{patch} already exists and is not overwritten, nothing was deleted"));
+            }
+            if let Err(e) = std::fs::write(&patch, &diff) {
+                return refuse(format!("could not write {patch}, nothing was deleted: {e}"));
+            }
+            if std::fs::metadata(&patch).map(|m| m.len()).ok() != Some(diff.len() as u64) {
+                return refuse(format!("the saved changes for {} are incomplete, nothing was deleted", w.name));
+            }
+            patches.push(patch);
         }
-        if std::fs::metadata(&patch).map(|m| m.len()).ok() != Some(diff.len() as u64) {
-            return refuse(format!("the saved changes for {} are incomplete, nothing was deleted", w.name));
-        }
-        patches.push(patch);
+        saved.push(diff);
     }
 
     // --- now clean up; the backup exists and was verified
     let mut notes: Vec<String> = Vec::new();
     let (mut removed_wt, mut deleted_br) = (0usize, 0usize);
-    for (w, needs_patch) in &plan.worktrees {
-        let force: &[&str] = if *needs_patch { &["--force"] } else { &[] };
+    for ((w, _), diff) in plan.worktrees.iter().zip(&saved) {
+        // Time has passed (the bundle, the patches). Remove a worktree only if it is still exactly what was backed up.
+        if let Err(m) = recheck_worktree(w, diff, ack_no_process_check) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
         let mut args = vec!["worktree", "remove"];
-        args.extend_from_slice(force);
+        if !diff.is_empty() {
+            args.push("--force"); // only because the edits are saved in a patch that was just re-verified
+        }
         args.extend(["--", &w.path]);
         match git_mut(repo, &args) {
             Ok(_) => removed_wt += 1,
@@ -451,9 +469,104 @@ fn archived_backup_cleanup_with(
     ActionResult { ok: notes.is_empty(), message, undo: Some(undo) }
 }
 
+/// FNV-1a, only to tell backup files of different repositories apart; not a security measure.
+#[cfg(feature = "archive-cleanup")]
+fn fnv1a(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    h
+}
+
+#[cfg(feature = "archive-cleanup")]
+fn safe_component(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// Where `p` will really be once it exists: the deepest existing ancestor is resolved (symlinks, `\\?\`, case), the rest appended.
+/// Nothing is created, so a path that is then refused leaves nothing behind.
+#[cfg(feature = "archive-cleanup")]
+fn resolve_planned(p: &str) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
+    let mut rest: Vec<String> = Vec::new();
+    let mut cur = abs.clone();
+    while !cur.exists() {
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(par)) => {
+                rest.push(n.to_string_lossy().into_owned());
+                cur = par.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut out = canon(&cur.to_string_lossy());
+    for c in rest.iter().rev() {
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(c);
+    }
+    out
+}
+
+/// What would make removing this worktree lose something a branch backup cannot hold, checked fresh from the disk.
+#[cfg(feature = "archive-cleanup")]
+fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    match git::run_bytes(path, &["status", "--porcelain=v1", "-z"], Duration::from_secs(60)) {
+        Ok(out) => {
+            let (mut untracked, mut conflicted) = (0, 0);
+            for e in out.split(|b| *b == 0) {
+                match e.get(..2) {
+                    Some(b"??") => untracked += 1,
+                    Some(b"AA") | Some(b"DD") => conflicted += 1,
+                    Some(xy) if xy.contains(&b'U') => conflicted += 1,
+                    _ => {}
+                }
+            }
+            if untracked > 0 {
+                v.push(format!("{untracked} untracked file(s) that a backup of commits cannot hold; copy or remove them yourself first"));
+            }
+            if conflicted > 0 {
+                v.push("unresolved merge conflicts".to_string());
+            }
+        }
+        Err(e) => v.push(format!("could not inspect the worktree ({e})")),
+    }
+    let ignored = git::ignored_files(path);
+    if !ignored.is_empty() {
+        v.push(format!("ignored files that removal would delete: {}; copy or remove them yourself first", ignored.join(", ")));
+    }
+    if let Err(m) = process_guard(path, ack_no_process_check) {
+        v.push(m);
+    }
+    v
+}
+
+/// The worktree must still be exactly what was backed up: same checks as the plan, same HEAD, same tracked diff byte for byte.
+#[cfg(feature = "archive-cleanup")]
+fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: bool) -> Result<(), String> {
+    let problems = fresh_problems(&w.path, ack_no_process_check);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let head = git_mut(&w.path, &["rev-parse", "HEAD"]).map_err(|e| format!("could not read HEAD again ({e})"))?;
+    let head = head.trim();
+    if !(head.starts_with(w.head.as_str()) || w.head.starts_with(head)) {
+        return Err("its HEAD moved after the backup".into());
+    }
+    let now = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
+    if now != saved_diff {
+        return Err("its tracked changes differ from the saved patch (edited after the backup)".into());
+    }
+    Ok(())
+}
+
 /// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
-fn archive_plan(snap: &git::Snapshot, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
+fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut worktrees = Vec::new();
     let mut stale = false;
@@ -468,17 +581,20 @@ fn archive_plan(snap: &git::Snapshot, ack_no_process_check: bool) -> Result<Arch
             stale_paths.push(canon(&w.path));
             continue;
         }
-        if w.dirty.conflicted > 0 {
-            problems.push(format!("{} has unresolved merge conflicts", w.name));
-        }
-        if w.dirty.untracked > 0 || !w.ignored_files.is_empty() {
-            problems.push(format!(
-                "{} has untracked or ignored files that a backup of commits cannot hold; copy or remove them yourself first",
-                w.name
-            ));
-        }
-        if let Err(m) = process_guard(&w.path, ack_no_process_check) {
+        // Looked at fresh for every worktree, whatever status the snapshot gave it: the snapshot only lists ignored files for
+        // SAFE and ABANDONED worktrees, and a forced removal would delete a `.env` or local database in any other.
+        for m in fresh_problems(&w.path, ack_no_process_check) {
             problems.push(format!("{}: {m}", w.name));
+        }
+        // A bundle holds branches. A detached HEAD that no branch contains would be lost with the worktree.
+        if w.detached || w.branch.is_none() {
+            let contained = git_mut(repo, &["for-each-ref", "--contains", &w.head, "--count=1", "--format=%(refname)", "refs/heads"]);
+            if !matches!(&contained, Ok(o) if !o.trim().is_empty()) {
+                problems.push(format!(
+                    "{} has a detached HEAD at {} that no local branch contains, so a branch backup would not hold it; create a branch there first",
+                    w.name, w.head
+                ));
+            }
         }
         let needs_patch = w.dirty.staged > 0 || w.dirty.modified > 0;
         worktrees.push((w.clone(), needs_patch));
@@ -784,7 +900,7 @@ mod archive_tests {
         let fx = fixture("untracked");
         std::fs::write(fx.wt.join("scratch.txt"), "not in any commit\n").unwrap();
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(!res.ok && res.message.contains("untracked or ignored"), "{}", res.message);
+        assert!(!res.ok && res.message.contains("untracked file"), "{}", res.message);
         assert!(fx.branch_exists("local-only") && fx.branch_exists("wt-branch") && fx.wt.exists(), "nothing may change");
         assert!(fx.bundles().is_empty(), "no backup is made for a refused plan");
     }
@@ -805,6 +921,7 @@ mod archive_tests {
             let res = archived_backup_cleanup_with(fx.r(), dir.to_str().unwrap(), true, true, &archived);
             assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
             assert!(fx.branch_exists("local-only") && fx.wt.exists());
+            assert!(!dir.exists(), "a refused path must not be created: {}", dir.display());
         }
     }
 
@@ -827,5 +944,82 @@ mod archive_tests {
         assert!(res.ok, "{}", res.message);
         assert!(!g(&fx.repo, &["worktree", "list"]).contains("gone"), "stale record pruned");
         assert!(!fx.branch_exists("gone-wt"));
+    }
+
+    #[test]
+    fn repositories_with_the_same_folder_name_never_overwrite_each_others_backup() {
+        let (a, b) = (fixture("same-a"), fixture("same-b"));
+        assert_eq!(a.repo.file_name(), b.repo.file_name(), "same folder name, different places");
+        let shared = a.backups.clone();
+        assert!(archived_backup_cleanup_with(a.r(), shared.to_str().unwrap(), true, true, &archived).ok);
+        assert!(archived_backup_cleanup_with(b.r(), shared.to_str().unwrap(), true, true, &archived).ok);
+        assert_eq!(a.bundles().len(), 2, "both repositories keep their own bundle");
+    }
+
+    #[test]
+    fn a_detached_worktree_whose_commits_no_branch_holds_is_refused_but_one_already_on_a_branch_is_fine() {
+        let fx = fixture("detached");
+        let d = fx.root.join("detached");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", d.to_str().unwrap(), "main"]);
+        commit(&d, "only-here.txt", "x\n", "commit on a detached HEAD");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("detached HEAD"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && d.exists() && fx.bundles().is_empty(), "nothing may change");
+
+        // the same worktree, detached at a commit a branch already holds, loses nothing
+        g(&d, &["checkout", "-q", "--detach", "main"]);
+        g(&d, &["reset", "-q", "--hard", "main"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn two_worktrees_with_the_same_folder_name_each_keep_their_own_patch() {
+        let fx = fixture("patchnames");
+        let other = fx.root.join("other").join("wt");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "wt-two", other.to_str().unwrap(), "main"]);
+        std::fs::write(other.join("a.txt"), "the OTHER worktree's edit\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patches: Vec<String> = std::fs::read_dir(&fx.backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(patches.len(), 2, "one patch per worktree");
+        assert!(patches.iter().any(|p| p.contains("edited in the worktree")) && patches.iter().any(|p| p.contains("the OTHER worktree")));
+    }
+
+    #[test]
+    fn an_ignored_file_in_a_worktree_with_tracked_edits_refuses_everything() {
+        let fx = fixture("ignored");
+        // the snapshot classes this worktree NEEDS COMMIT and does not list its ignored files; the action must still look
+        std::fs::write(fx.repo.join(".git").join("info").join("exclude"), ".env\n").unwrap();
+        std::fs::write(fx.wt.join(".env"), "SECRET=1\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("ignored files"), "{}", res.message);
+        assert!(fx.wt.join(".env").exists() && fx.branch_exists("local-only") && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn a_worktree_edited_after_the_backup_is_not_removed() {
+        let fx = fixture("recheck");
+        let snap = git::snapshot(fx.r()).unwrap();
+        let w = snap.worktrees.iter().find(|w| !w.is_main).unwrap().clone();
+        let saved = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(60)).unwrap();
+        assert!(recheck_worktree(&w, &saved, true).is_ok(), "unchanged since the backup");
+
+        std::fs::write(fx.wt.join("a.txt"), "edited AFTER the backup\n").unwrap();
+        let e = recheck_worktree(&w, &saved, true).unwrap_err();
+        assert!(e.contains("differ"), "{e}");
+
+        std::fs::write(fx.wt.join("a.txt"), "edited in the worktree\n").unwrap();
+        std::fs::write(fx.wt.join("new.txt"), "appeared\n").unwrap();
+        let e = recheck_worktree(&w, &saved, true).unwrap_err();
+        assert!(e.contains("untracked"), "{e}");
     }
 }
