@@ -397,7 +397,7 @@ fn archived_backup_cleanup_with(
     // The bundle is written inside a private folder created here (exclusively: an existing name, a symlink included, fails), then
     // published under its final name without overwriting anything. Everything that gates deletion is checked on the FINAL file.
     let private = format!("{base}/.{tag}.partial");
-    if let Err(e) = std::fs::create_dir(&private) {
+    if let Err(e) = create_private_dir(&private) {
         return refuse(format!("cannot create a private folder for the backup ({e}); nothing was deleted"));
     }
     let staged = format!("{private}/backup.bundle");
@@ -552,7 +552,37 @@ fn archived_backup_cleanup_with(
 #[cfg(feature = "archive-cleanup")]
 fn write_new(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600); // a backup can hold source and uncommitted secrets: owner only
+    o.open(path)?.write_all(bytes)
+}
+
+/// Create the staging folder exclusively, readable by its owner only (on Unix; Windows folders inherit their parent's access list).
+#[cfg(feature = "archive-cleanup")]
+fn create_private_dir(path: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+/// Owner-only access for a finished backup file, whatever mode the tool that wrote it used.
+#[cfg(feature = "archive-cleanup")]
+fn make_private(path: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Does the tree at `rev` contain a gitlink (mode 160000, a submodule)? A bundle holds the superproject only, so the commits behind a
@@ -584,7 +614,7 @@ fn verify_patch(path: &str, bytes: &[u8]) -> Result<(), String> {
 #[cfg(feature = "archive-cleanup")]
 fn publish_new(src: &str, dst: &str) -> std::io::Result<()> {
     match std::fs::hard_link(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => make_private(dst),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(_) => write_new(dst, &std::fs::read(src)?),
     }
@@ -1760,5 +1790,23 @@ mod archive_tests {
         let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
         let bytes = std::fs::read(patch).unwrap();
         assert!(!bytes.contains(&0x1b), "the patch holds colour escape codes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture("perms");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let mut seen = 0;
+        for e in std::fs::read_dir(&fx.backups).unwrap().flatten() {
+            if e.path().extension().is_some_and(|x| x == "bundle" || x == "patch") {
+                let mode = e.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{:?} is accessible to others (mode {mode:o})", e.path());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "a bundle and a patch were expected");
     }
 }

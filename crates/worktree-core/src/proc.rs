@@ -121,9 +121,9 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
     let lsof = exec(cmd, Duration::from_secs(15)).map_err(|e| format!("process detection unavailable: {e}"))?;
     // lsof exits non-zero when it can't inspect some processes but still lists the rest; with
     // no output at all (it always sees at least itself) it simply didn't work.
-    if strict && !lsof.ok {
-        return Err("lsof could not inspect every process, so its list may be incomplete".into());
-    }
+    // A non-zero exit means the list may be incomplete. It is remembered, not returned yet: a process that was already found inside the
+    // paths must still be reported as a live process, which no acknowledgement may wave through.
+    let partial = strict && !lsof.ok;
     if lsof.stdout.trim().is_empty() {
         return Err("process detection unavailable: lsof produced no output".into());
     }
@@ -166,6 +166,9 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
     }
     out.sort_by_key(|p| p.pid);
     out.dedup_by_key(|p| p.pid);
+    if partial && out.is_empty() {
+        return Err("lsof could not inspect every process, so its list may be incomplete".into());
+    }
     Ok(out)
 }
 
