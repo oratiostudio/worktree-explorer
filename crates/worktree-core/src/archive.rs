@@ -25,7 +25,8 @@ pub fn parse(json: &str) -> Result<bool, String> {
 /// Ask GitHub, through `gh` run in the repository, whether the repository is archived. Read-only.
 pub fn is_archived(repo: &str) -> Result<bool, String> {
     let mut c = Command::new(find_gh());
-    c.current_dir(repo).args(["repo", "view", "--json", "isArchived"]);
+    // GH_REPO would override the repository gh finds from the folder, so a stray variable could make an unrelated repository answer
+    c.current_dir(repo).env_remove("GH_REPO").args(["repo", "view", "--json", "isArchived"]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
     if !o.ok {
         return Err(format!("gh could not look up the repository: {}", o.stderr.trim()));

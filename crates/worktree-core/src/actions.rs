@@ -298,6 +298,8 @@ struct ArchivePlan {
     stale: bool,
     /// Where those missing worktrees were. The backup may not go under them either: the record is about to be pruned.
     stale_paths: Vec<String>,
+    /// The full HEAD each of those records had when planned (same order), to recognise the same record later.
+    stale_heads: Vec<String>,
     /// Local branches to delete, with the commit each was at when planned.
     branches: Vec<(String, String)>,
 }
@@ -417,6 +419,15 @@ fn archived_backup_cleanup_with(
             return refuse(format!("the backup does not contain {name} at {tip}, nothing was deleted"));
         }
     }
+    // A worktree's HEAD was only checked against the branches as they were when planning; a branch can move before the bundle was made.
+    // Every HEAD that is about to lose its worktree (or its record) must be inside the bundle that was just verified.
+    let tips: Vec<&str> = heads.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    for (name, head) in plan.worktrees.iter().map(|w| (w.name.as_str(), w.head.as_str())).chain(plan.stale_paths.iter().map(String::as_str).zip(plan.stale_heads.iter().map(String::as_str))) {
+        let held = tips.iter().any(|t| git_mut(repo, &["merge-base", "--is-ancestor", head, t]).is_ok());
+        if !held {
+            return refuse(format!("the backup does not hold the commit {head} that {name} is at (a branch moved while it was made), nothing was deleted"));
+        }
+    }
     // The exact tracked diff of every worktree is read once here, written out where there is one, and compared again
     // right before the worktree is removed.
     let mut patches: Vec<String> = Vec::new();
@@ -479,7 +490,7 @@ fn archived_backup_cleanup_with(
         }
     }
     if plan.stale {
-        match unplanned_stale(repo, &plan.stale_paths) {
+        match unplanned_stale(repo, &plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect::<Vec<_>>()) {
             Ok(extra) if extra.is_empty() => match git_mut(repo, &["worktree", "prune"]) {
                 Ok(_) => {}
                 Err(e) => notes.push(format!("could not prune stale worktree records: {e}")),
@@ -632,13 +643,14 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
 /// Stale worktree records right now that the plan did not account for. `git worktree prune` is repository-wide, so it may only run when
 /// this is empty: a record that became stale after planning never had its HEAD, parent folder or bundle coverage checked.
 #[cfg(feature = "archive-cleanup")]
-fn unplanned_stale(repo: &str, planned: &[String]) -> Result<Vec<String>, String> {
+fn unplanned_stale(repo: &str, planned: &[(String, String)]) -> Result<Vec<String>, String> {
     let snap = git::snapshot(repo).map_err(|e| format!("could not re-read the worktree list ({e})"))?;
     Ok(snap
         .worktrees
         .iter()
         .filter(|w| !w.is_main && (w.missing || w.prunable.is_some() || !Path::new(&w.path).exists()))
-        .filter(|w| !planned.iter().any(|p| canon(p) == canon(&w.path)))
+        // the same record means the same path and the same HEAD: one recreated or moved since planning was never checked
+        .filter(|w| !planned.iter().any(|(p, h)| canon(p) == canon(&w.path) && (h.starts_with(&w.head) || w.head.starts_with(h.as_str()))))
         .map(|w| w.path.clone())
         .collect())
 }
@@ -789,6 +801,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
     let mut worktrees = Vec::new();
     let mut stale = false;
     let mut stale_paths: Vec<String> = Vec::new();
+    let mut stale_heads: Vec<String> = Vec::new();
     for w in snap.worktrees.iter().filter(|w| !w.is_main) {
         if let Some(reason) = &w.locked {
             problems.push(format!("{} is locked ({reason}); unlock it with git first", w.name));
@@ -847,6 +860,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
             }
             stale = true;
             stale_paths.push(w.path.clone());
+            stale_heads.push(w.head.clone());
             continue;
         }
         // Looked at fresh for every worktree, whatever status the snapshot gave it: the snapshot only lists ignored files for
@@ -907,7 +921,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
     if !problems.is_empty() {
         return Err(format!("not deleting anything: {}", problems.join("; ")));
     }
-    Ok(ArchivePlan { worktrees, stale, stale_paths, branches })
+    Ok(ArchivePlan { worktrees, stale, stale_paths, stale_heads, branches })
 }
 
 pub fn prune_worktrees(repo: &str) -> ActionResult {
@@ -1581,7 +1595,10 @@ mod archive_tests {
         std::fs::remove_dir_all(&late).unwrap(); // now stale, and the (empty) plan never knew about it
         let extra = unplanned_stale(fx.r(), &[]).unwrap();
         assert_eq!(extra.len(), 1, "{extra:?}");
-        assert!(unplanned_stale(fx.r(), &[extra[0].clone()]).unwrap().is_empty());
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        assert!(unplanned_stale(fx.r(), &[(extra[0].clone(), head.trim().to_string())]).unwrap().is_empty());
+        // the same path with another HEAD is a different record
+        assert_eq!(unplanned_stale(fx.r(), &[(extra[0].clone(), "0000000000000000000000000000000000000000".to_string())]).unwrap().len(), 1);
     }
 
     #[test]
