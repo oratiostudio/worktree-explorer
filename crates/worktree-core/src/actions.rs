@@ -493,7 +493,14 @@ fn archived_backup_cleanup_with(
     // --- now clean up; the backup exists and was verified. GitHub is asked once more before anything is removed: if the repository stopped
     // being archived while the backup was made, nothing is removed and the backup stays as a copy.
     match lookup(repo) {
-        Ok(i) if i.archived => {}
+        Ok(i) if i.archived => {
+            // the default may have changed since planning to a branch whose worktree is about to be removed
+            if let Some(d) = i.default_branch.as_deref() {
+                if plan.worktrees.iter().any(|w| w.branch.as_deref() == Some(d)) {
+                    return refuse(format!("GitHub's default branch is now {d}, which has a worktree that was about to be removed, so nothing was removed; the backup is kept at {bundle}"));
+                }
+            }
+        }
         Ok(_) => return refuse(format!("GitHub no longer reports the repository as archived, so nothing was removed; the backup is kept at {bundle}")),
         Err(e) => return refuse(format!("could not re-check GitHub before removing anything ({e}), so nothing was removed; the backup is kept at {bundle}")),
     }
@@ -2090,5 +2097,19 @@ mod archive_tests {
         let fx = fixture("existsstrict");
         assert!(exists_strict(fx.r()).unwrap());
         assert!(!exists_strict(fx.root.join("nope").to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_default_that_moves_onto_a_planned_worktree_stops_the_removals() {
+        let fx = fixture("defaultmoves");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            // planning sees main; the lookup right before the removals says the worktree's branch is now the default
+            let d = if calls.get() == 1 { "main" } else { "wt-branch" };
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some(d.into()) })
+        });
+        assert!(!res.ok && res.message.contains("now wt-branch"), "{}", res.message);
+        assert!(fx.wt.exists(), "the worktree was removed");
     }
 }

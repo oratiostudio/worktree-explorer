@@ -29,7 +29,9 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   useEffect(() => { api.homeDir().then((h) => setDir(`${h}/worktree-explorer-backups`)); }, []);
 
   const branches = snap.branches.filter((b) => !b.isDefault && !b.isCurrent && b.name !== ghDefault);
-  const worktrees = snap.worktrees.filter((w) => !w.isMain);
+  // the backend leaves a worktree alone when it has either default branch checked out
+  const protectedBranches = new Set([ghDefault, ...snap.branches.filter((b) => b.isDefault).map((b) => b.name)]);
+  const worktrees = snap.worktrees.filter((w) => !w.isMain && !(w.branch && protectedBranches.has(w.branch)));
   const localOnly = branches.filter((b) => b.aheadMain > 0 && (!b.upstream || b.upstreamGone)).length;
   const dirty = worktrees.filter((w) => w.status === "NEEDS COMMIT").length;
 
