@@ -1,6 +1,6 @@
 [package]
 name = "worktree-explorer"
-version = "0.2.0"
+version = "0.3.0"
 description = "Desktop app that shows the state of git repos, worktrees and branches, and safely cleans up the leftovers."
 license = "MIT"
 repository = "https://github.com/oratiostudio/worktree-explorer"

@@ -1,6 +1,6 @@
 [package]
 name = "worktree-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "Command-line front end for Worktree Explorer. Read-only for now."
 license = "MIT"
 repository = "https://github.com/oratiostudio/worktree-explorer"
