@@ -44,7 +44,7 @@ pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
     if branch.starts_with('-') {
         return Err("refusing a branch name that looks like an option".into());
     }
-    let mut c = Command::new(find_gh());
+    let mut c = Command::new(find_gh()?);
     c.current_dir(repo)
         .args(["pr", "list", "--state", "merged", "--limit", "30", "--json", "number,headRefOid,baseRefName", "--head", branch]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;

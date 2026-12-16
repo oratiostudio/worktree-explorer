@@ -853,7 +853,7 @@ fn history_has_submodules(repo: &str, revs: &[String]) -> Result<bool, String> {
     if revs.is_empty() {
         return Ok(false);
     }
-    let mut args = vec!["log", "--raw", "--no-abbrev", "--no-renames", "-m", "--root", "--format="];
+    let mut args = vec!["log", "--raw", "--no-color", "--no-abbrev", "--no-renames", "-m", "--root", "--format="];
     args.extend(revs.iter().map(String::as_str));
     args.push("--");
     let out = git::run_bytes(repo, &args, Duration::from_secs(600)).map_err(|e| format!("could not inspect the history for submodules ({e})"))?;
@@ -1885,6 +1885,10 @@ mod archive_tests {
         g(&fx.repo, &["commit", "-q", "-m", "remove it again"]);
         g(&fx.repo, &["checkout", "-q", "main"]);
         assert!(!has_gitlinks(fx.r(), "local-only").unwrap(), "the tip has no gitlink: only the history does");
+        // colour settings must not put escape codes in front of the modes being looked at
+        for k in ["color.ui", "color.diff"] {
+            g(&fx.repo, &["config", k, "always"]);
+        }
         assert!(history_has_submodules(fx.r(), &[g(&fx.repo, &["rev-parse", "local-only"]).trim().to_string()]).unwrap());
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(!res.ok && res.message.contains("history"), "{}", res.message);

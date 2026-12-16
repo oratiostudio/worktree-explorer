@@ -45,7 +45,7 @@ pub fn parse(json: &str) -> Result<RepoInfo, String> {
 
 /// Ask GitHub, through `gh` run in the repository, about the repository. Read-only.
 pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
-    let mut c = Command::new(find_gh());
+    let mut c = Command::new(find_gh()?);
     // GH_REPO would override the repository gh finds from the folder, so a stray variable could make an unrelated repository answer
     c.current_dir(repo).env_remove("GH_REPO").args(["repo", "view", "--json", "isArchived,defaultBranchRef"]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
