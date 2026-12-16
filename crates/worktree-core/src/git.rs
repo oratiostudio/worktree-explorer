@@ -288,11 +288,22 @@ pub(crate) fn exec(cmd: Command, timeout: Duration) -> Result<Output, String> {
 /// worktree files (status, diff, worktree remove), which executes a program from the repository's own config, so any call that looks at a
 /// worktree of a repository we did not write goes through this. An empty command means "no filter"; `required=false` stops git from dying
 /// about it. Fails if the configuration cannot be read, because then nothing is known to be switched off.
+pub(crate) fn config_names(dir: &str) -> Result<Vec<String>, String> {
+    // `-z` ends each name with a NUL, so a name containing a newline or any other character still arrives whole
+    let mut c = command(dir, true);
+    c.args(["config", "--list", "--name-only", "-z"]);
+    let o = exec_raw(c, Duration::from_secs(60)).map_err(|e| format!("could not read the git configuration ({e})"))?;
+    if !o.ok {
+        return Err(format!("could not read the git configuration ({})", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(o.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
+}
+
+/// Names of the configured filters (`filter.<name>.clean|smudge|process|required`).
 pub(crate) fn filter_names(dir: &str) -> Result<std::collections::BTreeSet<String>, String> {
-    let keys = run(dir, &["config", "--list", "--name-only"]).map_err(|e| format!("could not read the git configuration ({e})"))?;
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for k in keys.lines() {
-        if let Some(rest) = k.trim().strip_prefix("filter.") {
+    for k in config_names(dir)? {
+        if let Some(rest) = k.strip_prefix("filter.") {
             if let Some(name) = [".clean", ".smudge", ".process", ".required"].iter().find_map(|suf| rest.strip_suffix(suf)) {
                 names.insert(name.to_string());
             }
@@ -301,23 +312,41 @@ pub(crate) fn filter_names(dir: &str) -> Result<std::collections::BTreeSet<Strin
     Ok(names)
 }
 
-pub(crate) fn filter_overrides(dir: &str) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
+/// Config entries that switch off every configured clean/smudge/process filter for one git call. Git runs clean filters when it compares
+/// worktree files (status, diff, worktree remove), which executes a program from the repository's own config, so any call that looks at a
+/// worktree of a repository we did not write goes through this. An empty command means "no filter"; `required=false` stops git from dying
+/// about it. They are handed over through `GIT_CONFIG_COUNT`/`KEY`/`VALUE` (see `apply_config`), never through `-c key=value`, which git
+/// splits at the first `=`: a filter named `a=b` would then escape. Fails if the configuration cannot be read.
+pub(crate) fn filter_config(dir: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
     for name in filter_names(dir)? {
         for var in ["clean", "smudge", "process"] {
-            out.extend(["-c".to_string(), format!("filter.{name}.{var}=")]);
+            out.push((format!("filter.{name}.{var}"), String::new()));
         }
-        out.extend(["-c".to_string(), format!("filter.{name}.required=false")]);
+        out.push((format!("filter.{name}.required"), "false".to_string()));
     }
     Ok(out)
 }
 
+/// Hand config entries to one git invocation through the environment, where a key and its value are separate strings.
+pub(crate) fn apply_config(cmd: &mut Command, cfg: &[(String, String)]) {
+    if cfg.is_empty() {
+        return;
+    }
+    cmd.env("GIT_CONFIG_COUNT", cfg.len().to_string());
+    for (i, (k, v)) in cfg.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k).env(format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
+}
+
 /// `run` with every filter switched off, for commands that look at worktree files.
 fn run_nofilter(dir: &str, args: &[&str]) -> Result<String, String> {
-    let mut full = filter_overrides(dir)?;
-    full.extend(args.iter().map(|a| a.to_string()));
-    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
-    run(dir, &refs)
+    let cfg = filter_config(dir)?;
+    let mut c = command(dir, true);
+    apply_config(&mut c, &cfg);
+    c.args(args);
+    let o = exec(c, Duration::from_secs(60))?;
+    if o.ok { Ok(o.stdout) } else { Err(o.stderr.trim().to_string()) }
 }
 
 pub(crate) fn run(dir: &str, args: &[&str]) -> Result<String, String> {
@@ -329,7 +358,13 @@ pub(crate) fn run(dir: &str, args: &[&str]) -> Result<String, String> {
 
 /// Mutating git call (used only by actions.rs). Returns combined output.
 pub(crate) fn run_mut(dir: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    run_mut_cfg(dir, args, timeout, &[])
+}
+
+/// `run_mut` with extra config entries for this one call (see `apply_config`).
+pub(crate) fn run_mut_cfg(dir: &str, args: &[&str], timeout: Duration, cfg: &[(String, String)]) -> Result<String, String> {
     let mut c = command(dir, false);
+    apply_config(&mut c, cfg);
     c.args(args);
     let o = exec(c, timeout)?;
     let text = format!("{}{}", o.stdout, o.stderr).trim().to_string();
@@ -339,7 +374,14 @@ pub(crate) fn run_mut(dir: &str, args: &[&str], timeout: Duration) -> Result<Str
 /// Run a read-only git command and return its stdout byte for byte (no trimming, no text decoding), e.g. a binary-safe patch.
 #[cfg(feature = "archive-cleanup")]
 pub(crate) fn run_bytes(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    run_bytes_cfg(dir, args, timeout, &[])
+}
+
+/// `run_bytes` with extra config entries for this one call (see `apply_config`).
+#[cfg(feature = "archive-cleanup")]
+pub(crate) fn run_bytes_cfg(dir: &str, args: &[&str], timeout: Duration, cfg: &[(String, String)]) -> Result<Vec<u8>, String> {
     let mut c = command(dir, true);
+    apply_config(&mut c, cfg);
     c.args(args);
     let o = exec_raw(c, timeout)?;
     if o.ok { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
@@ -506,6 +548,28 @@ struct RawWt {
 pub(crate) fn worktree_paths(repo: &str) -> Result<Vec<String>, String> {
     let out = run(repo, &["worktree", "list", "--porcelain"])?;
     Ok(parse_worktrees(&out).into_iter().filter(|w| !w.bare).map(|w| w.path).collect())
+}
+
+/// What git says a worktree is right now: the branch it is on, and whether it is detached, locked or prunable.
+#[cfg(feature = "archive-cleanup")]
+pub(crate) struct Identity {
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+/// The current record of the worktree at `path`, or None if git no longer lists one there.
+#[cfg(feature = "archive-cleanup")]
+pub(crate) fn worktree_identity(repo: &str, path: &str) -> Result<Option<Identity>, String> {
+    let out = run(repo, &["worktree", "list", "--porcelain"])?;
+    let want = norm_path(Path::new(path));
+    Ok(parse_worktrees(&out).into_iter().find(|w| norm_path(Path::new(&w.path)) == want).map(|w| Identity {
+        branch: w.branch,
+        detached: w.detached,
+        locked: w.locked.is_some(),
+        prunable: w.prunable.is_some(),
+    }))
 }
 
 fn parse_worktrees(out: &str) -> Vec<RawWt> {

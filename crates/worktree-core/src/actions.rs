@@ -328,7 +328,7 @@ struct ArchivePlan {
 /// `undo` is a command that restores every branch from the bundle under `refs/heads/restored/`.
 #[cfg(feature = "archive-cleanup")]
 pub fn archived_backup_cleanup(repo: &str, backup_dir: &str, acknowledged: bool, ack_no_process_check: bool) -> ActionResult {
-    archived_backup_cleanup_with(repo, backup_dir, acknowledged, ack_no_process_check, &crate::archive::is_archived)
+    archived_backup_cleanup_with(repo, backup_dir, acknowledged, ack_no_process_check, &crate::archive::lookup)
 }
 
 /// The lookup is a parameter only so tests can stand in for GitHub. It is private, so no caller can supply its own evidence.
@@ -338,7 +338,7 @@ fn archived_backup_cleanup_with(
     backup_dir: &str,
     acknowledged: bool,
     ack_no_process_check: bool,
-    is_archived: &dyn Fn(&str) -> Result<bool, String>,
+    lookup: &dyn Fn(&str) -> Result<crate::archive::RepoInfo, String>,
 ) -> ActionResult {
     if !acknowledged {
         return refuse("this deletes branches and worktrees; it needs an explicit acknowledgement");
@@ -346,11 +346,11 @@ fn archived_backup_cleanup_with(
     if backup_dir.trim().is_empty() || backup_dir.starts_with('-') || Path::new(backup_dir).components().any(|c| c == std::path::Component::ParentDir) {
         return refuse("choose a folder for the backup (without `..` in the path)");
     }
-    match is_archived(repo) {
-        Ok(true) => {}
-        Ok(false) => return refuse("not deleting: GitHub does not report this repository as archived, so the normal cleanup applies"),
+    let github_default = match lookup(repo) {
+        Ok(i) if i.archived => i.default_branch,
+        Ok(_) => return refuse("not deleting: GitHub does not report this repository as archived, so the normal cleanup applies"),
         Err(e) => return refuse(format!("not deleting: could not confirm the repository is archived ({e})")),
-    }
+    };
     let keys = match config_keys(repo) {
         Ok(k) => k,
         Err(e) => return refuse(format!("not deleting: {e}")),
@@ -364,7 +364,7 @@ fn archived_backup_cleanup_with(
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
-    let plan = match archive_plan(repo, &snap, ack_no_process_check) {
+    let plan = match archive_plan(repo, &snap, github_default.as_deref(), ack_no_process_check) {
         Ok(p) => p,
         Err(m) => return refuse(m),
     };
@@ -473,7 +473,7 @@ fn archived_backup_cleanup_with(
             }
         }
         // Time has passed (the bundle, the patches). Remove a worktree only if it is still exactly what was backed up.
-        if let Err(m) = recheck_worktree(w, diff, ack_no_process_check) {
+        if let Err(m) = recheck_worktree(repo, w, diff, ack_no_process_check) {
             notes.push(format!("kept worktree {}: {m}", w.name));
             continue;
         }
@@ -482,15 +482,14 @@ fn archived_backup_cleanup_with(
             args.push("--force"); // only because the edits are saved in a patch that was just re-verified
         }
         args.extend(["--", &w.path]);
-        let full = match filters_off(repo, &args) {
-            Ok(f) => f,
+        let cfg = match git::filter_config(repo) {
+            Ok(c) => c,
             Err(e) => {
                 notes.push(format!("could not remove worktree {}: {e}", w.name));
                 continue;
             }
         };
-        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
-        match git_mut(repo, &refs) {
+        match git::run_mut_cfg(repo, &args, Duration::from_secs(60), &cfg) {
             Ok(_) => removed_wt += 1,
             Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
         }
@@ -513,6 +512,10 @@ fn archived_backup_cleanup_with(
         Ok(d)
     };
     for (name, tip) in &plan.branches {
+        if github_default.as_deref() == Some(name.as_str()) {
+            notes.push(format!("kept {name}: GitHub's default branch"));
+            continue;
+        }
         match current_default() {
             Ok(d) if &d != name => {}
             Ok(_) => {
@@ -667,8 +670,7 @@ const DIFF_ARGS: [&str; 6] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no
 /// (unlike `--get-regexp`, which also exits non-zero for "no match").
 #[cfg(feature = "archive-cleanup")]
 fn config_keys(repo: &str) -> Result<Vec<String>, String> {
-    let out = git_mut(repo, &["config", "--list", "--name-only"]).map_err(|e| format!("could not read the git configuration ({e})"))?;
-    Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    git::config_names(repo)
 }
 
 /// A shallow or partial repository cannot make a self-contained bundle: it would list boundary commits as prerequisites, which
@@ -680,17 +682,6 @@ fn incomplete_history(repo: &str, keys: &[String]) -> Result<Option<&'static str
     }
     let partial = keys.iter().any(|k| k == "extensions.partialclone" || (k.starts_with("remote.") && (k.ends_with(".promisor") || k.ends_with(".partialclonefilter"))));
     Ok(if partial { Some("a partial clone") } else { None })
-}
-
-/// `-c` overrides that switch off every configured clean/smudge/process filter for one git call. Git runs clean filters when it compares
-/// or diffs worktree files (status, diff, worktree remove), which can execute a program and change the bytes saved as the patch; whether
-/// an attributes file somewhere (nested, global, multi-valued, unreadable) refers to a filter is then irrelevant, because nothing runs.
-/// An empty command means "no filter", and `required=false` stops git from dying about it. The patch then holds the raw file bytes.
-#[cfg(feature = "archive-cleanup")]
-fn filters_off(dir: &str, args: &[&str]) -> Result<Vec<String>, String> {
-    let mut out = git::filter_overrides(dir)?;
-    out.extend(args.iter().map(|a| a.to_string()));
-    Ok(out)
 }
 
 /// Does a configured filter (Git LFS, for one) actually apply to a tracked file of this worktree? With filters switched off the working
@@ -706,7 +697,11 @@ fn filter_in_use(path: &str) -> Result<Option<String>, String> {
     let files = git::run_bytes(path, &["ls-files", "-z"], Duration::from_secs(60)).map_err(|e| format!("could not list the tracked files ({e})"))?;
     let paths: Vec<&[u8]> = files.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
     for chunk in paths.chunks(100) {
-        let strs: Vec<String> = chunk.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        // a name that is not valid UTF-8 cannot be handed to git unchanged through an argument, and a lossy copy would name another file
+        let strs: Vec<String> = chunk
+            .iter()
+            .map(|p| String::from_utf8(p.to_vec()).map_err(|_| "a tracked file name is not valid UTF-8, so its attributes cannot be checked reliably".to_string()))
+            .collect::<Result<_, _>>()?;
         let mut args: Vec<&str> = vec!["check-attr", "-z", "filter", "--"];
         args.extend(strs.iter().map(String::as_str));
         let out = git::run_bytes(path, &args, Duration::from_secs(60)).map_err(|e| format!("could not read the attributes ({e})"))?;
@@ -724,12 +719,10 @@ fn filter_in_use(path: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// `git::run_bytes` with every filter switched off.
+/// `git::run_bytes` with every filter switched off (see `git::filter_config`).
 #[cfg(feature = "archive-cleanup")]
 fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
-    let full = filters_off(dir, args)?;
-    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
-    git::run_bytes(dir, &refs, timeout)
+    git::run_bytes_cfg(dir, args, timeout, &git::filter_config(dir)?)
 }
 
 /// Stale worktree records right now that the plan did not account for. `git worktree prune` is repository-wide, so it may only run when
@@ -890,7 +883,21 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
 
 /// The worktree must still be exactly what was backed up: same checks as the plan, same HEAD, same tracked diff byte for byte.
 #[cfg(feature = "archive-cleanup")]
-fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: bool) -> Result<(), String> {
+fn recheck_worktree(repo: &str, w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: bool) -> Result<(), String> {
+    // The record at this path must still be the one that was planned: another worktree created there meanwhile (same commit, other
+    // branch) passes every check below, yet was never backed up as itself.
+    match git::worktree_identity(repo, &w.path) {
+        Ok(Some(id)) => {
+            if id.branch != w.branch || id.detached != w.detached {
+                return Err("the worktree at this path is no longer the one that was planned (another branch or detached HEAD)".into());
+            }
+            if id.locked || id.prunable {
+                return Err("the worktree was locked or marked prunable after planning".into());
+            }
+        }
+        Ok(None) => return Err("git no longer lists a worktree at this path".into()),
+        Err(e) => return Err(format!("could not re-read the worktree list ({e})")),
+    }
     let problems = fresh_problems(&w.path, ack_no_process_check);
     if !problems.is_empty() {
         return Err(problems.join("; "));
@@ -909,7 +916,7 @@ fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: 
 
 /// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
-fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
+fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut worktrees = Vec::new();
     let mut stale = false;
@@ -995,7 +1002,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
         ));
     }
     let mut branches: Vec<(String, String)> = Vec::new();
-    for b in snap.branches.iter().filter(|b| !b.is_default && !b.is_current && !b.name.starts_with('-')) {
+    for b in snap.branches.iter().filter(|b| github_default != Some(b.name.as_str())).filter(|b| !b.is_default && !b.is_current && !b.name.starts_with('-')) {
         let deletable_later = match &b.worktree {
             // a branch held by a worktree can go once that worktree is removed; one held by the main checkout never can
             Some(path) => stale_paths.iter().any(|p| canon(p) == canon(path)) || worktrees.iter().any(|w| canon(&w.path) == canon(path)),
@@ -1266,8 +1273,8 @@ mod archive_tests {
         Fx { root, repo, wt, backups }
     }
 
-    fn archived(_: &str) -> Result<bool, String> {
-        Ok(true)
+    fn archived(_: &str) -> Result<crate::archive::RepoInfo, String> {
+        Ok(crate::archive::RepoInfo { archived: true, default_branch: None })
     }
 
     #[test]
@@ -1302,7 +1309,7 @@ mod archive_tests {
             vec![("not archived", Ok(false)), ("gh unavailable", Err("gh not found".into())), ("gh not understood", Err("unexpected output from gh".into()))];
         for (why, answer) in cases {
             let fx = fixture("notarch");
-            let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| answer.clone());
+            let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| answer.clone().map(|archived| crate::archive::RepoInfo { archived, default_branch: None }));
             assert!(!res.ok && res.undo.is_none(), "{why}: {}", res.message);
             assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "{why}: nothing may change");
         }
@@ -1433,15 +1440,15 @@ mod archive_tests {
         let mut w = snap.worktrees.iter().find(|w| !w.is_main).unwrap().clone();
         w.head = g(&fx.wt, &["rev-parse", "HEAD"]); // the plan resolves a full id; a snapshot value is abbreviated
         let saved = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(60)).unwrap();
-        assert!(recheck_worktree(&w, &saved, true).is_ok(), "unchanged since the backup");
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).is_ok(), "unchanged since the backup");
 
         std::fs::write(fx.wt.join("a.txt"), "edited AFTER the backup\n").unwrap();
-        let e = recheck_worktree(&w, &saved, true).unwrap_err();
+        let e = recheck_worktree(fx.r(), &w, &saved, true).unwrap_err();
         assert!(e.contains("differ"), "{e}");
 
         std::fs::write(fx.wt.join("a.txt"), "edited in the worktree\n").unwrap();
         std::fs::write(fx.wt.join("new.txt"), "appeared\n").unwrap();
-        let e = recheck_worktree(&w, &saved, true).unwrap_err();
+        let e = recheck_worktree(fx.r(), &w, &saved, true).unwrap_err();
         assert!(e.contains("untracked"), "{e}");
     }
 
@@ -1774,22 +1781,69 @@ mod archive_tests {
 
     #[test]
     fn only_the_archive_snapshot_switches_filters_off() {
-        let fx = fixture("snapfilter");
-        let marker = fx.root.join("snap-filter-ran").to_string_lossy().replace('\\', "/");
-        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
-        std::fs::write(fx.repo.join(".git").join("info").join("attributes"), "*.txt filter=x\n").unwrap();
-        // git only runs a clean filter when it must compare content: same size as the index entry, newer mtime
-        g(&fx.wt, &["add", "a.txt"]);
-        let _ = std::fs::remove_file(&marker);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        std::fs::write(fx.wt.join("a.txt"), "EDITED in the worktree\n").unwrap();
-        git::snapshot_unfiltered(fx.r()).unwrap();
-        assert!(!Path::new(&marker).exists(), "the archive snapshot ran a filter");
-        let _ = g(&fx.wt, &["status", "--porcelain"]);
-        assert!(Path::new(&marker).exists(), "scenario not built: plain git status does not run the filter here");
-        std::fs::remove_file(&marker).unwrap();
-        git::snapshot(fx.r()).unwrap();
-        assert!(Path::new(&marker).exists(), "an ordinary snapshot must keep git's normal filter behaviour");
+        // "a=b" is a name a `-c key=value` override would split at the first '=' and so miss: the override must hold for any name
+        for (i, name) in ["x", "a=b"].iter().enumerate() {
+            let fx = fixture(&format!("snapfilter{i}"));
+            let marker = fx.root.join("snap-filter-ran").to_string_lossy().replace('\\', "/");
+            g(&fx.repo, &["config", &format!("filter.{name}.clean"), &format!("touch {marker}; cat")]);
+            std::fs::write(fx.repo.join(".git").join("info").join("attributes"), format!("*.txt filter={name}\n")).unwrap();
+            // git only runs a clean filter when it must compare content: same size as the index entry, newer mtime
+            g(&fx.wt, &["add", "a.txt"]);
+            let _ = std::fs::remove_file(&marker);
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.wt.join("a.txt"), "EDITED in the worktree\n").unwrap();
+            git::snapshot_unfiltered(fx.r()).unwrap();
+            assert!(!Path::new(&marker).exists(), "the archive snapshot ran the filter named {name}");
+            let _ = run_unfiltered(fx.wt.to_str().unwrap(), &["status", "--porcelain=v1"], Duration::from_secs(60)).unwrap();
+            assert!(!Path::new(&marker).exists(), "an unfiltered status ran the filter named {name}");
+            let _ = g(&fx.wt, &["status", "--porcelain"]);
+            assert!(Path::new(&marker).exists(), "scenario not built: plain git status does not run the filter named {name}");
+            std::fs::remove_file(&marker).unwrap();
+            git::snapshot(fx.r()).unwrap();
+            assert!(Path::new(&marker).exists(), "an ordinary snapshot must keep git's normal filter behaviour ({name})");
+        }
+    }
+
+    #[test]
+    fn github_default_branch_is_never_deleted_even_when_origin_head_says_otherwise() {
+        let fx = fixture("ghdefault");
+        // origin/HEAD says main (the fixture's hint), GitHub says local-only is the default
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some("local-only".into()) })
+        });
+        assert!(res.ok, "{}", res.message);
+        assert!(fx.branch_exists("local-only"), "GitHub's default branch was deleted");
+    }
+
+    #[test]
+    fn a_worktree_that_is_no_longer_the_planned_one_is_not_removed() {
+        let fx = fixture("identity");
+        let snap = git::snapshot(fx.r()).unwrap();
+        let mut w = snap.worktrees.iter().find(|w| !w.is_main).unwrap().clone();
+        w.head = g(&fx.wt, &["rev-parse", "HEAD"]);
+        let saved = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(60)).unwrap();
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).is_ok());
+        let mut other = w.clone();
+        other.branch = Some("some-other-branch".into());
+        let e = recheck_worktree(fx.r(), &other, &saved, true).unwrap_err();
+        assert!(e.contains("no longer the one"), "{e}");
+        let mut detached = w.clone();
+        detached.detached = true;
+        assert!(recheck_worktree(fx.r(), &detached, &saved, true).unwrap_err().contains("no longer the one"));
+        g(&fx.repo, &["worktree", "lock", fx.wt.to_str().unwrap()]);
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).unwrap_err().contains("locked"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tracked_file_name_that_is_not_utf8_refuses_the_filter_check() {
+        use std::os::unix::ffi::OsStrExt;
+        let fx = fixture("nonutf8");
+        g(&fx.repo, &["config", "filter.x.clean", "cat"]); // some filter is configured, so the attributes are consulted
+        std::fs::write(fx.wt.join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt")), "x\n").unwrap();
+        g(&fx.wt, &["add", "--all"]);
+        let e = filter_in_use(fx.wt.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("UTF-8"), "{e}");
     }
 
     #[test]
