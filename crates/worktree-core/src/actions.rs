@@ -343,7 +343,11 @@ fn archived_backup_cleanup_with(
         Ok(false) => return refuse("not deleting: GitHub does not report this repository as archived, so the normal cleanup applies"),
         Err(e) => return refuse(format!("not deleting: could not confirm the repository is archived ({e})")),
     }
-    match incomplete_history(repo) {
+    let keys = match config_keys(repo) {
+        Ok(k) => k,
+        Err(e) => return refuse(format!("not deleting: {e}")),
+    };
+    match incomplete_history(repo, &keys) {
         Ok(None) => {}
         Ok(Some(what)) => return refuse(format!("not deleting: this is {what}, so a branch bundle would not be self-contained and could not restore its history elsewhere")),
         Err(e) => return refuse(format!("not deleting: {e}")),
@@ -352,7 +356,7 @@ fn archived_backup_cleanup_with(
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
-    let plan = match archive_plan(repo, &snap, ack_no_process_check) {
+    let plan = match archive_plan(repo, &snap, &keys, ack_no_process_check) {
         Ok(p) => p,
         Err(m) => return refuse(m),
     };
@@ -562,16 +566,78 @@ fn delete_branch_at(repo: &str, name: &str, tip: &str) -> Result<(), String> {
 #[cfg(feature = "archive-cleanup")]
 const DIFF_ARGS: [&str; 5] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"];
 
+/// Every configuration key that is set, from all levels. `--list` succeeds with or without matches, so a non-zero exit is a real failure
+/// (unlike `--get-regexp`, which also exits non-zero for "no match").
+#[cfg(feature = "archive-cleanup")]
+fn config_keys(repo: &str) -> Result<Vec<String>, String> {
+    let out = git_mut(repo, &["config", "--list", "--name-only"]).map_err(|e| format!("could not read the git configuration ({e})"))?;
+    Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
 /// A shallow or partial repository cannot make a self-contained bundle: it would list boundary commits as prerequisites, which
 /// `git bundle verify` finds locally, but a fresh repository cannot.
 #[cfg(feature = "archive-cleanup")]
-fn incomplete_history(repo: &str) -> Result<Option<&'static str>, String> {
+fn incomplete_history(repo: &str, keys: &[String]) -> Result<Option<&'static str>, String> {
     if git_mut(repo, &["rev-parse", "--is-shallow-repository"]).map_err(|e| format!("could not tell whether the repository is shallow ({e})"))?.trim() == "true" {
         return Ok(Some("a shallow clone"));
     }
-    // `git config --get-regexp` exits non-zero when nothing matches, which here means "not partial"
-    let partial = git_mut(repo, &["config", "--get-regexp", r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$"]).unwrap_or_default();
-    Ok(if partial.trim().is_empty() { None } else { Some("a partial clone") })
+    let partial = keys.iter().any(|k| k == "extensions.partialclone" || (k.starts_with("remote.") && (k.ends_with(".promisor") || k.ends_with(".partialclonefilter"))));
+    Ok(if partial { Some("a partial clone") } else { None })
+}
+
+/// Does a configured clean/smudge/process filter (Git LFS, for one) apply to anything here? `git diff` runs clean filters on worktree
+/// files, which can execute a program and can change the bytes saved as the patch, and LFS content is not in a bundle either. A filter that is
+/// merely configured (Git for Windows enables LFS machine-wide) and that no attributes file refers to does nothing, so it does not count.
+#[cfg(feature = "archive-cleanup")]
+fn filters_in_use(repo: &str, keys: &[String], revs: &[String], worktrees: &[git::Worktree]) -> Result<bool, String> {
+    let configured = keys.iter().any(|k| k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge") || k.ends_with(".process")));
+    if !configured {
+        return Ok(false);
+    }
+    let mentions = |t: &str| t.contains("filter=");
+    let read_mentions = |p: &Path| std::fs::read_to_string(p).map(|t| mentions(&t)).unwrap_or(false);
+    if let Ok(p) = git_mut(repo, &["rev-parse", "--git-path", "info/attributes"]) {
+        let p = Path::new(p.trim());
+        let full = if p.is_absolute() { p.to_path_buf() } else { Path::new(repo).join(p) };
+        if read_mentions(&full) {
+            return Ok(true);
+        }
+    }
+    if keys.iter().any(|k| k == "core.attributesfile") {
+        if let Ok(v) = git_mut(repo, &["config", "--get", "core.attributesFile"]) {
+            if read_mentions(Path::new(v.trim())) {
+                return Ok(true);
+            }
+        }
+    }
+    for w in worktrees {
+        if read_mentions(&Path::new(&w.path).join(".gitattributes")) {
+            return Ok(true);
+        }
+    }
+    for rev in revs {
+        let names = git_mut(repo, &["ls-tree", "-r", "--name-only", rev]).map_err(|e| format!("could not list {rev} for attributes files ({e})"))?;
+        for n in names.lines().filter(|n| *n == ".gitattributes" || n.ends_with("/.gitattributes")) {
+            let text = git_mut(repo, &["cat-file", "-p", &format!("{rev}:{n}")]).map_err(|e| format!("could not read {n} at {rev} ({e})"))?;
+            if mentions(&text) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Was `.gitmodules` ever touched in the history of any of `revs`? A submodule's commits are not in a bundle, and an old commit that
+/// had one cannot be fully checked out from the backup either. Cheap (path-limited), and a submodule always has a `.gitmodules`.
+#[cfg(feature = "archive-cleanup")]
+fn history_has_submodules(repo: &str, revs: &[String]) -> Result<bool, String> {
+    if revs.is_empty() {
+        return Ok(false);
+    }
+    let mut args = vec!["log", "-1", "--format=%H"];
+    args.extend(revs.iter().map(String::as_str));
+    args.extend(["--", ".gitmodules"]);
+    git_mut(repo, &args).map(|o| !o.trim().is_empty()).map_err(|e| format!("could not inspect the history for submodules ({e})"))
 }
 
 /// FNV-1a, only to tell backup files of different repositories apart; not a security measure.
@@ -661,6 +727,16 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
         }
         Err(e) => v.push(format!("could not inspect the index ({e})")),
     }
+    // `git status` and `git diff` do not report edits to a file marked assume-unchanged or skip-worktree (a sparse checkout uses the latter),
+    // so an empty diff would not mean "nothing to save".
+    match git::run_bytes(path, &["ls-files", "-v", "-z"], Duration::from_secs(60)) {
+        Ok(out) => {
+            if out.split(|b| *b == 0).any(|e| e.len() > 2 && (e[0].is_ascii_lowercase() || e[0] == b'S')) {
+                v.push("files marked assume-unchanged or skip-worktree (a sparse checkout too), whose edits git does not report; clear that flag first".to_string());
+            }
+        }
+        Err(e) => v.push(format!("could not inspect the index flags ({e})")),
+    }
     let ignored = git::ignored_files(path);
     if !ignored.is_empty() {
         v.push(format!("ignored files that removal would delete: {}; copy or remove them yourself first", ignored.join(", ")));
@@ -692,7 +768,7 @@ fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: 
 
 /// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
-fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
+fn archive_plan(repo: &str, snap: &git::Snapshot, keys: &[String], ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut worktrees = Vec::new();
     let mut stale = false;
@@ -790,6 +866,21 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
     }
     if !with_modules.is_empty() {
         problems.push(format!("{} use(s) submodules, whose commits and edits a branch backup cannot hold", with_modules.join(", ")));
+    }
+    let mut revs: Vec<String> = branches.iter().map(|(_, t)| t.clone()).chain(worktrees.iter().map(|w| w.head.clone())).collect();
+    revs.sort();
+    revs.dedup();
+    match history_has_submodules(repo, &revs) {
+        Ok(false) => {}
+        Ok(true) => problems.push("the history of a branch or worktree being removed has used submodules, whose commits a branch backup cannot hold".to_string()),
+        Err(e) => problems.push(e),
+    }
+    match filters_in_use(repo, keys, &revs, &worktrees) {
+        Ok(false) => {}
+        Ok(true) => problems.push(
+            "a clean/smudge filter (Git LFS, for example) applies here; running it during the backup could execute a program and change what the patch holds, and its content is not in a bundle".to_string(),
+        ),
+        Err(e) => problems.push(e),
     }
     if !problems.is_empty() {
         return Err(format!("not deleting anything: {}", problems.join("; ")));
@@ -1440,5 +1531,58 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(!res.ok && res.message.contains("default branch"), "{}", res.message);
         assert!(fx.branch_exists("main") && fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn a_configured_but_unused_filter_does_not_block_and_one_that_applies_does() {
+        // Git for Windows enables LFS machine-wide: a filter that nothing refers to must not refuse every repository
+        let fx = fixture("filter-unused");
+        g(&fx.repo, &["config", "filter.x.clean", "tool-that-does-not-exist"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+
+        let fx = fixture("filter-used");
+        g(&fx.repo, &["config", "filter.x.clean", "tool-that-does-not-exist"]);
+        g(&fx.repo, &["checkout", "-q", "local-only"]);
+        commit(&fx.repo, ".gitattributes", "*.dat filter=x\n", "route .dat files through the filter");
+        g(&fx.repo, &["checkout", "-q", "main"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("filter"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn edits_hidden_by_skip_worktree_or_assume_unchanged_refuse_the_whole_operation() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let fx = fixture("hiddenedits");
+            g(&fx.wt, &["update-index", flag, "a.txt"]); // a.txt was edited: git no longer reports it
+            let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+            assert!(!res.ok && res.message.contains("skip-worktree"), "{flag}: {}", res.message);
+            assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "{flag}: nothing may change");
+        }
+    }
+
+    #[test]
+    fn a_branch_whose_history_once_had_a_submodule_is_refused() {
+        let fx = fixture("historysub");
+        g(&fx.repo, &["checkout", "-q", "local-only"]);
+        commit(&fx.repo, ".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = ../x\n", "add a submodule file");
+        g(&fx.repo, &["rm", "-q", ".gitmodules"]);
+        g(&fx.repo, &["commit", "-q", "-m", "remove it again"]);
+        g(&fx.repo, &["checkout", "-q", "main"]);
+        assert!(!has_gitlinks(fx.r(), "local-only").unwrap(), "the tip has no gitlink: only the history does");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("history"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn config_keys_reads_every_level_and_the_partial_clone_keys_are_recognised() {
+        let fx = fixture("configkeys");
+        g(&fx.repo, &["config", "extensions.partialClone", "origin"]);
+        let keys = config_keys(fx.r()).unwrap();
+        assert!(keys.iter().any(|k| k == "extensions.partialclone"), "{keys:?}");
+        assert_eq!(incomplete_history(fx.r(), &keys).unwrap(), Some("a partial clone"));
+        assert_eq!(incomplete_history(fx.r(), &[]).unwrap(), None);
     }
 }
