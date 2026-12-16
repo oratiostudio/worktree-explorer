@@ -45,7 +45,13 @@ fn sh_quote(s: &str) -> String {
 
 /// Refuse (or require acknowledgement) when programs may be using the worktree.
 fn process_guard(path: &str, ack_no_check: bool) -> Result<(), String> {
-    match proc::active(&[path.to_string()]) {
+    process_guard_with(path, ack_no_check, false)
+}
+
+/// `strict`: a partial `lsof` list counts as "cannot check" (the archive cleanup, which removes worktrees with `--force`).
+fn process_guard_with(path: &str, ack_no_check: bool, strict: bool) -> Result<(), String> {
+    let found = if strict { proc::active_strict(&[path.to_string()]) } else { proc::active(&[path.to_string()]) };
+    match found {
         Ok(live) if live.is_empty() => Ok(()),
         Ok(live) => {
             let names: Vec<String> = live.iter().map(|p| format!("{} (pid {})", p.label, p.pid)).collect();
@@ -500,7 +506,13 @@ fn archived_backup_cleanup_with(
         }
     }
     // The default can change while we work (origin/HEAD moved): it is read again right before deleting, and what it names is never deleted.
-    let default_now = git::snapshot_unfiltered(repo).map(|s| s.default_branch);
+    // and it must itself be a real local branch: a stale origin/HEAD names one that is not, which would protect nothing
+    let default_now = git::snapshot_unfiltered(repo).and_then(|s| {
+        match git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", s.default_branch)]) {
+            Ok(_) => Ok(s.default_branch),
+            Err(_) => Err(format!("`{}` is not a local branch", s.default_branch)),
+        }
+    });
     for (name, tip) in &plan.branches {
         match &default_now {
             Ok(d) if d != name => {}
@@ -615,7 +627,7 @@ fn checked_out_anywhere(repo: &str, full_ref: &str) -> bool {
 /// The tracked changes of a worktree as a restorable patch. A repository's own config may name an external diff program or textconv
 /// filter; both are switched off, because their output is not something `git apply` can restore.
 #[cfg(feature = "archive-cleanup")]
-const DIFF_ARGS: [&str; 5] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"];
+const DIFF_ARGS: [&str; 6] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", "--no-color"];
 
 /// Every configuration key that is set, from all levels. `--list` succeeds with or without matches, so a non-zero exit is a real failure
 /// (unlike `--get-regexp`, which also exits non-zero for "no match").
@@ -789,7 +801,7 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
     if !ignored.is_empty() {
         v.push(format!("ignored files that removal would delete: {}; copy or remove them yourself first", ignored.join(", ")));
     }
-    if let Err(m) = process_guard(path, ack_no_process_check) {
+    if let Err(m) = process_guard_with(path, ack_no_process_check, true) {
         v.push(m);
     }
     v
@@ -930,7 +942,7 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
     if !with_modules.is_empty() {
         problems.push(format!("{} use(s) submodules, whose commits and edits a branch backup cannot hold", with_modules.join(", ")));
     }
-    let mut revs: Vec<String> = branches.iter().map(|(_, t)| t.clone()).chain(worktrees.iter().map(|w| w.head.clone())).collect();
+    let mut revs: Vec<String> = branches.iter().map(|(_, t)| t.clone()).chain(worktrees.iter().map(|w| w.head.clone())).chain(stale_heads.iter().cloned()).collect();
     revs.sort();
     revs.dedup();
     match history_has_submodules(repo, &revs) {
@@ -1686,5 +1698,17 @@ mod archive_tests {
         std::fs::remove_file(&marker).unwrap();
         git::snapshot(fx.r()).unwrap();
         assert!(Path::new(&marker).exists(), "an ordinary snapshot must keep git's normal filter behaviour");
+    }
+
+    #[test]
+    fn colour_settings_cannot_put_escape_codes_in_the_saved_patch() {
+        let fx = fixture("colour");
+        g(&fx.repo, &["config", "color.diff", "always"]);
+        g(&fx.repo, &["config", "color.ui", "always"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
+        let bytes = std::fs::read(patch).unwrap();
+        assert!(!bytes.contains(&0x1b), "the patch holds colour escape codes");
     }
 }

@@ -19,10 +19,11 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   const [ack, setAck] = useState(false);
   const [canCheck, setCanCheck] = useState(true);
   const [ackProc, setAckProc] = useState(false);
+  const [procUnsure, setProcUnsure] = useState(false); // the backend could not be sure no program is running (lsof partial)
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ActionResult | null>(null);
 
-  useEffect(() => { setState("idle"); setResult(null); }, [snap.path]);
+  useEffect(() => { setState("idle"); setResult(null); setProcUnsure(false); }, [snap.path]);
   useEffect(() => { api.processCheckAvailable().then(setCanCheck).catch(() => setCanCheck(false)); }, []);
   useEffect(() => { api.homeDir().then((h) => setDir(`${h}/worktree-explorer-backups`)); }, []);
 
@@ -43,7 +44,9 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   const run = async () => {
     setBusy(true);
     try {
-      setResult(await api.archivedCleanup(snap.path, dir, ack, ackProc));
+      const r = await api.archivedCleanup(snap.path, dir, ack, ackProc);
+      if (!r.ok && r.message.includes("cannot check whether programs")) setProcUnsure(true);
+      setResult(r);
     } catch (e) {
       setResult({ ok: false, message: String(e), undo: null });
     } finally {
@@ -86,7 +89,7 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
           width="large"
           footerButtons={[
             { buttonType: "default", content: "Cancel", onClick: close, disabled: busy },
-            { buttonType: "danger", content: busy ? "Backing up…" : "Back up and delete", onClick: run, disabled: busy || !ack || !dir.trim() || (!canCheck && worktrees.length > 0 && !ackProc) },
+            { buttonType: "danger", content: busy ? "Backing up…" : "Back up and delete", onClick: run, disabled: busy || !ack || !dir.trim() || ((!canCheck || procUnsure) && worktrees.length > 0 && !ackProc) },
           ]}
         >
           <ol style={{ paddingLeft: 18, margin: "0 0 12px" }}>
@@ -107,10 +110,10 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
             <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} style={{ marginTop: 4 }} />
             <span>The repository is archived and I have what I need from it. I understand restoring means fetching from the backup.</span>
           </label>
-          {!canCheck && worktrees.length > 0 && (
+          {(!canCheck || procUnsure) && worktrees.length > 0 && (
             <label style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "flex-start" }}>
               <input type="checkbox" checked={ackProc} onChange={(e) => setAckProc(e.target.checked)} style={{ marginTop: 4 }} />
-              <span>This system cannot check for programs running inside worktrees. I confirm that no editor, terminal or agent is using them.</span>
+              <span>{canCheck ? "The check for programs running inside worktrees could not be completed." : "This system cannot check for programs running inside worktrees."} I confirm that no editor, terminal or agent is using them.</span>
             </label>
           )}
         </Dialog>
