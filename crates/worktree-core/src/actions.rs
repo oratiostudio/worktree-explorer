@@ -343,6 +343,11 @@ fn archived_backup_cleanup_with(
         Ok(false) => return refuse("not deleting: GitHub does not report this repository as archived, so the normal cleanup applies"),
         Err(e) => return refuse(format!("not deleting: could not confirm the repository is archived ({e})")),
     }
+    match incomplete_history(repo) {
+        Ok(None) => {}
+        Ok(Some(what)) => return refuse(format!("not deleting: this is {what}, so a branch bundle would not be self-contained and could not restore its history elsewhere")),
+        Err(e) => return refuse(format!("not deleting: {e}")),
+    }
     let snap = match git::snapshot(repo) {
         Ok(s) => s,
         Err(e) => return refuse(e),
@@ -411,7 +416,7 @@ fn archived_backup_cleanup_with(
     let mut patch_of: Vec<Option<String>> = Vec::new();
     let mut saved: Vec<Vec<u8>> = Vec::new();
     for (i, w) in plan.worktrees.iter().enumerate() {
-        let diff = match git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(120)) {
+        let diff = match git::run_bytes(&w.path, &DIFF_ARGS, Duration::from_secs(120)) {
             Ok(d) => d,
             Err(e) => return refuse(format!("could not read the changes in {}, nothing was deleted: {e}", w.name)),
         };
@@ -476,6 +481,9 @@ fn archived_backup_cleanup_with(
     );
     if !patches.is_empty() {
         message.push_str(&format!(". Uncommitted changes saved as: {}", patches.join(", ")));
+    }
+    if plan.stale {
+        message.push_str(". Missing worktree records were pruned; that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)");
     }
     if !notes.is_empty() {
         message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
@@ -546,6 +554,23 @@ fn delete_branch_at(repo: &str, name: &str, tip: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The tracked changes of a worktree as a restorable patch. A repository's own config may name an external diff program or textconv
+/// filter; both are switched off, because their output is not something `git apply` can restore.
+#[cfg(feature = "archive-cleanup")]
+const DIFF_ARGS: [&str; 5] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"];
+
+/// A shallow or partial repository cannot make a self-contained bundle: it would list boundary commits as prerequisites, which
+/// `git bundle verify` finds locally, but a fresh repository cannot.
+#[cfg(feature = "archive-cleanup")]
+fn incomplete_history(repo: &str) -> Result<Option<&'static str>, String> {
+    if git_mut(repo, &["rev-parse", "--is-shallow-repository"]).map_err(|e| format!("could not tell whether the repository is shallow ({e})"))?.trim() == "true" {
+        return Ok(Some("a shallow clone"));
+    }
+    // `git config --get-regexp` exits non-zero when nothing matches, which here means "not partial"
+    let partial = git_mut(repo, &["config", "--get-regexp", r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$"]).unwrap_or_default();
+    Ok(if partial.trim().is_empty() { None } else { Some("a partial clone") })
+}
+
 /// FNV-1a, only to tell backup files of different repositories apart; not a security measure.
 #[cfg(feature = "archive-cleanup")]
 fn fnv1a(s: &str) -> u32 {
@@ -592,7 +617,7 @@ fn resolve_planned(p: &str) -> String {
 #[cfg(feature = "archive-cleanup")]
 fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
     let mut v = Vec::new();
-    match git::run_bytes(path, &["status", "--porcelain=v1", "-z"], Duration::from_secs(60)) {
+    match git::run_bytes(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], Duration::from_secs(60)) {
         Ok(out) => {
             let (mut untracked, mut conflicted) = (0, 0);
             let mut entries = out.split(|b| *b == 0);
@@ -651,7 +676,7 @@ fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: 
     if head != w.head {
         return Err("its HEAD moved after the backup".into());
     }
-    let now = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
+    let now = git::run_bytes(&w.path, &DIFF_ARGS, Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
     if now != saved_diff {
         return Err("its tracked changes differ from the saved patch (edited after the backup)".into());
     }
@@ -1295,5 +1320,51 @@ mod archive_tests {
         g(&fx.wt, &["mv", "Utils.txt", "moved.txt"]); // staged rename: `R  moved.txt\0Utils.txt\0`
         let problems = fresh_problems(fx.wt.to_str().unwrap(), true);
         assert!(!problems.iter().any(|p| p.contains("conflict")), "{problems:?}");
+    }
+
+    #[test]
+    fn shallow_and_partial_repositories_are_refused() {
+        let fx = fixture("shallow");
+        let main_sha = g(&fx.repo, &["rev-parse", "main"]);
+        std::fs::write(fx.repo.join(".git").join("shallow"), format!("{main_sha}\n")).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("shallow"), "{}", res.message);
+        std::fs::remove_file(fx.repo.join(".git").join("shallow")).unwrap();
+        g(&fx.repo, &["config", "remote.origin.promisor", "true"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("partial"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn a_configured_external_diff_cannot_corrupt_the_saved_patch() {
+        let fx = fixture("extdiff");
+        g(&fx.repo, &["config", "diff.external", "/definitely/not/a/program"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
+        assert!(std::fs::read_to_string(patch).unwrap().contains("edited in the worktree"));
+    }
+
+    #[test]
+    fn status_show_untracked_files_no_does_not_hide_an_untracked_file() {
+        let fx = fixture("showuntracked");
+        g(&fx.repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(fx.wt.join("scratch.txt"), "not in any commit\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("untracked file"), "{}", res.message);
+        assert!(fx.wt.join("scratch.txt").exists() && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn regenerable_build_output_is_the_one_ignored_thing_that_does_not_block() {
+        // the same exception remove_worktree makes: node_modules, target and similar are rebuilt, not restored
+        let fx = fixture("regen");
+        std::fs::write(fx.repo.join(".git").join("info").join("exclude"), "node_modules/\n").unwrap();
+        std::fs::create_dir_all(fx.wt.join("node_modules")).unwrap();
+        std::fs::write(fx.wt.join("node_modules").join("x.js"), "1\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!fx.wt.exists());
     }
 }

@@ -561,7 +561,7 @@ const REGENERABLE_TOP: &[&str] = &[
 /// Ignored files in a worktree that are NOT obviously regenerable build output. `git worktree remove`
 /// deletes ignored files without complaint, so `.env`, local databases and similar must block removal.
 pub fn ignored_files(path: &str) -> Vec<String> {
-    let out = match run(path, &["status", "--porcelain=v1", "-z", "--ignored=matching"]) {
+    let out = match run(path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"]) {
         Ok(o) => o,
         Err(_) => return vec!["(could not inspect ignored files)".to_string()],
     };

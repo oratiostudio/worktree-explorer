@@ -73,7 +73,7 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
           )}
           {result && (
             <div className={`result ${result.ok ? "ok" : "no"}`} style={{ marginTop: 8 }}>
-              <strong>{result.ok ? "Done" : "Refused"}:</strong> {result.message}
+              <strong>{result.ok ? "Done" : result.undo ? "Partly done" : "Refused"}:</strong> {result.message}
               {result.undo && <code>restore: {result.undo}</code>}
             </div>
           )}
