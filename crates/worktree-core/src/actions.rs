@@ -505,17 +505,16 @@ fn archived_backup_cleanup_with(
             Err(e) => notes.push(format!("did not prune: {e}")),
         }
     }
-    // The default can change while we work (origin/HEAD moved): it is read again right before deleting, and what it names is never deleted.
-    // and it must itself be a real local branch: a stale origin/HEAD names one that is not, which would protect nothing
-    let default_now = git::snapshot_unfiltered(repo).and_then(|s| {
-        match git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", s.default_branch)]) {
-            Ok(_) => Ok(s.default_branch),
-            Err(_) => Err(format!("`{}` is not a local branch", s.default_branch)),
-        }
-    });
+    // The default can change while we work (origin/HEAD moved): it is read again right before EACH deletion, must be a real local branch
+    // (a stale origin/HEAD names one that is not, which would protect nothing), and what it names is never deleted.
+    let current_default = || -> Result<String, String> {
+        let d = git::default_branch_name(repo)?;
+        git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{d}")]).map_err(|_| format!("`{d}` is not a local branch"))?;
+        Ok(d)
+    };
     for (name, tip) in &plan.branches {
-        match &default_now {
-            Ok(d) if d != name => {}
+        match current_default() {
+            Ok(d) if &d != name => {}
             Ok(_) => {
                 notes.push(format!("kept {name}: it is the default branch now"));
                 continue;
@@ -753,17 +752,26 @@ fn unplanned_stale(repo: &str, planned: &[(String, String)]) -> Result<Vec<Strin
         .collect())
 }
 
-/// Was `.gitmodules` ever touched in the history of any of `revs`? A submodule's commits are not in a bundle, and an old commit that
-/// had one cannot be fully checked out from the backup either. Cheap (path-limited), and a submodule always has a `.gitmodules`.
+/// Has a gitlink (mode 160000, a submodule) ever been in the history of any of `revs`? A submodule's commits are not in a bundle, so an
+/// old commit that had one cannot be fully checked out from the backup. Every change in every commit is listed (merges against each
+/// parent, the root commit too, renames not detected) and the old and new modes are looked at, whether or not a `.gitmodules` exists.
 #[cfg(feature = "archive-cleanup")]
 fn history_has_submodules(repo: &str, revs: &[String]) -> Result<bool, String> {
     if revs.is_empty() {
         return Ok(false);
     }
-    let mut args = vec!["log", "-1", "--format=%H"];
+    let mut args = vec!["log", "--raw", "--no-abbrev", "--no-renames", "-m", "--root", "--format="];
     args.extend(revs.iter().map(String::as_str));
-    args.extend(["--", ".gitmodules"]);
-    git_mut(repo, &args).map(|o| !o.trim().is_empty()).map_err(|e| format!("could not inspect the history for submodules ({e})"))
+    args.push("--");
+    let out = git::run_bytes(repo, &args, Duration::from_secs(600)).map_err(|e| format!("could not inspect the history for submodules ({e})"))?;
+    // ":<old mode> <new mode> <old id> <new id> <status>\t<path>"
+    Ok(out.split(|b| *b == b'\n').any(|l| {
+        let l = l.trim_ascii();
+        l.first() == Some(&b':') && {
+            let mut f = l[1..].split(|b| *b == b' ');
+            f.next() == Some(b"160000") || f.next() == Some(b"160000")
+        }
+    }))
 }
 
 /// FNV-1a, only to tell backup files of different repositories apart; not a security measure.
@@ -1725,14 +1733,18 @@ mod archive_tests {
     }
 
     #[test]
-    fn a_branch_whose_history_once_had_a_submodule_is_refused() {
+    fn a_branch_whose_history_once_had_a_submodule_is_refused_with_or_without_gitmodules() {
         let fx = fixture("historysub");
+        let id = g(&fx.repo, &["rev-parse", "main"]);
         g(&fx.repo, &["checkout", "-q", "local-only"]);
-        commit(&fx.repo, ".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = ../x\n", "add a submodule file");
-        g(&fx.repo, &["rm", "-q", ".gitmodules"]);
+        // a gitlink with no .gitmodules file at all, added and then removed again
+        g(&fx.repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", id.trim())]);
+        g(&fx.repo, &["commit", "-q", "-m", "add a gitlink"]);
+        g(&fx.repo, &["rm", "-q", "--cached", "sub"]);
         g(&fx.repo, &["commit", "-q", "-m", "remove it again"]);
         g(&fx.repo, &["checkout", "-q", "main"]);
         assert!(!has_gitlinks(fx.r(), "local-only").unwrap(), "the tip has no gitlink: only the history does");
+        assert!(history_has_submodules(fx.r(), &[g(&fx.repo, &["rev-parse", "local-only"]).trim().to_string()]).unwrap());
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(!res.ok && res.message.contains("history"), "{}", res.message);
         assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
