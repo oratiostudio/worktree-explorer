@@ -31,7 +31,14 @@ pub fn parse(json: &str) -> Result<RepoInfo, String> {
     let default_branch = match obj.get("defaultBranchRef") {
         None => return Err(bad("defaultBranchRef is missing")),
         Some(serde_json::Value::Null) => None,
-        Some(r) => Some(r.get("name").and_then(|n| n.as_str()).ok_or_else(|| bad("defaultBranchRef has no name"))?.to_string()),
+        Some(r) => {
+            let name = r.get("name").and_then(|n| n.as_str()).ok_or_else(|| bad("defaultBranchRef has no name"))?;
+            // an empty name would protect nothing: it matches no branch
+            if name.trim().is_empty() {
+                return Err(bad("defaultBranchRef has an empty name"));
+            }
+            Some(name.to_string())
+        }
     };
     Ok(RepoInfo { archived, default_branch })
 }
@@ -61,6 +68,8 @@ mod tests {
         assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{}}"#).is_err());
         assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{"name":5}}"#).is_err());
         assert!(parse("[]").is_err());
+        assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{"name":""}}"#).is_err(), "an empty name protects no branch");
+        assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{"name":"  "}}"#).is_err());
         assert!(parse("").is_err());
         assert!(parse("{}").is_err());
         assert!(parse(r#"{"isArchived":"true","defaultBranchRef":null}"#).is_err());
