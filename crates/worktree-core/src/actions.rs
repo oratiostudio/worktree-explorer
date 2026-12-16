@@ -527,6 +527,7 @@ fn archived_backup_cleanup_with(
         }
         match delete_branch_at(repo, name, tip) {
             Ok(()) => deleted_br += 1,
+            Err(m) if m.starts_with("DELETED:") => notes.push(format!("{name} {m}")),
             Err(m) => notes.push(format!("kept {name}: {m}")),
         }
     }
@@ -607,8 +608,12 @@ fn delete_branch_at(repo: &str, name: &str, tip: &str) -> Result<(), String> {
     // git allows deleting a checked-out ref, and a worktree could have been created on the branch after the check above. Looked at again
     // now that the ref is gone: if one holds it, the branch goes back exactly as it was (create-only, so nothing is overwritten).
     if checked_out_anywhere(repo, &full_ref) {
-        let _ = git_mut(repo, &["update-ref", &full_ref, now, ""]);
-        return Err("a worktree started using it during the cleanup, so it was put back".into());
+        return Err(match git_mut(repo, &["update-ref", &full_ref, now, ""]) {
+            Ok(_) => "a worktree started using it during the cleanup, so it was put back".to_string(),
+            Err(e) => format!(
+                "DELETED: a worktree started using it during the cleanup and it could NOT be put back ({e}). Restore it with: git -C <repo> update-ref {full_ref} {now}"
+            ),
+        });
     }
     // what `git branch -D` also does; the branch's own settings go with it
     let _ = git_mut(repo, &["config", "--remove-section", &format!("branch.{name}")]);
