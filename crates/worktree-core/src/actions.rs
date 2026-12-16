@@ -354,7 +354,7 @@ fn archived_backup_cleanup_with(
         Ok(Some(what)) => return refuse(format!("not deleting: this is {what}, so a branch bundle would not be self-contained and could not restore its history elsewhere")),
         Err(e) => return refuse(format!("not deleting: {e}")),
     }
-    let snap = match git::snapshot(repo) {
+    let snap = match git::snapshot_unfiltered(repo) {
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
@@ -500,7 +500,7 @@ fn archived_backup_cleanup_with(
         }
     }
     // The default can change while we work (origin/HEAD moved): it is read again right before deleting, and what it names is never deleted.
-    let default_now = git::snapshot(repo).map(|s| s.default_branch);
+    let default_now = git::snapshot_unfiltered(repo).map(|s| s.default_branch);
     for (name, tip) in &plan.branches {
         match &default_now {
             Ok(d) if d != name => {}
@@ -659,13 +659,18 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
 /// this is empty: a record that became stale after planning never had its HEAD, parent folder or bundle coverage checked.
 #[cfg(feature = "archive-cleanup")]
 fn unplanned_stale(repo: &str, planned: &[(String, String)]) -> Result<Vec<String>, String> {
-    let snap = git::snapshot(repo).map_err(|e| format!("could not re-read the worktree list ({e})"))?;
+    let snap = git::snapshot_unfiltered(repo).map_err(|e| format!("could not re-read the worktree list ({e})"))?;
+    let full_head = |abbrev: &str| git_mut(repo, &["rev-parse", "--verify", &format!("{abbrev}^{{commit}}")]).ok().map(|h| h.trim().to_string());
     Ok(snap
         .worktrees
         .iter()
         .filter(|w| !w.is_main && (w.missing || w.prunable.is_some() || !Path::new(&w.path).exists()))
         // the same record means the same path and the same HEAD: one recreated or moved since planning was never checked
-        .filter(|w| !planned.iter().any(|(p, h)| canon(p) == canon(&w.path) && (h.starts_with(&w.head) || w.head.starts_with(h.as_str()))))
+        // the snapshot's HEAD is abbreviated, so it is resolved to a full id (None if it cannot be, or is ambiguous) and compared exactly
+        .filter(|w| {
+            let now = full_head(&w.head);
+            !planned.iter().any(|(p, h)| canon(p) == canon(&w.path) && now.as_deref() == Some(h.as_str()))
+        })
         .map(|w| w.path.clone())
         .collect())
 }
@@ -780,7 +785,7 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
         }
         Err(e) => v.push(format!("could not inspect the index flags ({e})")),
     }
-    let ignored = git::ignored_files(path);
+    let ignored = git::ignored_files_with(path, true);
     if !ignored.is_empty() {
         v.push(format!("ignored files that removal would delete: {}; copy or remove them yourself first", ignored.join(", ")));
     }
@@ -1661,5 +1666,25 @@ mod archive_tests {
         // the ref is deleted from under the worktree, as update-ref -d allows; the worktree list still names it
         g(&fx.repo, &["update-ref", "-d", "refs/heads/coa-branch"]);
         assert!(checked_out_anywhere(fx.r(), "refs/heads/coa-branch"));
+    }
+
+    #[test]
+    fn only_the_archive_snapshot_switches_filters_off() {
+        let fx = fixture("snapfilter");
+        let marker = fx.root.join("snap-filter-ran").to_string_lossy().replace('\\', "/");
+        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
+        std::fs::write(fx.repo.join(".git").join("info").join("attributes"), "*.txt filter=x\n").unwrap();
+        // git only runs a clean filter when it must compare content: same size as the index entry, newer mtime
+        g(&fx.wt, &["add", "a.txt"]);
+        let _ = std::fs::remove_file(&marker);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(fx.wt.join("a.txt"), "EDITED in the worktree\n").unwrap();
+        git::snapshot_unfiltered(fx.r()).unwrap();
+        assert!(!Path::new(&marker).exists(), "the archive snapshot ran a filter");
+        let _ = g(&fx.wt, &["status", "--porcelain"]);
+        assert!(Path::new(&marker).exists(), "scenario not built: plain git status does not run the filter here");
+        std::fs::remove_file(&marker).unwrap();
+        git::snapshot(fx.r()).unwrap();
+        assert!(Path::new(&marker).exists(), "an ordinary snapshot must keep git's normal filter behaviour");
     }
 }

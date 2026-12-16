@@ -546,9 +546,10 @@ struct StatusInfo {
     behind: u32,
 }
 
-fn worktree_status(path: &str) -> StatusInfo {
+fn worktree_status(path: &str, no_filter: bool) -> StatusInfo {
     let mut s = StatusInfo { dirty: Dirty::default(), upstream: false, upstream_gone: false, ahead: 0, behind: 0 };
-    let out = run_nofilter(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).unwrap_or_default();
+    let args = ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"];
+    let out = if no_filter { run_nofilter(path, &args) } else { run(path, &args) }.unwrap_or_default();
     let (mut upstream_set, mut ab_seen) = (false, false);
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("# branch.upstream ") {
@@ -593,7 +594,13 @@ const REGENERABLE_TOP: &[&str] = &[
 /// Ignored files in a worktree that are NOT obviously regenerable build output. `git worktree remove`
 /// deletes ignored files without complaint, so `.env`, local databases and similar must block removal.
 pub fn ignored_files(path: &str) -> Vec<String> {
-    let out = match run_nofilter(path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"]) {
+    ignored_files_with(path, false)
+}
+
+/// `ignored_files`, optionally with every configured filter switched off (the archived-repository cleanup, which must not run them).
+pub(crate) fn ignored_files_with(path: &str, no_filter: bool) -> Vec<String> {
+    let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"];
+    let out = match if no_filter { run_nofilter(path, &args) } else { run(path, &args) } {
         Ok(o) => o,
         Err(_) => return vec!["(could not inspect ignored files)".to_string()],
     };
@@ -650,6 +657,17 @@ fn owner_of(path: &str, branch: Option<&str>, is_main: bool, author: &str, trail
 // ------------------------------------------------------------- snapshot ----
 
 pub fn snapshot(path: &str) -> Result<Snapshot, String> {
+    snapshot_with(path, false)
+}
+
+/// A snapshot whose status scans run with every configured filter switched off, for the archived-repository cleanup. Ordinary snapshots
+/// keep git's normal filter behaviour, so a Git LFS file is not reported as modified there.
+#[cfg(feature = "archive-cleanup")]
+pub(crate) fn snapshot_unfiltered(path: &str) -> Result<Snapshot, String> {
+    snapshot_with(path, true)
+}
+
+fn snapshot_with(path: &str, no_filter: bool) -> Result<Snapshot, String> {
     let now = now();
     let (default_branch, base) = detect_default(path)?;
 
@@ -693,7 +711,7 @@ pub fn snapshot(path: &str) -> Result<Snapshot, String> {
         let st = if missing {
             StatusInfo { dirty: Dirty::default(), upstream: false, upstream_gone: false, ahead: 0, behind: 0 }
         } else {
-            worktree_status(&w.path)
+            worktree_status(&w.path, no_filter)
         };
         let head = if w.head.is_empty() { "HEAD".to_string() } else { w.head.clone() };
 
@@ -743,7 +761,7 @@ pub fn snapshot(path: &str) -> Result<Snapshot, String> {
         };
         classify_worktree(&mut wt, &base);
         if !wt.is_main && !wt.missing && (wt.status == "SAFE" || wt.status == "ABANDONED") {
-            wt.ignored_files = ignored_files(&wt.path);
+            wt.ignored_files = ignored_files_with(&wt.path, no_filter);
         }
         worktrees.push(wt);
     }
