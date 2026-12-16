@@ -664,6 +664,37 @@ fn filters_off(dir: &str, args: &[&str]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Does a configured filter (Git LFS, for one) actually apply to a tracked file of this worktree? With filters switched off the working
+/// file is compared to the stored blob unconverted, so such a file would look modified and a patch of it would not be what a normal
+/// checkout holds. Git itself answers through `check-attr`, which sees nested, global, multi-valued and per-worktree attributes alike.
+/// Only runs when some filter is configured at all, which most repositories have none of. Returns the first filter name found.
+#[cfg(feature = "archive-cleanup")]
+fn filter_in_use(path: &str) -> Result<Option<String>, String> {
+    let names = git::filter_names(path)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let files = git::run_bytes(path, &["ls-files", "-z"], Duration::from_secs(60)).map_err(|e| format!("could not list the tracked files ({e})"))?;
+    let paths: Vec<&[u8]> = files.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+    for chunk in paths.chunks(100) {
+        let strs: Vec<String> = chunk.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        let mut args: Vec<&str> = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(strs.iter().map(String::as_str));
+        let out = git::run_bytes(path, &args, Duration::from_secs(60)).map_err(|e| format!("could not read the attributes ({e})"))?;
+        // path NUL attribute NUL value NUL, repeated
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        for triple in fields.chunks(3) {
+            if let [_, _, value] = triple {
+                let v = String::from_utf8_lossy(value);
+                if names.contains(v.as_ref()) {
+                    return Ok(Some(v.into_owned()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `git::run_bytes` with every filter switched off.
 #[cfg(feature = "archive-cleanup")]
 fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
@@ -791,6 +822,13 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
             }
         }
         Err(e) => v.push(format!("could not inspect the index ({e})")),
+    }
+    match filter_in_use(path) {
+        Ok(None) => {}
+        Ok(Some(name)) => v.push(format!(
+            "tracked files use the `{name}` filter (Git LFS, for one); a patch and bundle cannot hold what it stores elsewhere, and its configured program is never run here"
+        )),
+        Err(e) => v.push(e),
     }
     // `git status` and `git diff` do not report edits to a file marked assume-unchanged or skip-worktree (a sparse checkout uses the latter),
     // so an empty diff would not mean "nothing to save".
@@ -1607,21 +1645,28 @@ mod archive_tests {
     }
 
     #[test]
-    fn configured_filters_never_run_during_the_backup() {
+    fn a_filter_that_applies_refuses_and_never_runs_and_one_that_does_not_apply_is_ignored() {
         let fx = fixture("filter-off");
         let marker = fx.root.join("filter-ran").to_string_lossy().replace('\\', "/");
         g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
         g(&fx.repo, &["config", "filter.x.required", "true"]);
+        // configured but referred to by no attributes: Git for Windows enables LFS machine-wide, which must not block everything
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!Path::new(&marker).exists(), "an unused filter ran");
+
+        let fx = fixture("filter-used");
+        let marker = fx.root.join("filter-ran").to_string_lossy().replace('\\', "/");
+        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
+        g(&fx.repo, &["config", "filter.x.required", "true"]);
         std::fs::write(fx.repo.join(".git").join("info").join("attributes"), "*.txt filter=x\n").unwrap();
-        // prove the setup: plain git does run the filter on the edited file
         let _ = g(&fx.wt, &["diff", "HEAD"]);
         assert!(Path::new(&marker).exists(), "the scenario is not built: plain git did not run the filter");
         std::fs::remove_file(&marker).unwrap();
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(res.ok, "{}", res.message);
-        assert!(!Path::new(&marker).exists(), "a configured filter ran during the backup");
-        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
-        assert!(std::fs::read_to_string(patch).unwrap().contains("edited in the worktree"));
+        assert!(!res.ok && res.message.contains("filter"), "{}", res.message);
+        assert!(!Path::new(&marker).exists(), "a configured filter ran during the refused backup");
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
     }
 
     #[test]

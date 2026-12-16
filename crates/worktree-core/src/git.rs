@@ -288,7 +288,7 @@ pub(crate) fn exec(cmd: Command, timeout: Duration) -> Result<Output, String> {
 /// worktree files (status, diff, worktree remove), which executes a program from the repository's own config, so any call that looks at a
 /// worktree of a repository we did not write goes through this. An empty command means "no filter"; `required=false` stops git from dying
 /// about it. Fails if the configuration cannot be read, because then nothing is known to be switched off.
-pub(crate) fn filter_overrides(dir: &str) -> Result<Vec<String>, String> {
+pub(crate) fn filter_names(dir: &str) -> Result<std::collections::BTreeSet<String>, String> {
     let keys = run(dir, &["config", "--list", "--name-only"]).map_err(|e| format!("could not read the git configuration ({e})"))?;
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for k in keys.lines() {
@@ -298,8 +298,12 @@ pub(crate) fn filter_overrides(dir: &str) -> Result<Vec<String>, String> {
             }
         }
     }
+    Ok(names)
+}
+
+pub(crate) fn filter_overrides(dir: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
-    for name in names {
+    for name in filter_names(dir)? {
         for var in ["clean", "smudge", "process"] {
             out.extend(["-c".to_string(), format!("filter.{name}.{var}=")]);
         }
