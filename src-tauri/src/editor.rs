@@ -121,8 +121,9 @@ pub fn available(template: &str) -> bool {
 /// Start the editor and do not wait for it.
 pub fn launch(argv: &[String]) -> Result<(), String> {
     let program = find_program(&argv[0]).ok_or_else(|| format!("could not find `{}`; set the editor command", argv[0]))?;
-    Command::new(program)
-        .args(&argv[1..])
+    let mut cmd = Command::new(program);
+    worktree_core::git::hide_window(&mut cmd);
+    cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

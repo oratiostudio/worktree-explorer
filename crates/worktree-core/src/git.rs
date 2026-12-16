@@ -225,8 +225,21 @@ pub(crate) struct RawOutput {
     pub stderr: Vec<u8>,
 }
 
+/// Stop a child process from opening a console window. The release desktop app has no console of its
+/// own, so on Windows every spawned `git.exe` would otherwise flash up a window of its own.
+pub fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Run a command with a hard timeout so a hung git/network call can't freeze the app.
 pub(crate) fn exec_raw(mut cmd: Command, timeout: Duration) -> Result<RawOutput, String> {
+    hide_window(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("failed to run {}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut so = child.stdout.take().ok_or("no stdout")?;
