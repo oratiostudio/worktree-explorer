@@ -603,21 +603,7 @@ fn incomplete_history(repo: &str, keys: &[String]) -> Result<Option<&'static str
 /// An empty command means "no filter", and `required=false` stops git from dying about it. The patch then holds the raw file bytes.
 #[cfg(feature = "archive-cleanup")]
 fn filters_off(dir: &str, args: &[&str]) -> Result<Vec<String>, String> {
-    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for k in config_keys(dir)? {
-        if let Some(rest) = k.strip_prefix("filter.") {
-            if let Some(name) = [".clean", ".smudge", ".process", ".required"].iter().find_map(|suf| rest.strip_suffix(suf)) {
-                names.insert(name.to_string());
-            }
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for name in names {
-        for var in ["clean", "smudge", "process"] {
-            out.extend(["-c".to_string(), format!("filter.{name}.{var}=")]);
-        }
-        out.extend(["-c".to_string(), format!("filter.{name}.required=false")]);
-    }
+    let mut out = git::filter_overrides(dir)?;
     out.extend(args.iter().map(|a| a.to_string()));
     Ok(out)
 }
@@ -795,6 +781,24 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
             problems.push(format!("{} is locked ({reason}); unlock it with git first", w.name));
             continue;
         }
+        // The full HEAD is captured once, first, and every check below (containment, gitlinks) and the later recheck use this same value, so
+        // a HEAD that moves during planning cannot slip a commit past checks made on an earlier one.
+        let mut w = w.clone();
+        // a prunable record's folder has lost its link to the repository, so HEAD cannot be read there (and it is refused below anyway)
+        let folder_exists = !w.missing && w.prunable.is_none() && Path::new(&w.path).exists();
+        let head_args: &[&str] = &["rev-parse", "--verify", "HEAD"];
+        let resolved = if folder_exists {
+            git_mut(&w.path, head_args)
+        } else {
+            git_mut(repo, &["rev-parse", "--verify", &format!("{}^{{commit}}", w.head)])
+        };
+        match resolved {
+            Ok(h) => w.head = h.trim().to_string(),
+            Err(e) => {
+                problems.push(format!("{}: could not read HEAD ({e})", w.name));
+                continue;
+            }
+        }
         // A bundle holds branches. A detached HEAD that no branch contains would be lost with the worktree, and for a record
         // whose folder is already gone, pruning it would drop the only reference to that commit.
         if w.detached || w.branch.is_none() {
@@ -835,12 +839,6 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) ->
         // SAFE and ABANDONED worktrees, and a forced removal would delete a `.env` or local database in any other.
         for m in fresh_problems(&w.path, ack_no_process_check) {
             problems.push(format!("{}: {m}", w.name));
-        }
-        // full object id, so later checks compare exactly
-        let mut w = w.clone();
-        match git_mut(&w.path, &["rev-parse", "--verify", "HEAD"]) {
-            Ok(h) => w.head = h.trim().to_string(),
-            Err(e) => problems.push(format!("{}: could not read HEAD ({e})", w.name)),
         }
         worktrees.push(w);
     }

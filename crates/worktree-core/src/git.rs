@@ -284,6 +284,38 @@ pub(crate) fn exec(cmd: Command, timeout: Duration) -> Result<Output, String> {
     })
 }
 
+/// `-c` overrides that switch off every configured clean/smudge/process filter for one git call. Git runs clean filters when it compares
+/// worktree files (status, diff, worktree remove), which executes a program from the repository's own config, so any call that looks at a
+/// worktree of a repository we did not write goes through this. An empty command means "no filter"; `required=false` stops git from dying
+/// about it. Fails if the configuration cannot be read, because then nothing is known to be switched off.
+pub(crate) fn filter_overrides(dir: &str) -> Result<Vec<String>, String> {
+    let keys = run(dir, &["config", "--list", "--name-only"]).map_err(|e| format!("could not read the git configuration ({e})"))?;
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for k in keys.lines() {
+        if let Some(rest) = k.trim().strip_prefix("filter.") {
+            if let Some(name) = [".clean", ".smudge", ".process", ".required"].iter().find_map(|suf| rest.strip_suffix(suf)) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        for var in ["clean", "smudge", "process"] {
+            out.extend(["-c".to_string(), format!("filter.{name}.{var}=")]);
+        }
+        out.extend(["-c".to_string(), format!("filter.{name}.required=false")]);
+    }
+    Ok(out)
+}
+
+/// `run` with every filter switched off, for commands that look at worktree files.
+fn run_nofilter(dir: &str, args: &[&str]) -> Result<String, String> {
+    let mut full = filter_overrides(dir)?;
+    full.extend(args.iter().map(|a| a.to_string()));
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    run(dir, &refs)
+}
+
 pub(crate) fn run(dir: &str, args: &[&str]) -> Result<String, String> {
     let mut c = command(dir, true);
     c.args(args);
@@ -516,7 +548,7 @@ struct StatusInfo {
 
 fn worktree_status(path: &str) -> StatusInfo {
     let mut s = StatusInfo { dirty: Dirty::default(), upstream: false, upstream_gone: false, ahead: 0, behind: 0 };
-    let out = run(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).unwrap_or_default();
+    let out = run_nofilter(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).unwrap_or_default();
     let (mut upstream_set, mut ab_seen) = (false, false);
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("# branch.upstream ") {
@@ -561,7 +593,7 @@ const REGENERABLE_TOP: &[&str] = &[
 /// Ignored files in a worktree that are NOT obviously regenerable build output. `git worktree remove`
 /// deletes ignored files without complaint, so `.env`, local databases and similar must block removal.
 pub fn ignored_files(path: &str) -> Vec<String> {
-    let out = match run(path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"]) {
+    let out = match run_nofilter(path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"]) {
         Ok(o) => o,
         Err(_) => return vec!["(could not inspect ignored files)".to_string()],
     };
