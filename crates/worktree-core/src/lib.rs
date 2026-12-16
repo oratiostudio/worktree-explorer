@@ -3,7 +3,11 @@
 //! out to git themselves, so every safety check stays in one place.
 
 pub mod actions;
+#[cfg(feature = "archive-cleanup")]
+pub mod archive;
 pub mod compare;
+#[cfg(any(feature = "pr-merge-check", feature = "archive-cleanup"))]
+mod gh;
 pub mod git;
 pub mod proc;
 #[cfg(feature = "pr-merge-check")]

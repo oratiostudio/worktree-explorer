@@ -5,6 +5,10 @@
 //! `--force`, deletes remote branches, or touches a worktree that has
 //! uncommitted/unpushed work, files git would silently discard, or a live
 //! process inside. When a check cannot be performed, the action refuses.
+//!
+//! The one exception is `archived_backup_cleanup` (feature `archive-cleanup`): on a repository GitHub reports as
+//! archived, nothing can ever be pushed, so it replaces "protect that work first" with a verified `git bundle` backup
+//! and then removes what is left, including worktrees whose only change is uncommitted tracked edits.
 
 use crate::{git, proc};
 use serde::Serialize;
@@ -41,7 +45,13 @@ fn sh_quote(s: &str) -> String {
 
 /// Refuse (or require acknowledgement) when programs may be using the worktree.
 fn process_guard(path: &str, ack_no_check: bool) -> Result<(), String> {
-    match proc::active(&[path.to_string()]) {
+    process_guard_with(path, ack_no_check, false)
+}
+
+/// `strict`: a partial `lsof` list counts as "cannot check" (the archive cleanup, which removes worktrees with `--force`).
+fn process_guard_with(path: &str, ack_no_check: bool, strict: bool) -> Result<(), String> {
+    let found = if strict { proc::active_strict(&[path.to_string()]) } else { proc::active(&[path.to_string()]) };
+    match found {
         Ok(live) if live.is_empty() => Ok(()),
         Ok(live) => {
             let names: Vec<String> = live.iter().map(|p| format!("{} (pid {})", p.label, p.pid)).collect();
@@ -113,7 +123,7 @@ pub fn remove_worktree(repo: &str, path: &str, ack_no_process_check: bool) -> Ac
 fn prune_checked(repo: &str, worktrees: &[git::Worktree], label: &str) -> ActionResult {
     let stale: Vec<&git::Worktree> = worktrees.iter().filter(|w| !w.is_main && (w.missing || w.prunable.is_some())).collect();
     for w in &stale {
-        let parent_ok = Path::new(&w.path).parent().map(|p| p.exists()).unwrap_or(false);
+        let parent_ok = Path::new(&w.path).parent().and_then(|p| exists_strict(&p.to_string_lossy()).ok()).unwrap_or(false);
         if !parent_ok {
             return refuse(format!(
                 "refusing to prune: {} lives under a folder that is also missing (unmounted drive?). Reconnect it, or run `git worktree prune` yourself.",
@@ -285,6 +295,888 @@ fn delete_branch_merged_by_pr_with(
     }
 }
 
+/// What `archived_backup_cleanup` is about to do, worked out before anything changes.
+#[cfg(feature = "archive-cleanup")]
+struct ArchivePlan {
+    /// Non-main worktrees with an existing folder.
+    worktrees: Vec<git::Worktree>,
+    /// True when some worktree folders are already gone, so git's bookkeeping needs pruning.
+    stale: bool,
+    /// Where those missing worktrees were. The backup may not go under them either: the record is about to be pruned.
+    stale_paths: Vec<String>,
+    /// The full HEAD each of those records had when planned (same order), to recognise the same record later.
+    stale_heads: Vec<String>,
+    /// Local branches to delete, with the commit each was at when planned.
+    branches: Vec<(String, String)>,
+}
+
+/// Backs up every local branch with `git bundle`, then removes the worktrees and local branches of a repository that GitHub reports
+/// as **archived**. Needs the `archive-cleanup` feature and makes one network call (`gh repo view`).
+///
+/// An archived repository accepts no more pushes, so unlike everywhere else "push it first" is not an option and local-only commits
+/// would be lost for good. The safety net is therefore a backup, and the action refuses to delete anything until it exists and checks out:
+///
+/// 1. the caller acknowledged the warning, and GitHub says the repository is archived (asked here, never passed in);
+/// 2. nothing is in the way: no locked worktree, no program running inside one, no merge conflict, and no untracked or ignored files
+///    (a bundle holds commits, so those could not be restored). Any one of these refuses the whole operation before anything changes;
+/// 3. `git bundle create --branches` writes every local branch into `backup_dir` (never inside the repository or a worktree), and
+///    `git bundle verify` plus a comparison of every branch tip must pass;
+/// 4. each worktree with tracked edits gets a `git diff HEAD --binary` patch next to the bundle, and the patch must be written.
+///
+/// Only then are worktrees removed (`--force` is used only for a worktree whose edits are saved in a patch) and local branches deleted
+/// with `branch -D`. The default branch, the branch of the main checkout, remote branches and stashes are never touched. The result's
+/// `undo` is a command that restores every branch from the bundle under `refs/heads/restored/`.
+#[cfg(feature = "archive-cleanup")]
+pub fn archived_backup_cleanup(repo: &str, backup_dir: &str, acknowledged: bool, ack_no_process_check: bool) -> ActionResult {
+    archived_backup_cleanup_with(repo, backup_dir, acknowledged, ack_no_process_check, &crate::archive::lookup)
+}
+
+/// The lookup is a parameter only so tests can stand in for GitHub. It is private, so no caller can supply its own evidence.
+#[cfg(feature = "archive-cleanup")]
+fn archived_backup_cleanup_with(
+    repo: &str,
+    backup_dir: &str,
+    acknowledged: bool,
+    ack_no_process_check: bool,
+    lookup: &dyn Fn(&str) -> Result<crate::archive::RepoInfo, String>,
+) -> ActionResult {
+    if !acknowledged {
+        return refuse("this deletes branches and worktrees; it needs an explicit acknowledgement");
+    }
+    if backup_dir.trim().is_empty() || backup_dir.starts_with('-') || Path::new(backup_dir).components().any(|c| c == std::path::Component::ParentDir) {
+        return refuse("choose a folder for the backup (without `..` in the path)");
+    }
+    let github_default = match lookup(repo) {
+        Ok(i) if i.archived => i.default_branch,
+        Ok(_) => return refuse("not deleting: GitHub does not report this repository as archived, so the normal cleanup applies"),
+        Err(e) => return refuse(format!("not deleting: could not confirm the repository is archived ({e})")),
+    };
+    let keys = match config_keys(repo) {
+        Ok(k) => k,
+        Err(e) => return refuse(format!("not deleting: {e}")),
+    };
+    match incomplete_history(repo, &keys) {
+        Ok(None) => {}
+        Ok(Some(what)) => return refuse(format!("not deleting: this is {what}, so a branch bundle would not be self-contained and could not restore its history elsewhere")),
+        Err(e) => return refuse(format!("not deleting: {e}")),
+    }
+    let snap = match git::snapshot_unfiltered(repo) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    let plan = match archive_plan(repo, &snap, github_default.as_deref(), ack_no_process_check) {
+        Ok(p) => p,
+        Err(m) => return refuse(m),
+    };
+    if plan.worktrees.is_empty() && !plan.stale && plan.branches.is_empty() {
+        return ok("nothing to clean up", None);
+    }
+
+    // --- the backup, checked before anything is removed. Decide where it goes before creating anything,
+    // so a refused path leaves no folder behind.
+    let dir_canon = match resolve_planned(backup_dir) {
+        Ok(d) => d,
+        Err(e) => return refuse(format!("choose another backup folder: {e}")),
+    };
+    // Windows and macOS file systems are normally case-insensitive: "c:/repo/backups" is "C:/Repo/Backups". Comparing in lower case there can
+    // only refuse more (a case-sensitive volume), never less.
+    let fold = |p: &str| if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_string() };
+    let dir_cmp = fold(&dir_canon);
+    let inside = |root: &str| {
+        let r = fold(&resolve_planned(root).unwrap_or_else(|_| canon(root)));
+        dir_cmp == r || dir_cmp.starts_with(&format!("{}/", r.trim_end_matches('/')))
+    };
+    // git accepts a subdirectory as the repository, so the roots that matter are the ones git resolves: the checkout's top level and the
+    // main worktree, not whatever string the caller passed.
+    let toplevel = match git_mut(repo, &["rev-parse", "--show-toplevel"]) {
+        Ok(t) => t.trim().to_string(),
+        Err(_) => String::new(), // a bare repository has none; the main worktree list below still applies
+    };
+    let main_wt: Vec<String> = snap.worktrees.iter().filter(|w| w.is_main).map(|w| w.path.clone()).collect();
+    if inside(repo) || (!toplevel.is_empty() && inside(&toplevel)) || main_wt.iter().any(|p| inside(p)) || plan.worktrees.iter().any(|w| inside(&w.path)) || plan.stale_paths.iter().any(|p| inside(p)) {
+        return refuse("the backup folder must be outside the repository and its worktrees, which are about to be cleaned");
+    }
+    if let Err(e) = std::fs::create_dir_all(backup_dir) {
+        return refuse(format!("cannot create the backup folder: {e}"));
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let safe_name = safe_component(&snap.name);
+    // the repository's own path is part of the name, so two repositories with the same folder name never share a backup
+    let tag = format!("{safe_name}-{:08x}-{stamp}", fnv1a(&canon(repo)));
+    let base = dir_canon.trim_end_matches('/').to_string();
+    let bundle = format!("{base}/{tag}.bundle");
+    // The bundle is written inside a private folder created here (exclusively: an existing name, a symlink included, fails), then
+    // published under its final name without overwriting anything. Everything that gates deletion is checked on the FINAL file.
+    let private = format!("{base}/.{tag}.partial");
+    if let Err(e) = create_private_dir(&private) {
+        return refuse(format!("cannot create a private folder for the backup ({e}); nothing was deleted"));
+    }
+    let staged = format!("{private}/backup.bundle");
+    // Every local branch tip as it is right before the bundle is made, the protected ones (default, checked out in the main checkout)
+    // included: the backup promises all of them, so all of them are compared with it below.
+    let all_tips: Vec<(String, String)> = match git_mut(repo, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"]) {
+        Ok(o) => o.lines().filter_map(|l| l.split_once(' ')).map(|(t, r)| (r.to_string(), t.to_string())).collect(),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&private);
+            return refuse(format!("could not list the local branches, nothing was deleted: {e}"));
+        }
+    };
+    let published = git_mut(repo, &["bundle", "create", &staged, "--branches"])
+        .map_err(|e| format!("backup failed: {e}"))
+        .and_then(|_| git_mut(repo, &["bundle", "verify", &staged]).map(|_| ()).map_err(|e| format!("the backup did not verify: {e}")))
+        .and_then(|_| publish_new(&staged, &bundle).map_err(|e| format!("cannot publish the backup as {bundle} (nothing is overwritten): {e}")));
+    let _ = std::fs::remove_dir_all(&private);
+    if let Err(m) = published {
+        return refuse(format!("{m}; nothing was deleted"));
+    }
+    if !std::fs::symlink_metadata(&bundle).map(|m| m.is_file()).unwrap_or(false) {
+        return refuse("the backup is not a regular file, nothing was deleted");
+    }
+    if let Err(e) = git_mut(repo, &["bundle", "verify", &bundle]) {
+        return refuse(format!("the backup did not verify, nothing was deleted: {e}"));
+    }
+    let heads = match git_mut(repo, &["bundle", "list-heads", &bundle]) {
+        Ok(h) => h,
+        Err(e) => return refuse(format!("could not read the backup back, nothing was deleted: {e}")),
+    };
+    for (name, tip) in &plan.branches {
+        let want = format!("{tip} refs/heads/{name}");
+        if !heads.lines().any(|l| l.trim() == want) {
+            return refuse(format!("the backup does not contain {name} at {tip}, nothing was deleted"));
+        }
+    }
+    for (full_ref, tip) in &all_tips {
+        if !heads.lines().any(|l| l.trim() == format!("{tip} {full_ref}")) {
+            return refuse(format!("the backup does not contain {full_ref} at {tip} (it may have moved while the backup was made), nothing was deleted"));
+        }
+    }
+    // The backup is on stable storage before anything is removed, not only in the page cache.
+    if let Err(e) = sync_path(&bundle) {
+        return refuse(format!("could not flush the backup to disk, nothing was deleted: {e}"));
+    }
+    // A worktree's HEAD was only checked against the branches as they were when planning; a branch can move before the bundle was made.
+    // Every HEAD that is about to lose its worktree (or its record) must be inside the bundle that was just verified.
+    let tips: Vec<&str> = heads.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    for (name, head) in plan.worktrees.iter().map(|w| (w.name.as_str(), w.head.as_str())).chain(plan.stale_paths.iter().map(String::as_str).zip(plan.stale_heads.iter().map(String::as_str))) {
+        let held = tips.iter().any(|t| git_mut(repo, &["merge-base", "--is-ancestor", head, t]).is_ok());
+        if !held {
+            return refuse(format!("the backup does not hold the commit {head} that {name} is at (a branch moved while it was made), nothing was deleted"));
+        }
+    }
+    // The exact tracked diff of every worktree is read once here, written out where there is one, and compared again
+    // right before the worktree is removed.
+    let mut patches: Vec<String> = Vec::new();
+    let mut patch_of: Vec<Option<String>> = Vec::new();
+    let mut saved: Vec<Vec<u8>> = Vec::new();
+    for (i, w) in plan.worktrees.iter().enumerate() {
+        let diff = match run_unfiltered(&w.path, &DIFF_ARGS, Duration::from_secs(120)) {
+            Ok(d) => d,
+            Err(e) => return refuse(format!("could not read the changes in {}, nothing was deleted: {e}", w.name)),
+        };
+        if !diff.is_empty() {
+            // the index keeps two worktrees whose folders share a name from overwriting each other's patch
+            let patch = format!("{base}/{tag}-{}-{}.patch", i + 1, safe_component(&w.name));
+            if let Err(e) = write_new(&patch, &diff).and_then(|_| sync_path(&patch)) {
+                return refuse(format!("could not write {patch} (it may already exist; nothing is overwritten), nothing was deleted: {e}"));
+            }
+            if std::fs::metadata(&patch).map(|m| m.len()).ok() != Some(diff.len() as u64) {
+                return refuse(format!("the saved changes for {} are incomplete, nothing was deleted", w.name));
+            }
+            patch_of.push(Some(patch.clone()));
+            patches.push(patch);
+        } else {
+            patch_of.push(None);
+        }
+        saved.push(diff);
+    }
+
+    // --- now clean up; the backup exists and was verified. GitHub is asked once more before anything is removed: if the repository stopped
+    // being archived while the backup was made, nothing is removed and the backup stays as a copy.
+    match lookup(repo) {
+        Ok(i) if i.archived => {
+            // the default may have changed since planning to a branch whose worktree is about to be removed
+            if let Some(d) = i.default_branch.as_deref() {
+                if plan.worktrees.iter().any(|w| w.branch.as_deref() == Some(d)) {
+                    return refuse(format!("GitHub's default branch is now {d}, which has a worktree that was about to be removed, so nothing was removed; the backup is kept at {bundle}"));
+                }
+            }
+        }
+        Ok(_) => return refuse(format!("GitHub no longer reports the repository as archived, so nothing was removed; the backup is kept at {bundle}")),
+        Err(e) => return refuse(format!("could not re-check GitHub before removing anything ({e}), so nothing was removed; the backup is kept at {bundle}")),
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let (mut removed_wt, mut deleted_br) = (0usize, 0usize);
+    for ((w, diff), patch) in plan.worktrees.iter().zip(&saved).zip(&patch_of) {
+        // The saved patch is what lets --force be used at all, so it must still be intact on disk, not just in memory.
+        if let Some(path) = patch {
+            if let Err(m) = verify_patch(path, diff) {
+                notes.push(format!("kept worktree {}: {m}", w.name));
+                continue;
+            }
+        }
+        // Time has passed (the bundle, the patches). Remove a worktree only if it is still exactly what was backed up.
+        if let Err(m) = recheck_worktree(repo, w, diff, ack_no_process_check) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
+        let mut args = vec!["worktree", "remove"];
+        if !diff.is_empty() {
+            args.push("--force"); // only because the edits are saved in a patch that was just re-verified
+        }
+        args.extend(["--", &w.path]);
+        // the last look for a running program comes immediately before the removal, not before the HEAD and diff reads that precede it
+        if let Err(m) = process_guard_with(&w.path, ack_no_process_check, true) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
+        let cfg = match git::filter_config(repo) {
+            Ok(c) => c,
+            Err(e) => {
+                notes.push(format!("could not remove worktree {}: {e}", w.name));
+                continue;
+            }
+        };
+        match git::run_mut_cfg(repo, &args, Duration::from_secs(60), &cfg) {
+            Ok(_) => removed_wt += 1,
+            Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
+        }
+    }
+    if plan.stale {
+        let planned: Vec<(String, String)> = plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect();
+        match remove_planned_stale_records(repo, &planned) {
+            Ok((_, more)) => notes.extend(more),
+            Err(e) => notes.push(format!("did not remove the stale worktree records: {e}")),
+        }
+    }
+    // The default can change while we work (origin/HEAD moved): it is read again right before EACH deletion, must be a real local branch
+    // (a stale origin/HEAD names one that is not, which would protect nothing), and what it names is never deleted.
+    let current_default = || -> Result<String, String> {
+        let d = git::default_branch_name(repo)?;
+        git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{d}")]).map_err(|_| format!("`{d}` is not a local branch"))?;
+        Ok(d)
+    };
+    for (name, tip) in &plan.branches {
+        // GitHub's default can change while the backup is made: asked again right before this deletion, and the repository must still be
+        // archived. Any failure or surprise keeps the branch.
+        let gh_now = match lookup(repo) {
+            Ok(i) if i.archived => i,
+            Ok(_) => {
+                notes.push(format!("kept {name}: GitHub no longer reports the repository as archived"));
+                continue;
+            }
+            Err(e) => {
+                notes.push(format!("kept {name}: could not re-check GitHub ({e})"));
+                continue;
+            }
+        };
+        if [gh_now.default_branch.as_deref(), github_default.as_deref()].contains(&Some(name.as_str())) {
+            notes.push(format!("kept {name}: GitHub's default branch"));
+            continue;
+        }
+        match current_default() {
+            Ok(d) if &d != name => {}
+            Ok(_) => {
+                notes.push(format!("kept {name}: it is the default branch now"));
+                continue;
+            }
+            Err(e) => {
+                notes.push(format!("kept {name}: could not re-check the default branch ({e})"));
+                continue;
+            }
+        }
+        match delete_branch_at(repo, name, tip) {
+            Ok(()) => deleted_br += 1,
+            Err(m) if m.starts_with("DELETED:") => notes.push(format!("{name} {m}")),
+            Err(m) => notes.push(format!("kept {name}: {m}")),
+        }
+    }
+
+    let mut message = format!(
+        "removed {removed_wt} worktree(s) and deleted {deleted_br} local branch(es) of an archived repository. Backup: {bundle}"
+    );
+    if !patches.is_empty() {
+        message.push_str(&format!(". Uncommitted changes saved as: {}", patches.join(", ")));
+    }
+    if plan.stale {
+        message.push_str(". Missing worktree records were pruned; that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)");
+    }
+    if !notes.is_empty() {
+        message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
+    }
+    let undo = format!("git -C {} fetch {} 'refs/heads/*:refs/heads/restored/*'", sh_quote(repo), sh_quote(&bundle));
+    ActionResult { ok: notes.is_empty(), message, undo: Some(undo) }
+}
+
+/// Create `path` exclusively and write `bytes` to it. It never overwrites and never follows a symlink, a dangling one included.
+#[cfg(feature = "archive-cleanup")]
+fn write_new(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600); // a backup can hold source and uncommitted secrets: owner only
+    let mut f = o.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all() // on stable storage before a worktree is removed on the strength of it
+}
+
+/// Flush a finished file (and, on Unix, its folder entry) to stable storage.
+#[cfg(feature = "archive-cleanup")]
+fn sync_path(path: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    #[cfg(unix)]
+    if let Some(dir) = Path::new(path).parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Create the staging folder exclusively, readable by its owner only (on Unix; Windows folders inherit their parent's access list).
+#[cfg(feature = "archive-cleanup")]
+fn create_private_dir(path: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+/// Owner-only access for a finished backup file, whatever mode the tool that wrote it used.
+#[cfg(feature = "archive-cleanup")]
+fn make_private(path: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Does the tree at `rev` contain a gitlink (mode 160000, a submodule)? A bundle holds the superproject only, so the commits behind a
+/// gitlink are not in it. Fails closed: if git cannot say, that is an error, not "no".
+#[cfg(feature = "archive-cleanup")]
+fn has_gitlinks(repo: &str, rev: &str) -> Result<bool, String> {
+    // Lists every file's mode, so it gets a longer limit than the usual 60 s: a large tree must not make the whole cleanup refuse.
+    let out = git::run_bytes(repo, &["ls-tree", "-r", "--format=%(objectmode)", rev], Duration::from_secs(600))
+        .map_err(|e| format!("could not inspect {rev} for submodules ({e})"))?;
+    Ok(out.split(|b| *b == b'\n').any(|l| l.trim_ascii() == b"160000"))
+}
+
+/// Write `bytes` to `path` and check what is on disk, byte for byte, and that it is a regular file rather than a link.
+#[cfg(feature = "archive-cleanup")]
+fn verify_patch(path: &str, bytes: &[u8]) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        _ => return Err("the saved patch is no longer a regular file".into()),
+    }
+    match std::fs::read(path) {
+        Ok(on_disk) if on_disk == bytes => Ok(()),
+        Ok(_) => Err("the saved patch changed after it was written".into()),
+        Err(e) => Err(format!("could not read the saved patch back ({e})")),
+    }
+}
+
+/// Move a finished file to `dst` without ever replacing something that is already there (a symlink included): a hard link fails if the
+/// name exists, and where the filesystem has no hard links the bytes are copied into an exclusively created file instead.
+#[cfg(feature = "archive-cleanup")]
+fn publish_new(src: &str, dst: &str) -> std::io::Result<()> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => make_private(dst),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => write_new(dst, &std::fs::read(src)?),
+    }
+}
+
+/// Delete a local branch only if it is still exactly at the backed-up commit, and no worktree has it checked out. The ref is removed
+/// with `update-ref -d <ref> <old value>`, which git applies atomically: if anything moved the branch in between, it does nothing.
+#[cfg(feature = "archive-cleanup")]
+fn delete_branch_at(repo: &str, name: &str, tip: &str) -> Result<(), String> {
+    let full_ref = format!("refs/heads/{name}");
+    let now = git_mut(repo, &["rev-parse", "--verify", &full_ref]).map_err(|_| "it no longer exists".to_string())?;
+    let now = now.trim();
+    if now != tip {
+        return Err("it moved since the backup".into());
+    }
+    let held = git_mut(repo, &["for-each-ref", "--format=%(worktreepath)", &full_ref]).unwrap_or_else(|_| "?".into());
+    if !held.trim().is_empty() {
+        return Err("it is checked out in a worktree".into());
+    }
+    git_mut(repo, &["update-ref", "-d", &full_ref, now]).map_err(|e| format!("could not delete it: {e}"))?;
+    // git allows deleting a checked-out ref, and a worktree could have been created on the branch after the check above. Looked at again
+    // now that the ref is gone: if one holds it, the branch goes back exactly as it was (create-only, so nothing is overwritten).
+    if checked_out_anywhere(repo, &full_ref) {
+        return Err(match git_mut(repo, &["update-ref", &full_ref, now, ""]) {
+            Ok(_) => "a worktree started using it during the cleanup, so it was put back".to_string(),
+            Err(e) => format!(
+                "DELETED: a worktree started using it during the cleanup and it could NOT be put back ({e}). Restore it with: git -C <repo> update-ref {full_ref} {now}"
+            ),
+        });
+    }
+    // what `git branch -D` also does; the branch's own settings go with it
+    let _ = git_mut(repo, &["config", "--remove-section", &format!("branch.{name}")]);
+    Ok(())
+}
+
+/// Does any worktree's HEAD name this branch? Read from the worktree list, so it still works after the ref itself is deleted.
+#[cfg(feature = "archive-cleanup")]
+fn checked_out_anywhere(repo: &str, full_ref: &str) -> bool {
+    match git_mut(repo, &["worktree", "list", "--porcelain"]) {
+        Ok(out) => out.lines().any(|l| l.trim() == format!("branch {full_ref}")),
+        Err(_) => true, // cannot tell: assume it is, so the branch is put back
+    }
+}
+
+/// The tracked changes of a worktree as a restorable patch. A repository's own config may name an external diff program or textconv
+/// filter; both are switched off, because their output is not something `git apply` can restore.
+#[cfg(feature = "archive-cleanup")]
+const DIFF_ARGS: [&str; 6] = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", "--no-color"];
+
+/// Every configuration key that is set, from all levels. `--list` succeeds with or without matches, so a non-zero exit is a real failure
+/// (unlike `--get-regexp`, which also exits non-zero for "no match").
+#[cfg(feature = "archive-cleanup")]
+fn config_keys(repo: &str) -> Result<Vec<String>, String> {
+    git::config_names(repo)
+}
+
+/// A shallow or partial repository cannot make a self-contained bundle: it would list boundary commits as prerequisites, which
+/// `git bundle verify` finds locally, but a fresh repository cannot.
+#[cfg(feature = "archive-cleanup")]
+fn incomplete_history(repo: &str, keys: &[String]) -> Result<Option<&'static str>, String> {
+    if git_mut(repo, &["rev-parse", "--is-shallow-repository"]).map_err(|e| format!("could not tell whether the repository is shallow ({e})"))?.trim() == "true" {
+        return Ok(Some("a shallow clone"));
+    }
+    let partial = keys.iter().any(|k| k == "extensions.partialclone" || (k.starts_with("remote.") && (k.ends_with(".promisor") || k.ends_with(".partialclonefilter"))));
+    Ok(if partial { Some("a partial clone") } else { None })
+}
+
+/// Does a configured filter (Git LFS, for one) actually apply to a tracked file of this worktree? With filters switched off the working
+/// file is compared to the stored blob unconverted, so such a file would look modified and a patch of it would not be what a normal
+/// checkout holds. Git itself answers through `check-attr`, which sees nested, global, multi-valued and per-worktree attributes alike.
+/// Only runs when some filter is configured at all, which most repositories have none of. Returns the first filter name found.
+#[cfg(feature = "archive-cleanup")]
+fn filter_in_use(path: &str) -> Result<Option<String>, String> {
+    let names = git::filter_names(path)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let files = git::run_bytes(path, &["ls-files", "-z"], Duration::from_secs(60)).map_err(|e| format!("could not list the tracked files ({e})"))?;
+    let paths: Vec<&[u8]> = files.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+    for chunk in paths.chunks(100) {
+        // a name that is not valid UTF-8 cannot be handed to git unchanged through an argument, and a lossy copy would name another file
+        let strs: Vec<String> = chunk
+            .iter()
+            .map(|p| String::from_utf8(p.to_vec()).map_err(|_| "a tracked file name is not valid UTF-8, so its attributes cannot be checked reliably".to_string()))
+            .collect::<Result<_, _>>()?;
+        let mut args: Vec<&str> = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(strs.iter().map(String::as_str));
+        let out = git::run_bytes(path, &args, Duration::from_secs(60)).map_err(|e| format!("could not read the attributes ({e})"))?;
+        // path NUL attribute NUL value NUL, repeated
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        for triple in fields.chunks(3) {
+            if let [_, _, value] = triple {
+                let v = String::from_utf8_lossy(value);
+                if names.contains(v.as_ref()) {
+                    return Ok(Some(v.into_owned()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `git::run_bytes` with every filter switched off (see `git::filter_config`).
+#[cfg(feature = "archive-cleanup")]
+fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    git::run_bytes_cfg(dir, args, timeout, &git::filter_config(dir)?)
+}
+
+/// Remove exactly the stale worktree records that were planned, and nothing else. `git worktree prune` is repository-wide, so a record
+/// that became stale after planning (never checked against the bundle) could be dropped with it, and no check can be atomic with it. What
+/// prune does for one record is delete its folder under `<git dir>/worktrees/`, so that is done here for the planned records only, each
+/// after re-checking that the folder is still gone, the record is not locked, and its HEAD is still the commit that was planned.
+/// Returns how many were removed and a note for each one left alone.
+#[cfg(feature = "archive-cleanup")]
+fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, Vec<String>), String> {
+    let common = git_mut(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not find the git directory ({e})"))?;
+    let admin_root = Path::new(common.trim()).join("worktrees");
+    // The folder is gone, so only its parent can be resolved; that settles /var vs /private/var and 8.3 short names, which git's own
+    // record and the worktree list may spell differently.
+    let key = |p: &str| {
+        let path = Path::new(p);
+        let t = match (path.parent().and_then(|d| std::fs::canonicalize(d).ok()), path.file_name()) {
+            (Some(d), Some(n)) => canon(&d.join(n).to_string_lossy()),
+            _ => canon(p),
+        };
+        if cfg!(windows) { t.to_lowercase() } else { t }
+    };
+    let (mut removed, mut notes) = (0usize, Vec::new());
+    let entries = match std::fs::read_dir(&admin_root) {
+        Ok(e) => e,
+        Err(_) => return Ok((0, notes)), // no records at all
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        // the record's own pointer back to its worktree: "<worktree>/.git"
+        let Ok(gitdir) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
+        let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']).to_string();
+        let Some((path, head)) = planned.iter().find(|(p, _)| key(p) == key(&wt)) else { continue };
+        if Path::new(path).exists() {
+            notes.push(format!("{path} exists again, so its record was kept"));
+            continue;
+        }
+        if dir.join("locked").exists() {
+            notes.push(format!("{path} was locked after planning, so its record was kept"));
+            continue;
+        }
+        // its HEAD is a commit id (detached) or a branch name; either way it must still be the planned commit
+        let raw = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
+        let raw = raw.trim();
+        let now = match raw.strip_prefix("ref: ") {
+            Some(r) => git_mut(repo, &["rev-parse", "--verify", r]).map(|h| h.trim().to_string()).unwrap_or_default(),
+            None => raw.to_string(),
+        };
+        if now != *head {
+            notes.push(format!("the record for {path} points at another commit than the one planned, so it was kept"));
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => removed += 1,
+            Err(e) => notes.push(format!("could not remove the record for {path}: {e}")),
+        }
+    }
+    Ok((removed, notes))
+}
+
+/// Has a gitlink (mode 160000, a submodule) ever been in the history of any of `revs`? A submodule's commits are not in a bundle, so an
+/// old commit that had one cannot be fully checked out from the backup. Every change in every commit is listed (merges against each
+/// parent, the root commit too, renames not detected) and the old and new modes are looked at, whether or not a `.gitmodules` exists.
+#[cfg(feature = "archive-cleanup")]
+fn history_has_submodules(repo: &str, revs: &[String]) -> Result<bool, String> {
+    if revs.is_empty() {
+        return Ok(false);
+    }
+    let mut args = vec!["log", "--raw", "--no-color", "--no-abbrev", "--no-renames", "-m", "--root", "--format="];
+    args.extend(revs.iter().map(String::as_str));
+    args.push("--");
+    let out = git::run_bytes(repo, &args, Duration::from_secs(600)).map_err(|e| format!("could not inspect the history for submodules ({e})"))?;
+    // ":<old mode> <new mode> <old id> <new id> <status>\t<path>"
+    Ok(out.split(|b| *b == b'\n').any(|l| {
+        let l = l.trim_ascii();
+        l.first() == Some(&b':') && {
+            let mut f = l[1..].split(|b| *b == b' ');
+            f.next() == Some(b"160000") || f.next() == Some(b"160000")
+        }
+    }))
+}
+
+/// FNV-1a, only to tell backup files of different repositories apart; not a security measure.
+#[cfg(feature = "archive-cleanup")]
+fn fnv1a(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    h
+}
+
+#[cfg(feature = "archive-cleanup")]
+fn safe_component(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// Where `p` will really be once it exists: the deepest existing ancestor is resolved (symlinks, `\\?\`, case), the rest appended.
+/// Nothing is created, so a path that is then refused leaves nothing behind. Entries are looked at without following links, so a
+/// symlink that leads nowhere is an error here instead of being mistaken for a missing folder that `create_dir_all` would then follow.
+#[cfg(feature = "archive-cleanup")]
+fn resolve_planned(p: &str) -> Result<String, String> {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
+    let mut rest: Vec<String> = Vec::new();
+    let mut cur = abs.clone();
+    while std::fs::symlink_metadata(&cur).is_err() {
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(par)) => {
+                rest.push(n.to_string_lossy().into_owned());
+                cur = par.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut out = match std::fs::canonicalize(&cur) {
+        Ok(c) => canon(&c.to_string_lossy()),
+        Err(e) => return Err(format!("{} cannot be resolved (a symlink that leads nowhere?): {e}", cur.display())),
+    };
+    for c in rest.iter().rev() {
+        if !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(c);
+    }
+    Ok(out)
+}
+
+/// What would make removing this worktree lose something a branch backup cannot hold, checked fresh from the disk.
+#[cfg(feature = "archive-cleanup")]
+fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    match run_unfiltered(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], Duration::from_secs(60)) {
+        Ok(out) => {
+            let (mut untracked, mut conflicted) = (0, 0);
+            let mut entries = out.split(|b| *b == 0);
+            while let Some(e) = entries.next() {
+                if e.len() < 3 {
+                    continue;
+                }
+                let (x, y) = (e[0], e[1]);
+                match (x, y) {
+                    (b'?', b'?') => untracked += 1,
+                    (b'A', b'A') | (b'D', b'D') => conflicted += 1,
+                    _ if x == b'U' || y == b'U' => conflicted += 1,
+                    _ => {}
+                }
+                // a rename or copy is followed by its original path, which is a path and not a status
+                if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                    entries.next();
+                }
+            }
+            if untracked > 0 {
+                v.push(format!("{untracked} untracked file(s) that a backup of commits cannot hold; copy or remove them yourself first"));
+            }
+            if conflicted > 0 {
+                v.push("unresolved merge conflicts".to_string());
+            }
+        }
+        Err(e) => v.push(format!("could not inspect the worktree ({e})")),
+    }
+    match git::run_bytes(path, &["ls-files", "--stage", "-z"], Duration::from_secs(60)) {
+        Ok(out) => {
+            if out.split(|b| *b == 0).any(|e| e.starts_with(b"160000 ")) {
+                v.push("a submodule in the index, whose commits and edits a branch backup cannot hold".to_string());
+            }
+        }
+        Err(e) => v.push(format!("could not inspect the index ({e})")),
+    }
+    match filter_in_use(path) {
+        Ok(None) => {}
+        Ok(Some(name)) => v.push(format!(
+            "tracked files use the `{name}` filter (Git LFS, for one); a patch and bundle cannot hold what it stores elsewhere, and its configured program is never run here"
+        )),
+        Err(e) => v.push(e),
+    }
+    // `git status` and `git diff` do not report edits to a file marked assume-unchanged or skip-worktree (a sparse checkout uses the latter),
+    // so an empty diff would not mean "nothing to save".
+    match git::run_bytes(path, &["ls-files", "-v", "-z"], Duration::from_secs(60)) {
+        Ok(out) => {
+            if out.split(|b| *b == 0).any(|e| e.len() > 2 && (e[0].is_ascii_lowercase() || e[0] == b'S')) {
+                v.push("files marked assume-unchanged or skip-worktree (a sparse checkout too), whose edits git does not report; clear that flag first".to_string());
+            }
+        }
+        Err(e) => v.push(format!("could not inspect the index flags ({e})")),
+    }
+    let ignored = git::ignored_files_with(path, true);
+    if !ignored.is_empty() {
+        v.push(format!("ignored files that removal would delete: {}; copy or remove them yourself first", ignored.join(", ")));
+    }
+    if let Err(m) = process_guard_with(path, ack_no_process_check, true) {
+        v.push(m);
+    }
+    v
+}
+
+/// The worktree must still be exactly what was backed up: same checks as the plan, same HEAD, same tracked diff byte for byte.
+#[cfg(feature = "archive-cleanup")]
+fn recheck_worktree(repo: &str, w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: bool) -> Result<(), String> {
+    // The record at this path must still be the one that was planned: another worktree created there meanwhile (same commit, other
+    // branch) passes every check below, yet was never backed up as itself.
+    match git::worktree_identity(repo, &w.path) {
+        Ok(Some(id)) => {
+            if id.branch != w.branch || id.detached != w.detached {
+                return Err("the worktree at this path is no longer the one that was planned (another branch or detached HEAD)".into());
+            }
+            if id.locked || id.prunable {
+                return Err("the worktree was locked or marked prunable after planning".into());
+            }
+        }
+        Ok(None) => return Err("git no longer lists a worktree at this path".into()),
+        Err(e) => return Err(format!("could not re-read the worktree list ({e})")),
+    }
+    let problems = fresh_problems(&w.path, ack_no_process_check);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let head = git_mut(&w.path, &["rev-parse", "HEAD"]).map_err(|e| format!("could not read HEAD again ({e})"))?;
+    let head = head.trim();
+    if head != w.head {
+        return Err("its HEAD moved after the backup".into());
+    }
+    let now = run_unfiltered(&w.path, &DIFF_ARGS, Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
+    if now != saved_diff {
+        return Err("its tracked changes differ from the saved patch (edited after the backup)".into());
+    }
+    Ok(())
+}
+
+/// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
+#[cfg(feature = "archive-cleanup")]
+/// Does this path exist? Only a confirmed "not found" counts as gone; any other failure (permission, I/O) is an error, because a folder
+/// that cannot be inspected must never be treated as a missing one whose record may be pruned.
+#[cfg(feature = "archive-cleanup")]
+fn exists_strict(path: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {path} ({e})")),
+    }
+}
+
+#[cfg(feature = "archive-cleanup")]
+fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut worktrees = Vec::new();
+    let mut stale = false;
+    let mut stale_paths: Vec<String> = Vec::new();
+    let mut stale_heads: Vec<String> = Vec::new();
+    for w in snap.worktrees.iter().filter(|w| !w.is_main) {
+        if let Some(reason) = &w.locked {
+            problems.push(format!("{} is locked ({reason}); unlock it with git first", w.name));
+            continue;
+        }
+        // The default branch is never touched, and neither is a worktree that has it checked out (the main checkout may be on another branch).
+        if let Some(b) = w.branch.as_deref() {
+            let local_default = snap.branches.iter().any(|x| x.is_default && x.name == b);
+            if local_default || github_default == Some(b) {
+                continue;
+            }
+        }
+        // The full HEAD is captured once, first, and every check below (containment, gitlinks) and the later recheck use this same value, so
+        // a HEAD that moves during planning cannot slip a commit past checks made on an earlier one.
+        let mut w = w.clone();
+        // a prunable record's folder has lost its link to the repository, so HEAD cannot be read there (and it is refused below anyway)
+        let on_disk = match exists_strict(&w.path) {
+            Ok(e) => e,
+            Err(e) => {
+                problems.push(format!("{}: {e}", w.name));
+                continue;
+            }
+        };
+        let folder_exists = !w.missing && w.prunable.is_none() && on_disk;
+        let head_args: &[&str] = &["rev-parse", "--verify", "HEAD"];
+        let resolved = if folder_exists {
+            git_mut(&w.path, head_args)
+        } else {
+            git_mut(repo, &["rev-parse", "--verify", &format!("{}^{{commit}}", w.head)])
+        };
+        match resolved {
+            Ok(h) => w.head = h.trim().to_string(),
+            Err(e) => {
+                problems.push(format!("{}: could not read HEAD ({e})", w.name));
+                continue;
+            }
+        }
+        // A bundle holds branches. A HEAD that no local branch contains would be lost with the worktree: a detached one, or one whose
+        // branch was moved elsewhere while the folder was gone. For a record whose folder is already gone, pruning it would drop the
+        // only reference to that commit.
+        {
+            let contained = git_mut(repo, &["for-each-ref", "--contains", &w.head, "--count=1", "--format=%(refname)", "refs/heads"]);
+            if !matches!(&contained, Ok(o) if !o.trim().is_empty()) {
+                problems.push(format!(
+                    "{} has HEAD at {} that no local branch contains (detached, or its branch moved on), so a branch backup would not hold it; create a branch there first",
+                    w.name, w.head
+                ));
+            }
+        }
+        match has_gitlinks(repo, &w.head) {
+            Ok(false) => {}
+            Ok(true) => problems.push(format!("{} uses submodules, whose commits and edits a branch backup cannot hold", w.name)),
+            Err(e) => problems.push(format!("{}: {e}", w.name)),
+        }
+        let folder_gone = w.missing || !on_disk;
+        if !folder_gone && w.prunable.is_some() {
+            // git calls the record prunable although the folder is there (damaged link metadata): it could hold edits, and pruning
+            // would only drop the record and leave them behind, which is not a cleanup this action can back up.
+            problems.push(format!("{} is marked prunable by git but its folder still exists; run `git worktree repair` or remove it yourself", w.name));
+            continue;
+        }
+        if folder_gone {
+            // A worktree on an unmounted or unreachable drive looks missing too, and pruning its record would drop its only reference.
+            let parent_ok = Path::new(&w.path).parent().map(|p| p.exists()).unwrap_or(false);
+            if !parent_ok {
+                problems.push(format!(
+                    "{} lives under a folder that is also missing (unmounted drive?). Reconnect it, or run `git worktree prune` yourself",
+                    w.name
+                ));
+            }
+            stale = true;
+            stale_paths.push(w.path.clone());
+            stale_heads.push(w.head.clone());
+            continue;
+        }
+        // Looked at fresh for every worktree, whatever status the snapshot gave it: the snapshot only lists ignored files for
+        // SAFE and ABANDONED worktrees, and a forced removal would delete a `.env` or local database in any other.
+        for m in fresh_problems(&w.path, ack_no_process_check) {
+            problems.push(format!("{}: {m}", w.name));
+        }
+        worktrees.push(w);
+    }
+    if !problems.is_empty() {
+        return Err(format!("not deleting anything: {}", problems.join("; ")));
+    }
+    // `is_default` protects the default branch only if the detected name really is a local branch: origin/HEAD can be stale, and then the
+    // real local main would look like any other branch.
+    if git_mut(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", snap.default_branch)]).is_err() {
+        problems.push(format!(
+            "the default branch `{}` is not a local branch (a stale origin/HEAD?), so it cannot be protected; fix origin/HEAD or create the branch first",
+            snap.default_branch
+        ));
+    }
+    let mut branches: Vec<(String, String)> = Vec::new();
+    for b in snap.branches.iter().filter(|b| github_default != Some(b.name.as_str())).filter(|b| !b.is_default && !b.is_current && !b.name.starts_with('-')) {
+        let deletable_later = match &b.worktree {
+            // a branch held by a worktree can go once that worktree is removed; one held by the main checkout never can
+            Some(path) => stale_paths.iter().any(|p| canon(p) == canon(path)) || worktrees.iter().any(|w| canon(&w.path) == canon(path)),
+            None => true,
+        };
+        if !deletable_later {
+            continue;
+        }
+        // the snapshot holds abbreviated ids; everything below compares and deletes by the full one
+        match git_mut(repo, &["rev-parse", "--verify", &format!("refs/heads/{}", b.name)]) {
+            Ok(full) => branches.push((b.name.clone(), full.trim().to_string())),
+            Err(e) => problems.push(format!("could not resolve branch {} ({e})", b.name)),
+        }
+    }
+    // Submodules: a bundle holds the superproject only, so a branch pointing at a submodule commit that exists nowhere else
+    // could not be restored. Any branch about to go that contains a gitlink is refused, and so is one that cannot be inspected.
+    let mut with_modules: Vec<String> = Vec::new();
+    for (name, tip) in &branches {
+        match has_gitlinks(repo, tip) {
+            Ok(false) => {}
+            Ok(true) => with_modules.push(name.clone()),
+            Err(e) => problems.push(e),
+        }
+    }
+    if !with_modules.is_empty() {
+        problems.push(format!("{} use(s) submodules, whose commits and edits a branch backup cannot hold", with_modules.join(", ")));
+    }
+    let mut revs: Vec<String> = branches.iter().map(|(_, t)| t.clone()).chain(worktrees.iter().map(|w| w.head.clone())).chain(stale_heads.iter().cloned()).collect();
+    revs.sort();
+    revs.dedup();
+    match history_has_submodules(repo, &revs) {
+        Ok(false) => {}
+        Ok(true) => problems.push("the history of a branch or worktree being removed has used submodules, whose commits a branch backup cannot hold".to_string()),
+        Err(e) => problems.push(e),
+    }
+    if !problems.is_empty() {
+        return Err(format!("not deleting anything: {}", problems.join("; ")));
+    }
+    Ok(ArchivePlan { worktrees, stale, stale_paths, stale_heads, branches })
+}
+
 pub fn prune_worktrees(repo: &str) -> ActionResult {
     let snap = match git::snapshot(repo) {
         Ok(s) => s,
@@ -434,5 +1326,790 @@ mod pr_merge_tests {
         assert!(!res.ok && res.message.contains("checked out in a worktree"), "{}", res.message);
         assert!(branch_exists(&repo, "squashed") && wt.exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(all(test, feature = "archive-cleanup"))]
+mod archive_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(repo: &Path, file: &str, body: &str, msg: &str) {
+        std::fs::write(repo.join(file), body).unwrap();
+        g(repo, &["add", "."]);
+        g(repo, &["commit", "-q", "-m", msg]);
+    }
+
+    struct Fx {
+        root: PathBuf,
+        repo: PathBuf,
+        wt: PathBuf,
+        backups: PathBuf,
+    }
+
+    impl Fx {
+        fn r(&self) -> &str {
+            self.repo.to_str().unwrap()
+        }
+        fn b(&self) -> &str {
+            self.backups.to_str().unwrap()
+        }
+        fn branch_exists(&self, name: &str) -> bool {
+            !g(&self.repo, &["branch", "--list", name]).is_empty()
+        }
+        fn bundles(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.backups)
+                .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bundle")).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// main (pushed); `local-only` with two commits that were never pushed; a worktree `wt` on `wt-branch` with one tracked edit and one tracked deletion.
+    fn fixture(tag: &str) -> Fx {
+        let root = std::env::temp_dir().join(format!("wc-archive-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (origin, repo, wt, backups) = (root.join("origin.git"), root.join("repo"), root.join("wt"), root.join("backups"));
+        std::fs::create_dir_all(&repo).unwrap();
+        g(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        g(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a.txt", "1\n", "init");
+        commit(&repo, "gone.txt", "will be deleted\n", "add gone.txt");
+        g(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        g(&repo, &["push", "-q", "-u", "origin", "main"]);
+        g(&repo, &["remote", "set-head", "origin", "main"]);
+        g(&repo, &["checkout", "-q", "-b", "local-only"]);
+        commit(&repo, "b.txt", "one\n", "local one");
+        commit(&repo, "c.txt", "two\n", "local two");
+        g(&repo, &["checkout", "-q", "main"]);
+        g(&repo, &["worktree", "add", "-q", "-b", "wt-branch", wt.to_str().unwrap(), "main"]);
+        std::fs::write(wt.join("a.txt"), "edited in the worktree\n").unwrap();
+        std::fs::remove_file(wt.join("gone.txt")).unwrap();
+        Fx { root, repo, wt, backups }
+    }
+
+    fn archived(_: &str) -> Result<crate::archive::RepoInfo, String> {
+        Ok(crate::archive::RepoInfo { archived: true, default_branch: None })
+    }
+
+    #[test]
+    fn backs_everything_up_then_cleans_an_archived_repo_and_the_undo_restores_it() {
+        let fx = fixture("ok");
+        let tip = g(&fx.repo, &["rev-parse", "local-only"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+
+        assert!(!fx.branch_exists("local-only") && !fx.branch_exists("wt-branch"), "branches deleted");
+        assert!(fx.branch_exists("main"), "the default branch is never touched");
+        assert!(!fx.wt.exists(), "worktree removed");
+        let bundles = fx.bundles();
+        assert_eq!(bundles.len(), 1, "one bundle written");
+        g(&fx.repo, &["bundle", "verify", bundles[0].to_str().unwrap()]);
+
+        let patches: Vec<_> = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "patch")).collect();
+        assert_eq!(patches.len(), 1, "the worktree's tracked changes were saved");
+        let patch = std::fs::read_to_string(&patches[0]).unwrap();
+        assert!(patch.contains("edited in the worktree") && patch.contains("deleted file mode"), "{patch}");
+
+        // the undo brings the local-only commits back
+        let undo = res.undo.unwrap();
+        assert!(undo.contains("fetch") && undo.contains(".bundle"), "{undo}");
+        g(&fx.repo, &["fetch", "-q", bundles[0].to_str().unwrap(), "refs/heads/*:refs/heads/restored/*"]);
+        assert_eq!(g(&fx.repo, &["rev-parse", "restored/local-only"]), tip);
+    }
+
+    #[test]
+    fn refuses_unless_github_says_archived_and_changes_nothing() {
+        let cases: Vec<(&str, Result<bool, String>)> =
+            vec![("not archived", Ok(false)), ("gh unavailable", Err("gh not found".into())), ("gh not understood", Err("unexpected output from gh".into()))];
+        for (why, answer) in cases {
+            let fx = fixture("notarch");
+            let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| answer.clone().map(|archived| crate::archive::RepoInfo { archived, default_branch: None }));
+            assert!(!res.ok && res.undo.is_none(), "{why}: {}", res.message);
+            assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "{why}: nothing may change");
+        }
+    }
+
+    #[test]
+    fn refuses_without_the_acknowledgement() {
+        let fx = fixture("noack");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), false, true, &archived);
+        assert!(!res.ok, "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn untracked_or_ignored_files_in_a_worktree_refuse_the_whole_operation_before_any_backup_or_deletion() {
+        let fx = fixture("untracked");
+        std::fs::write(fx.wt.join("scratch.txt"), "not in any commit\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("untracked file"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.branch_exists("wt-branch") && fx.wt.exists(), "nothing may change");
+        assert!(fx.bundles().is_empty(), "no backup is made for a refused plan");
+    }
+
+    #[test]
+    fn a_locked_worktree_refuses_the_whole_operation() {
+        let fx = fixture("locked");
+        g(&fx.repo, &["worktree", "lock", "--reason", "in use", fx.wt.to_str().unwrap()]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("locked"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists());
+    }
+
+    #[test]
+    fn the_backup_folder_may_not_be_inside_the_repository_or_a_worktree() {
+        let fx = fixture("inside");
+        for dir in [fx.repo.join("backups"), fx.wt.join("backups")] {
+            let res = archived_backup_cleanup_with(fx.r(), dir.to_str().unwrap(), true, true, &archived);
+            assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+            assert!(fx.branch_exists("local-only") && fx.wt.exists());
+            assert!(!dir.exists(), "a refused path must not be created: {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn the_branch_of_the_main_checkout_survives() {
+        let fx = fixture("current");
+        g(&fx.repo, &["checkout", "-q", "local-only"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(fx.branch_exists("local-only"), "checked out in the main checkout, so it stays");
+        assert!(!fx.branch_exists("wt-branch"));
+    }
+
+    #[test]
+    fn a_stale_worktree_record_is_pruned() {
+        let fx = fixture("stale");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "gone-wt", fx.root.join("gone").to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(fx.root.join("gone")).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!g(&fx.repo, &["worktree", "list"]).contains("gone"), "stale record pruned");
+        assert!(!fx.branch_exists("gone-wt"));
+    }
+
+    #[test]
+    fn repositories_with_the_same_folder_name_never_overwrite_each_others_backup() {
+        let (a, b) = (fixture("same-a"), fixture("same-b"));
+        assert_eq!(a.repo.file_name(), b.repo.file_name(), "same folder name, different places");
+        let shared = a.backups.clone();
+        assert!(archived_backup_cleanup_with(a.r(), shared.to_str().unwrap(), true, true, &archived).ok);
+        assert!(archived_backup_cleanup_with(b.r(), shared.to_str().unwrap(), true, true, &archived).ok);
+        assert_eq!(a.bundles().len(), 2, "both repositories keep their own bundle");
+    }
+
+    #[test]
+    fn a_detached_worktree_whose_commits_no_branch_holds_is_refused_but_one_already_on_a_branch_is_fine() {
+        let fx = fixture("detached");
+        let d = fx.root.join("detached");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", d.to_str().unwrap(), "main"]);
+        commit(&d, "only-here.txt", "x\n", "commit on a detached HEAD");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && d.exists() && fx.bundles().is_empty(), "nothing may change");
+
+        // the same worktree, detached at a commit a branch already holds, loses nothing
+        g(&d, &["checkout", "-q", "--detach", "main"]);
+        g(&d, &["reset", "-q", "--hard", "main"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn two_worktrees_with_the_same_folder_name_each_keep_their_own_patch() {
+        let fx = fixture("patchnames");
+        let other = fx.root.join("other").join("wt");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "wt-two", other.to_str().unwrap(), "main"]);
+        std::fs::write(other.join("a.txt"), "the OTHER worktree's edit\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patches: Vec<String> = std::fs::read_dir(&fx.backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(patches.len(), 2, "one patch per worktree");
+        assert!(patches.iter().any(|p| p.contains("edited in the worktree")) && patches.iter().any(|p| p.contains("the OTHER worktree")));
+    }
+
+    #[test]
+    fn an_ignored_file_in_a_worktree_with_tracked_edits_refuses_everything() {
+        let fx = fixture("ignored");
+        // the snapshot classes this worktree NEEDS COMMIT and does not list its ignored files; the action must still look
+        std::fs::write(fx.repo.join(".git").join("info").join("exclude"), ".env\n").unwrap();
+        std::fs::write(fx.wt.join(".env"), "SECRET=1\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("ignored files"), "{}", res.message);
+        assert!(fx.wt.join(".env").exists() && fx.branch_exists("local-only") && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn a_worktree_edited_after_the_backup_is_not_removed() {
+        let fx = fixture("recheck");
+        let snap = git::snapshot(fx.r()).unwrap();
+        let mut w = snap.worktrees.iter().find(|w| !w.is_main).unwrap().clone();
+        w.head = g(&fx.wt, &["rev-parse", "HEAD"]); // the plan resolves a full id; a snapshot value is abbreviated
+        let saved = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(60)).unwrap();
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).is_ok(), "unchanged since the backup");
+
+        std::fs::write(fx.wt.join("a.txt"), "edited AFTER the backup\n").unwrap();
+        let e = recheck_worktree(fx.r(), &w, &saved, true).unwrap_err();
+        assert!(e.contains("differ"), "{e}");
+
+        std::fs::write(fx.wt.join("a.txt"), "edited in the worktree\n").unwrap();
+        std::fs::write(fx.wt.join("new.txt"), "appeared\n").unwrap();
+        let e = recheck_worktree(fx.r(), &w, &saved, true).unwrap_err();
+        assert!(e.contains("untracked"), "{e}");
+    }
+
+    #[test]
+    fn write_new_never_overwrites_and_never_follows_a_symlink() {
+        let fx = fixture("writenew");
+        std::fs::create_dir_all(&fx.backups).unwrap();
+        let f = fx.backups.join("exists.bundle");
+        write_new(f.to_str().unwrap(), b"first").unwrap();
+        assert!(write_new(f.to_str().unwrap(), b"second").is_err(), "an existing file is never overwritten");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "first");
+
+        #[cfg(unix)]
+        {
+            let target = fx.root.join("outside.txt");
+            let link = fx.backups.join("planted.bundle");
+            std::os::unix::fs::symlink(&target, &link).unwrap(); // dangling: its target does not exist
+            assert!(write_new(link.to_str().unwrap(), b"x").is_err(), "a dangling symlink is not written through");
+            assert!(!target.exists(), "nothing was created at the symlink's target");
+        }
+        #[cfg(windows)]
+        {
+            let target = fx.root.join("outside.txt");
+            let link = fx.backups.join("planted.bundle");
+            // creating symlinks needs a privilege on Windows; without it there is nothing to test, so skip
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                assert!(write_new(link.to_str().unwrap(), b"x").is_err(), "a dangling symlink is not written through");
+                assert!(!target.exists(), "nothing was created at the symlink's target");
+            }
+        }
+    }
+
+    #[test]
+    fn a_branch_that_moved_or_is_checked_out_is_not_deleted_and_an_unmoved_one_is() {
+        let fx = fixture("atomic");
+        let tip = g(&fx.repo, &["rev-parse", "local-only"]);
+        // a wrong expected tip changes nothing
+        assert!(delete_branch_at(fx.r(), "local-only", "ffffffffffffffffffffffffffffffffffffffff").is_err());
+        assert!(fx.branch_exists("local-only"));
+        // checked out in a worktree: refused
+        let e = delete_branch_at(fx.r(), "wt-branch", &g(&fx.repo, &["rev-parse", "wt-branch"])).unwrap_err();
+        assert!(e.contains("checked out"), "{e}");
+        assert!(fx.branch_exists("wt-branch"));
+        // exact tip, free: deleted
+        delete_branch_at(fx.r(), "local-only", &tip).unwrap();
+        assert!(!fx.branch_exists("local-only"));
+    }
+
+    #[test]
+    fn submodules_refuse_the_whole_operation() {
+        let fx = fixture("submodules");
+        // a gitlink (mode 160000) with no .gitmodules file at all: the old check would have missed this
+        g(&fx.repo, &["checkout", "-q", "local-only"]);
+        let main_sha = g(&fx.repo, &["rev-parse", "main"]);
+        g(&fx.repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{main_sha},nested")]);
+        g(&fx.repo, &["commit", "-q", "-m", "add a gitlink"]);
+        g(&fx.repo, &["checkout", "-q", "main"]);
+        assert!(!has_gitlinks(fx.r(), "main").unwrap() && has_gitlinks(fx.r(), "local-only").unwrap());
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("submodule"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn a_stale_detached_worktree_is_checked_before_it_is_pruned() {
+        let fx = fixture("staledetached");
+        let d = fx.root.join("staled");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", d.to_str().unwrap(), "main"]);
+        commit(&d, "only-here.txt", "x\n", "commit on a detached HEAD");
+        std::fs::remove_dir_all(&d).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("no local branch contains"), "{}", res.message);
+        assert!(g(&fx.repo, &["worktree", "list"]).contains("staled"), "the record must not be pruned");
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn the_backup_may_not_go_under_a_missing_worktree() {
+        let fx = fixture("stalepath");
+        let gone = fx.root.join("gone");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "gone-wt", gone.to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let target = gone.join("backups");
+        let res = archived_backup_cleanup_with(fx.r(), target.to_str().unwrap(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+        assert!(!gone.exists(), "a refused path must not be created");
+        assert!(fx.branch_exists("local-only") && fx.branch_exists("gone-wt"));
+    }
+
+    #[test]
+    fn a_stale_worktree_under_a_missing_parent_is_not_pruned() {
+        let fx = fixture("unmounted");
+        let parent = fx.root.join("drive");
+        std::fs::create_dir_all(&parent).unwrap();
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "on-drive", parent.join("wt").to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(&parent).unwrap(); // the whole "drive" is gone, as if unmounted
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("unmounted"), "{}", res.message);
+        assert!(g(&fx.repo, &["worktree", "list"]).contains("on-drive") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn the_saved_patch_is_checked_on_disk_before_a_forced_removal() {
+        let fx = fixture("patchcheck");
+        std::fs::create_dir_all(&fx.backups).unwrap();
+        let f = fx.backups.join("p.patch");
+        write_new(f.to_str().unwrap(), b"diff").unwrap();
+        assert!(verify_patch(f.to_str().unwrap(), b"diff").is_ok());
+        std::fs::write(&f, b"tampered").unwrap();
+        assert!(verify_patch(f.to_str().unwrap(), b"diff").is_err(), "changed content");
+        std::fs::remove_file(&f).unwrap();
+        assert!(verify_patch(f.to_str().unwrap(), b"diff").is_err(), "gone");
+    }
+
+    #[test]
+    fn publishing_never_replaces_an_existing_name_and_leaves_no_private_folder_behind() {
+        let fx = fixture("publish");
+        std::fs::create_dir_all(&fx.backups).unwrap();
+        let (src, dst) = (fx.backups.join("src.bundle"), fx.backups.join("dst.bundle"));
+        std::fs::write(&src, b"new").unwrap();
+        publish_new(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        std::fs::remove_file(&src).unwrap(); // not a rewrite in place: dst is a hard link to the same file
+        std::fs::write(&src, b"newer").unwrap();
+        assert!(publish_new(src.to_str().unwrap(), dst.to_str().unwrap()).is_err(), "an existing name is never replaced");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+
+        let ok = fixture("publish-run");
+        assert!(archived_backup_cleanup_with(ok.r(), ok.b(), true, true, &archived).ok);
+        let leftovers: Vec<_> = std::fs::read_dir(&ok.backups).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('.')).collect();
+        assert!(leftovers.is_empty(), "the private staging folder is removed");
+    }
+
+    #[test]
+    fn a_renamed_file_whose_old_name_starts_with_u_is_not_mistaken_for_a_conflict() {
+        let fx = fixture("rename");
+        commit(&fx.wt, "Utils.txt", "x\n", "add Utils.txt");
+        g(&fx.wt, &["mv", "Utils.txt", "moved.txt"]); // staged rename: `R  moved.txt\0Utils.txt\0`
+        let problems = fresh_problems(fx.wt.to_str().unwrap(), true);
+        assert!(!problems.iter().any(|p| p.contains("conflict")), "{problems:?}");
+    }
+
+    #[test]
+    fn shallow_and_partial_repositories_are_refused() {
+        let fx = fixture("shallow");
+        let main_sha = g(&fx.repo, &["rev-parse", "main"]);
+        std::fs::write(fx.repo.join(".git").join("shallow"), format!("{main_sha}\n")).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("shallow"), "{}", res.message);
+        std::fs::remove_file(fx.repo.join(".git").join("shallow")).unwrap();
+        g(&fx.repo, &["config", "remote.origin.promisor", "true"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("partial"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn a_configured_external_diff_cannot_corrupt_the_saved_patch() {
+        let fx = fixture("extdiff");
+        g(&fx.repo, &["config", "diff.external", "/definitely/not/a/program"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
+        assert!(std::fs::read_to_string(patch).unwrap().contains("edited in the worktree"));
+    }
+
+    #[test]
+    fn status_show_untracked_files_no_does_not_hide_an_untracked_file() {
+        let fx = fixture("showuntracked");
+        g(&fx.repo, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(fx.wt.join("scratch.txt"), "not in any commit\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("untracked file"), "{}", res.message);
+        assert!(fx.wt.join("scratch.txt").exists() && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn regenerable_build_output_is_the_one_ignored_thing_that_does_not_block() {
+        // the same exception remove_worktree makes: node_modules, target and similar are rebuilt, not restored
+        let fx = fixture("regen");
+        std::fs::write(fx.repo.join(".git").join("info").join("exclude"), "node_modules/\n").unwrap();
+        std::fs::create_dir_all(fx.wt.join("node_modules")).unwrap();
+        std::fs::write(fx.wt.join("node_modules").join("x.js"), "1\n").unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!fx.wt.exists());
+    }
+
+    #[test]
+    fn a_dangling_symlink_in_the_backup_path_is_refused_not_followed() {
+        let fx = fixture("dangling");
+        std::fs::create_dir_all(&fx.root).unwrap();
+        let link = fx.root.join("link");
+        let target = fx.repo.join("inside-repo"); // the link will dangle and point into the repository
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let made = {
+            // a directory junction needs no privilege; it must have a target when made, which is removed again to make it dangle
+            std::fs::create_dir_all(&target).unwrap();
+            let ok = Command::new("cmd").args(["/C", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()]).output().map(|o| o.status.success()).unwrap_or(false);
+            std::fs::remove_dir_all(&target).unwrap();
+            ok
+        };
+        assert!(made, "the test could not create a symlink or junction");
+        let res = archived_backup_cleanup_with(fx.r(), link.join("backups").to_str().unwrap(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("cannot be resolved"), "{}", res.message);
+        assert!(!target.exists(), "nothing may be created through the link");
+        assert!(fx.branch_exists("local-only") && fx.wt.exists());
+    }
+
+    #[test]
+    fn a_prunable_record_whose_folder_still_exists_is_refused() {
+        let fx = fixture("prunable-present");
+        // the worktree's own `.git` link file is gone: git calls the record prunable while the folder, and its edits, are still there
+        std::fs::remove_file(fx.wt.join(".git")).unwrap();
+        let snap = git::snapshot(fx.r()).unwrap();
+        assert!(
+            snap.worktrees.iter().any(|w| !w.is_main && w.prunable.is_some() && Path::new(&w.path).exists()),
+            "the scenario was not built: {:?}",
+            snap.worktrees.iter().map(|w| (&w.path, &w.prunable, w.missing)).collect::<Vec<_>>()
+        );
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("prunable"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn a_stale_origin_head_cannot_leave_the_real_default_branch_deletable() {
+        let fx = fixture("stalehead");
+        g(&fx.repo, &["branch", "old"]);
+        g(&fx.repo, &["update-ref", "refs/remotes/origin/old", "main"]);
+        g(&fx.repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/old"]);
+        g(&fx.repo, &["branch", "-D", "old"]); // the local branch origin/HEAD names is gone
+        g(&fx.repo, &["checkout", "-q", "--detach", "main"]); // and main is not "current" either
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("default branch"), "{}", res.message);
+        assert!(fx.branch_exists("main") && fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn a_filter_that_applies_refuses_and_never_runs_and_one_that_does_not_apply_is_ignored() {
+        let fx = fixture("filter-off");
+        let marker = fx.root.join("filter-ran").to_string_lossy().replace('\\', "/");
+        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
+        g(&fx.repo, &["config", "filter.x.required", "true"]);
+        // configured but referred to by no attributes: Git for Windows enables LFS machine-wide, which must not block everything
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!Path::new(&marker).exists(), "an unused filter ran");
+
+        let fx = fixture("filter-used");
+        let marker = fx.root.join("filter-ran").to_string_lossy().replace('\\', "/");
+        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
+        g(&fx.repo, &["config", "filter.x.required", "true"]);
+        std::fs::write(fx.repo.join(".git").join("info").join("attributes"), "*.txt filter=x\n").unwrap();
+        let _ = g(&fx.wt, &["diff", "HEAD"]);
+        assert!(Path::new(&marker).exists(), "the scenario is not built: plain git did not run the filter");
+        std::fs::remove_file(&marker).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("filter"), "{}", res.message);
+        assert!(!Path::new(&marker).exists(), "a configured filter ran during the refused backup");
+        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    }
+
+    #[test]
+    fn only_the_planned_stale_records_are_removed() {
+        let fx = fixture("lateprune");
+        let planned = fx.root.join("planned-wt");
+        let late = fx.root.join("late-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", planned.to_str().unwrap()]);
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", late.to_str().unwrap()]);
+        std::fs::remove_dir_all(&planned).unwrap();
+        std::fs::remove_dir_all(&late).unwrap(); // stale as well, but the plan never knew about it
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let listed = |what: &str| g(&fx.repo, &["worktree", "list", "--porcelain"]).contains(what);
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(planned.to_str().unwrap().replace('\\', "/"), head.clone())]).unwrap();
+        assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
+        assert!(!listed("planned-wt"), "the planned record is gone");
+        assert!(listed("late-wt"), "an unplanned stale record must survive");
+        // the right path with another HEAD is a different record
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(late.to_str().unwrap().replace('\\', "/"), "0".repeat(40))]).unwrap();
+        assert_eq!(removed, 0);
+        assert!(notes.iter().any(|n| n.contains("another commit")), "{notes:?}");
+        assert!(listed("late-wt"));
+    }
+
+    #[test]
+    fn edits_hidden_by_skip_worktree_or_assume_unchanged_refuse_the_whole_operation() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let fx = fixture("hiddenedits");
+            g(&fx.wt, &["update-index", flag, "a.txt"]); // a.txt was edited: git no longer reports it
+            let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+            assert!(!res.ok && res.message.contains("skip-worktree"), "{flag}: {}", res.message);
+            assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "{flag}: nothing may change");
+        }
+    }
+
+    #[test]
+    fn a_branch_whose_history_once_had_a_submodule_is_refused_with_or_without_gitmodules() {
+        let fx = fixture("historysub");
+        let id = g(&fx.repo, &["rev-parse", "main"]);
+        g(&fx.repo, &["checkout", "-q", "local-only"]);
+        // a gitlink with no .gitmodules file at all, added and then removed again
+        g(&fx.repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", id.trim())]);
+        g(&fx.repo, &["commit", "-q", "-m", "add a gitlink"]);
+        g(&fx.repo, &["rm", "-q", "--cached", "sub"]);
+        g(&fx.repo, &["commit", "-q", "-m", "remove it again"]);
+        g(&fx.repo, &["checkout", "-q", "main"]);
+        assert!(!has_gitlinks(fx.r(), "local-only").unwrap(), "the tip has no gitlink: only the history does");
+        // colour settings must not put escape codes in front of the modes being looked at
+        for k in ["color.ui", "color.diff"] {
+            g(&fx.repo, &["config", k, "always"]);
+        }
+        assert!(history_has_submodules(fx.r(), &[g(&fx.repo, &["rev-parse", "local-only"]).trim().to_string()]).unwrap());
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("history"), "{}", res.message);
+        assert!(fx.branch_exists("local-only") && fx.bundles().is_empty());
+    }
+
+    #[test]
+    fn config_keys_reads_every_level_and_the_partial_clone_keys_are_recognised() {
+        let fx = fixture("configkeys");
+        g(&fx.repo, &["config", "extensions.partialClone", "origin"]);
+        let keys = config_keys(fx.r()).unwrap();
+        assert!(keys.iter().any(|k| k == "extensions.partialclone"), "{keys:?}");
+        assert_eq!(incomplete_history(fx.r(), &keys).unwrap(), Some("a partial clone"));
+        assert_eq!(incomplete_history(fx.r(), &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn checked_out_anywhere_sees_a_worktree_on_a_branch_even_after_the_ref_is_gone() {
+        let fx = fixture("coa");
+        let w2 = fx.root.join("coa-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "coa-branch", w2.to_str().unwrap(), "main"]);
+        assert!(checked_out_anywhere(fx.r(), "refs/heads/coa-branch"));
+        assert!(!checked_out_anywhere(fx.r(), "refs/heads/local-only"));
+        // the ref is deleted from under the worktree, as update-ref -d allows; the worktree list still names it
+        g(&fx.repo, &["update-ref", "-d", "refs/heads/coa-branch"]);
+        assert!(checked_out_anywhere(fx.r(), "refs/heads/coa-branch"));
+    }
+
+    #[test]
+    fn only_the_archive_snapshot_switches_filters_off() {
+        // "a=b" is a name a `-c key=value` override would split at the first '=' and so miss: the override must hold for any name
+        for (i, name) in ["x", "a=b"].iter().enumerate() {
+            let fx = fixture(&format!("snapfilter{i}"));
+            let marker = fx.root.join("snap-filter-ran").to_string_lossy().replace('\\', "/");
+            g(&fx.repo, &["config", &format!("filter.{name}.clean"), &format!("touch {marker}; cat")]);
+            std::fs::write(fx.repo.join(".git").join("info").join("attributes"), format!("*.txt filter={name}\n")).unwrap();
+            // git only runs a clean filter when it must compare content: same size as the index entry, newer mtime
+            g(&fx.wt, &["add", "a.txt"]);
+            let _ = std::fs::remove_file(&marker);
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::fs::write(fx.wt.join("a.txt"), "EDITED in the worktree\n").unwrap();
+            git::snapshot_unfiltered(fx.r()).unwrap();
+            assert!(!Path::new(&marker).exists(), "the archive snapshot ran the filter named {name}");
+            let _ = run_unfiltered(fx.wt.to_str().unwrap(), &["status", "--porcelain=v1"], Duration::from_secs(60)).unwrap();
+            assert!(!Path::new(&marker).exists(), "an unfiltered status ran the filter named {name}");
+            let _ = g(&fx.wt, &["status", "--porcelain"]);
+            assert!(Path::new(&marker).exists(), "scenario not built: plain git status does not run the filter named {name}");
+            std::fs::remove_file(&marker).unwrap();
+            git::snapshot(fx.r()).unwrap();
+            assert!(Path::new(&marker).exists(), "an ordinary snapshot must keep git's normal filter behaviour ({name})");
+        }
+    }
+
+    #[test]
+    fn github_default_branch_is_never_deleted_even_when_origin_head_says_otherwise() {
+        let fx = fixture("ghdefault");
+        // origin/HEAD says main (the fixture's hint), GitHub says local-only is the default
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some("local-only".into()) })
+        });
+        assert!(res.ok, "{}", res.message);
+        assert!(fx.branch_exists("local-only"), "GitHub's default branch was deleted");
+    }
+
+    #[test]
+    fn a_worktree_that_is_no_longer_the_planned_one_is_not_removed() {
+        let fx = fixture("identity");
+        let snap = git::snapshot(fx.r()).unwrap();
+        let mut w = snap.worktrees.iter().find(|w| !w.is_main).unwrap().clone();
+        w.head = g(&fx.wt, &["rev-parse", "HEAD"]);
+        let saved = git::run_bytes(&w.path, &["diff", "HEAD", "--binary"], Duration::from_secs(60)).unwrap();
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).is_ok());
+        let mut other = w.clone();
+        other.branch = Some("some-other-branch".into());
+        let e = recheck_worktree(fx.r(), &other, &saved, true).unwrap_err();
+        assert!(e.contains("no longer the one"), "{e}");
+        let mut detached = w.clone();
+        detached.detached = true;
+        assert!(recheck_worktree(fx.r(), &detached, &saved, true).unwrap_err().contains("no longer the one"));
+        g(&fx.repo, &["worktree", "lock", fx.wt.to_str().unwrap()]);
+        assert!(recheck_worktree(fx.r(), &w, &saved, true).unwrap_err().contains("locked"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tracked_file_name_that_is_not_utf8_refuses_the_filter_check() {
+        use std::os::unix::ffi::OsStrExt;
+        let fx = fixture("nonutf8");
+        g(&fx.repo, &["config", "filter.x.clean", "cat"]); // some filter is configured, so the attributes are consulted
+        std::fs::write(fx.wt.join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt")), "x\n").unwrap();
+        g(&fx.wt, &["add", "--all"]);
+        let e = filter_in_use(fx.wt.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn colour_settings_cannot_put_escape_codes_in_the_saved_patch() {
+        let fx = fixture("colour");
+        g(&fx.repo, &["config", "color.diff", "always"]);
+        g(&fx.repo, &["config", "color.ui", "always"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
+        let bytes = std::fs::read(patch).unwrap();
+        assert!(!bytes.contains(&0x1b), "the patch holds colour escape codes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture("perms");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let mut seen = 0;
+        for e in std::fs::read_dir(&fx.backups).unwrap().flatten() {
+            if e.path().extension().is_some_and(|x| x == "bundle" || x == "patch") {
+                let mode = e.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{:?} is accessible to others (mode {mode:o})", e.path());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "a bundle and a patch were expected");
+    }
+
+    #[test]
+    fn a_github_default_that_changes_during_the_backup_is_still_protected() {
+        let fx = fixture("ghchange");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            // the first answer (the planning one) names main; every later one, asked right before a deletion, names local-only
+            let d = if calls.get() == 1 { "main" } else { "local-only" };
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some(d.into()) })
+        });
+        assert!(fx.branch_exists("local-only"), "a branch GitHub made the default meanwhile was deleted: {}", res.message);
+        assert!(res.message.contains("GitHub's default branch"), "{}", res.message);
+    }
+
+    #[test]
+    fn a_repository_that_stops_being_archived_during_the_backup_keeps_its_branches() {
+        let fx = fixture("unarchived");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            Ok(crate::archive::RepoInfo { archived: calls.get() == 1, default_branch: Some("main".into()) })
+        });
+        assert!(!res.ok && res.message.contains("no longer reports"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"), "{}", res.message);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_backup_folder_inside_the_repository_is_refused_whatever_its_letter_case() {
+        let fx = fixture("casefold");
+        let inside = format!("{}/Backups-Inside", fx.r().to_uppercase());
+        let res = archived_backup_cleanup_with(fx.r(), &inside, true, true, &archived);
+        assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"));
+    }
+
+    #[test]
+    fn a_finished_backup_file_can_be_flushed() {
+        let fx = fixture("syncpath");
+        std::fs::create_dir_all(&fx.backups).unwrap();
+        let f = fx.backups.join("x.bundle");
+        write_new(f.to_str().unwrap(), b"data").unwrap();
+        sync_path(f.to_str().unwrap()).unwrap();
+        assert!(sync_path(fx.backups.join("missing").to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_backup_folder_inside_the_repository_is_refused_when_the_caller_passes_a_subdirectory() {
+        let fx = fixture("subdirrepo");
+        let sub = fx.repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let inside = fx.repo.join("backups-inside");
+        let res = archived_backup_cleanup_with(sub.to_str().unwrap(), inside.to_str().unwrap(), true, true, &archived);
+        assert!(!res.ok && res.message.contains("outside the repository"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"));
+    }
+
+    #[test]
+    fn a_worktree_on_the_default_branch_is_left_alone() {
+        let fx = fixture("defaultwt");
+        // the main checkout moves off main, and a linked worktree takes main
+        g(&fx.repo, &["checkout", "-q", "-b", "elsewhere"]);
+        let dw = fx.root.join("default-wt");
+        g(&fx.repo, &["worktree", "add", "-q", dw.to_str().unwrap(), "main"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some("main".into()) })
+        });
+        assert!(dw.exists(), "the worktree holding the default branch was removed: {}", res.message);
+        assert!(fx.branch_exists("main"));
+    }
+
+    #[test]
+    fn exists_strict_tells_gone_from_present() {
+        let fx = fixture("existsstrict");
+        assert!(exists_strict(fx.r()).unwrap());
+        assert!(!exists_strict(fx.root.join("nope").to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn a_default_that_moves_onto_a_planned_worktree_stops_the_removals() {
+        let fx = fixture("defaultmoves");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            // planning sees main; the lookup right before the removals says the worktree's branch is now the default
+            let d = if calls.get() == 1 { "main" } else { "wt-branch" };
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some(d.into()) })
+        });
+        assert!(!res.ok && res.message.contains("now wt-branch"), "{}", res.message);
+        assert!(fx.wt.exists(), "the worktree was removed");
     }
 }

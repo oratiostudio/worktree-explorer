@@ -1,5 +1,40 @@
 # Security policy
 
+## Opt-in network check: archived repositories
+
+`worktree-core` has a second optional cargo feature, `archive-cleanup`, off by default, that adds `actions::archived_backup_cleanup`. A repository
+archived on GitHub accepts no more pushes, so commits that exist only on this machine can never be published; the safety net is a backup instead.
+The action asks GitHub through `gh repo view --json isArchived` (30 s limit), inside the action, so the answer cannot be passed in, and refuses
+unless it says `true`. Before anything is deleted it writes every local branch with `git bundle create --branches`, runs `git bundle verify`, checks
+every branch tip is in the bundle, and saves each worktree's tracked edits as a `git diff HEAD --binary` patch. File names carry a hash of the
+repository path. The bundle is written in a private folder created exclusively, then published without overwriting anything (a hard link, or an exclusive
+create where the filesystem has none) and verified again at its final path; patches are created exclusively and re-read byte for byte before any forced
+removal. Nothing is overwritten and no symlink (dangling or not) is written through. This does not defend against a hostile process with write access to
+the backup folder that races between those steps; it keeps accidents and planted links from redirecting or replacing a backup. The whole operation is refused, with nothing changed (not even the backup folder is created), for a locked
+worktree, a running program, merge conflicts, untracked or ignored files other than regenerable build output such as `node_modules` and `target`, which a worktree removal discards as usual (inspected fresh in every worktree, with the untracked mode set explicitly so repository config cannot hide them), a shallow or partial clone (a bundle of it is not self-contained), a detached HEAD that no local branch
+contains (stale records included), or any submodule (a gitlink, mode 160000, in a branch or worktree being removed or staged in one; a branch bundle cannot hold submodule commits), or a missing worktree whose parent folder is also missing (an unmounted drive); and the backup folder may not be inside the repository or a worktree. Immediately before each removal the worktree is checked again
+(programs, untracked/ignored files, HEAD, and the tracked diff byte for byte against the saved patch) and is kept if anything changed.
+Branches are deleted with `git update-ref -d` against the exact full backed-up commit id, so a branch that moved in between is kept. Patches are made with `--no-ext-diff --no-textconv`, so repository-configured diff programs cannot alter them. A backup path containing a symlink or junction that leads nowhere is refused, a record git calls prunable while its folder still exists is refused, and the default branch must resolve to a real local branch (a stale `origin/HEAD` refuses instead of leaving the real default deletable). Every configured clean/smudge/process filter (Git LFS, for one) is switched off through `GIT_CONFIG_COUNT`/`KEY`/`VALUE` environment entries for the archive action's status, diff and worktree-removal calls (never through `-c key=value`, which git splits at the first `=`, so a filter named `a=b` would escape), so no filter program runs during it. A tracked file name that is not valid UTF-8 makes that check refuse instead of guessing. Because switching filters off changes how files compare, a worktree where such a filter actually applies to a tracked file (asked of `git check-attr`, which sees nested, global and per-worktree attributes) is refused; a filter that is merely configured, as Git for Windows does machine-wide for LFS, does not block. Other snapshots keep git's normal filter behaviour. The bundle and every patch are flushed to disk (`fsync`) before anything is removed, and the bundle must hold every local branch tip as it was just before it was made, the protected default branch included. The "backup folder is outside the repository" check ignores letter case on Windows and macOS. GitHub is asked again (and must still say archived) before the first worktree is removed. Stale records are never removed with the repository-wide `git worktree prune`: only the planned ones are deleted, each re-checked (folder still gone, not locked, same HEAD), and a worktree is removed only if git still lists the same branch (or detached HEAD) at its path, unlocked and not prunable. The default branch is the one GitHub reports (read in the same lookup as the archived flag, which must contain the field or the lookup is refused) as well as the one found locally, and neither is ever deleted: GitHub is asked again, and must still say archived, right before each branch deletion. The last check for running programs comes immediately before each forced removal. On Windows the backup folder keeps whatever access list it inherits; the owner-only permissions apply on Unix. Worktrees with files marked assume-unchanged or skip-worktree (sparse checkouts included) are refused, since git does not report edits to them, and so is any branch or worktree whose history ever contained a gitlink (mode 160000), found by listing every change in every commit, with or without a `.gitmodules` file. Configuration is read with `git config --list`, so a failure to read it refuses instead of counting as "no partial clone". Pruning a missing worktree's record removes only git's bookkeeping, never a folder. `--force` is used only to remove a worktree whose edits are in a saved patch. The default branch, the branch of the main
+checkout, remote branches and stashes are never touched. The desktop app enables the feature and looks up GitHub only when you press the button;
+the command line and MCP server do not enable it.
+
+### Known limitations of archived-repository cleanup
+
+These are accepted and documented rather than open bugs. Reports that only restate one of them are not new findings.
+
+- **Checks are not atomic with the removal.** Every check (worktree clean, no program running, HEAD and diff unchanged, GitHub says archived and which branch is
+  the default) is repeated immediately before the step it guards, but git offers no way to make a check and a deletion one operation. A program started, a
+  branch moved, or a default branch changed by someone else inside that gap of milliseconds can still be missed. This needs another actor working on the same
+  repository at the very moment of the cleanup; do not run it while something else is using the repository.
+- **The backup is the safety net, not the checks.** If anything does slip through, the verified bundle (every local branch) and the saved patches (tracked
+  edits) are the way back. Untracked and ignored files are refused rather than backed up, except regenerable build output (`node_modules`, `target`, ...).
+- **Process detection is best effort.** It uses `lsof` (macOS and Linux). Where `lsof` is missing or gives only a partial list, which is always the case on Windows, the
+  action says so and requires an explicit acknowledgement in the dialog.
+- **Owner-only permissions apply on Unix.** On Windows the backup folder keeps whatever access list it inherits.
+- **Not exercised everywhere.** The Unix-only parts (`lsof`, file modes) run in CI only, and the feature has had no field use on a real archived repository.
+  Try it on a throwaway archived repository before relying on it.
+- **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
+
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot

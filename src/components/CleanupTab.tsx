@@ -3,6 +3,7 @@ import { Button, Dialog } from "@primer/react";
 import { CheckIcon, CopyIcon, FileDirectoryIcon, TrashIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Proc, Snapshot } from "../lib/types";
+import { ArchivedCleanup } from "./ArchivedCleanup";
 import { GoneBranchButton } from "./GoneBranchButton";
 import { Box, LiveBadge, StatusLabel, wtVariant, groupProcs } from "./ui";
 
@@ -86,7 +87,7 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
   return (
     <>
       <div className="flash info">
-        Nothing changes until you select items and confirm. Every action is re-verified against the live repo at the moment it runs, never uses <code>--force</code> (the one exception is a branch whose remote was deleted, which you must confirm with a warning), and refuses anything with uncommitted work, unpushed commits, or a running process inside.
+        Nothing changes until you select items and confirm. Every action is re-verified against the live repo at the moment it runs, never uses <code>--force</code> (the exceptions are a branch whose remote was deleted, which you must confirm with a warning, and the archived-repository backup below, which saves your work first), and refuses anything with uncommitted work, unpushed commits, or a running process inside.
         {!isDesktop && " (Actions are disabled in the browser preview — use the desktop app.)"}
       </div>
 
@@ -140,6 +141,8 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
           ))}</tbody></table></div>
         )}
       </Box>
+
+      <ArchivedCleanup snap={snap} onChanged={onChanged} />
 
       <Box title="Equivalent shell commands" right={<Button size="small" leadingVisual={copied ? CheckIcon : CopyIcon} onClick={copy}>{copied ? "Copied" : "Copy"}</Button>}>
         <pre className="cmds">{script}</pre>
