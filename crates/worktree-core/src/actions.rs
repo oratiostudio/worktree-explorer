@@ -592,9 +592,24 @@ fn delete_branch_at(repo: &str, name: &str, tip: &str) -> Result<(), String> {
         return Err("it is checked out in a worktree".into());
     }
     git_mut(repo, &["update-ref", "-d", &full_ref, now]).map_err(|e| format!("could not delete it: {e}"))?;
+    // git allows deleting a checked-out ref, and a worktree could have been created on the branch after the check above. Looked at again
+    // now that the ref is gone: if one holds it, the branch goes back exactly as it was (create-only, so nothing is overwritten).
+    if checked_out_anywhere(repo, &full_ref) {
+        let _ = git_mut(repo, &["update-ref", &full_ref, now, ""]);
+        return Err("a worktree started using it during the cleanup, so it was put back".into());
+    }
     // what `git branch -D` also does; the branch's own settings go with it
     let _ = git_mut(repo, &["config", "--remove-section", &format!("branch.{name}")]);
     Ok(())
+}
+
+/// Does any worktree's HEAD name this branch? Read from the worktree list, so it still works after the ref itself is deleted.
+#[cfg(feature = "archive-cleanup")]
+fn checked_out_anywhere(repo: &str, full_ref: &str) -> bool {
+    match git_mut(repo, &["worktree", "list", "--porcelain"]) {
+        Ok(out) => out.lines().any(|l| l.trim() == format!("branch {full_ref}")),
+        Err(_) => true, // cannot tell: assume it is, so the branch is put back
+    }
 }
 
 /// The tracked changes of a worktree as a restorable patch. A repository's own config may name an external diff program or textconv
@@ -1634,5 +1649,17 @@ mod archive_tests {
         assert!(keys.iter().any(|k| k == "extensions.partialclone"), "{keys:?}");
         assert_eq!(incomplete_history(fx.r(), &keys).unwrap(), Some("a partial clone"));
         assert_eq!(incomplete_history(fx.r(), &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn checked_out_anywhere_sees_a_worktree_on_a_branch_even_after_the_ref_is_gone() {
+        let fx = fixture("coa");
+        let w2 = fx.root.join("coa-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "coa-branch", w2.to_str().unwrap(), "main"]);
+        assert!(checked_out_anywhere(fx.r(), "refs/heads/coa-branch"));
+        assert!(!checked_out_anywhere(fx.r(), "refs/heads/local-only"));
+        // the ref is deleted from under the worktree, as update-ref -d allows; the worktree list still names it
+        g(&fx.repo, &["update-ref", "-d", "refs/heads/coa-branch"]);
+        assert!(checked_out_anywhere(fx.r(), "refs/heads/coa-branch"));
     }
 }
