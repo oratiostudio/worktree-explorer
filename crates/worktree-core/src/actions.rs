@@ -356,7 +356,7 @@ fn archived_backup_cleanup_with(
         Ok(s) => s,
         Err(e) => return refuse(e),
     };
-    let plan = match archive_plan(repo, &snap, &keys, ack_no_process_check) {
+    let plan = match archive_plan(repo, &snap, ack_no_process_check) {
         Ok(p) => p,
         Err(m) => return refuse(m),
     };
@@ -423,7 +423,7 @@ fn archived_backup_cleanup_with(
     let mut patch_of: Vec<Option<String>> = Vec::new();
     let mut saved: Vec<Vec<u8>> = Vec::new();
     for (i, w) in plan.worktrees.iter().enumerate() {
-        let diff = match git::run_bytes(&w.path, &DIFF_ARGS, Duration::from_secs(120)) {
+        let diff = match run_unfiltered(&w.path, &DIFF_ARGS, Duration::from_secs(120)) {
             Ok(d) => d,
             Err(e) => return refuse(format!("could not read the changes in {}, nothing was deleted: {e}", w.name)),
         };
@@ -465,15 +465,27 @@ fn archived_backup_cleanup_with(
             args.push("--force"); // only because the edits are saved in a patch that was just re-verified
         }
         args.extend(["--", &w.path]);
-        match git_mut(repo, &args) {
+        let full = match filters_off(repo, &args) {
+            Ok(f) => f,
+            Err(e) => {
+                notes.push(format!("could not remove worktree {}: {e}", w.name));
+                continue;
+            }
+        };
+        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        match git_mut(repo, &refs) {
             Ok(_) => removed_wt += 1,
             Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
         }
     }
     if plan.stale {
-        match git_mut(repo, &["worktree", "prune"]) {
-            Ok(_) => {}
-            Err(e) => notes.push(format!("could not prune stale worktree records: {e}")),
+        match unplanned_stale(repo, &plan.stale_paths) {
+            Ok(extra) if extra.is_empty() => match git_mut(repo, &["worktree", "prune"]) {
+                Ok(_) => {}
+                Err(e) => notes.push(format!("could not prune stale worktree records: {e}")),
+            },
+            Ok(extra) => notes.push(format!("did not prune: {} record(s) became stale after planning and were not checked ({})", extra.len(), extra.join(", "))),
+            Err(e) => notes.push(format!("did not prune: {e}")),
         }
     }
     for (name, tip) in &plan.branches {
@@ -585,46 +597,51 @@ fn incomplete_history(repo: &str, keys: &[String]) -> Result<Option<&'static str
     Ok(if partial { Some("a partial clone") } else { None })
 }
 
-/// Does a configured clean/smudge/process filter (Git LFS, for one) apply to anything here? `git diff` runs clean filters on worktree
-/// files, which can execute a program and can change the bytes saved as the patch, and LFS content is not in a bundle either. A filter that is
-/// merely configured (Git for Windows enables LFS machine-wide) and that no attributes file refers to does nothing, so it does not count.
+/// `-c` overrides that switch off every configured clean/smudge/process filter for one git call. Git runs clean filters when it compares
+/// or diffs worktree files (status, diff, worktree remove), which can execute a program and change the bytes saved as the patch; whether
+/// an attributes file somewhere (nested, global, multi-valued, unreadable) refers to a filter is then irrelevant, because nothing runs.
+/// An empty command means "no filter", and `required=false` stops git from dying about it. The patch then holds the raw file bytes.
 #[cfg(feature = "archive-cleanup")]
-fn filters_in_use(repo: &str, keys: &[String], revs: &[String], worktrees: &[git::Worktree]) -> Result<bool, String> {
-    let configured = keys.iter().any(|k| k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge") || k.ends_with(".process")));
-    if !configured {
-        return Ok(false);
-    }
-    let mentions = |t: &str| t.contains("filter=");
-    let read_mentions = |p: &Path| std::fs::read_to_string(p).map(|t| mentions(&t)).unwrap_or(false);
-    if let Ok(p) = git_mut(repo, &["rev-parse", "--git-path", "info/attributes"]) {
-        let p = Path::new(p.trim());
-        let full = if p.is_absolute() { p.to_path_buf() } else { Path::new(repo).join(p) };
-        if read_mentions(&full) {
-            return Ok(true);
-        }
-    }
-    if keys.iter().any(|k| k == "core.attributesfile") {
-        if let Ok(v) = git_mut(repo, &["config", "--get", "core.attributesFile"]) {
-            if read_mentions(Path::new(v.trim())) {
-                return Ok(true);
+fn filters_off(dir: &str, args: &[&str]) -> Result<Vec<String>, String> {
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for k in config_keys(dir)? {
+        if let Some(rest) = k.strip_prefix("filter.") {
+            if let Some(name) = [".clean", ".smudge", ".process", ".required"].iter().find_map(|suf| rest.strip_suffix(suf)) {
+                names.insert(name.to_string());
             }
         }
     }
-    for w in worktrees {
-        if read_mentions(&Path::new(&w.path).join(".gitattributes")) {
-            return Ok(true);
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        for var in ["clean", "smudge", "process"] {
+            out.extend(["-c".to_string(), format!("filter.{name}.{var}=")]);
         }
+        out.extend(["-c".to_string(), format!("filter.{name}.required=false")]);
     }
-    for rev in revs {
-        let names = git_mut(repo, &["ls-tree", "-r", "--name-only", rev]).map_err(|e| format!("could not list {rev} for attributes files ({e})"))?;
-        for n in names.lines().filter(|n| *n == ".gitattributes" || n.ends_with("/.gitattributes")) {
-            let text = git_mut(repo, &["cat-file", "-p", &format!("{rev}:{n}")]).map_err(|e| format!("could not read {n} at {rev} ({e})"))?;
-            if mentions(&text) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    out.extend(args.iter().map(|a| a.to_string()));
+    Ok(out)
+}
+
+/// `git::run_bytes` with every filter switched off.
+#[cfg(feature = "archive-cleanup")]
+fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    let full = filters_off(dir, args)?;
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    git::run_bytes(dir, &refs, timeout)
+}
+
+/// Stale worktree records right now that the plan did not account for. `git worktree prune` is repository-wide, so it may only run when
+/// this is empty: a record that became stale after planning never had its HEAD, parent folder or bundle coverage checked.
+#[cfg(feature = "archive-cleanup")]
+fn unplanned_stale(repo: &str, planned: &[String]) -> Result<Vec<String>, String> {
+    let snap = git::snapshot(repo).map_err(|e| format!("could not re-read the worktree list ({e})"))?;
+    Ok(snap
+        .worktrees
+        .iter()
+        .filter(|w| !w.is_main && (w.missing || w.prunable.is_some() || !Path::new(&w.path).exists()))
+        .filter(|w| !planned.iter().any(|p| canon(p) == canon(&w.path)))
+        .map(|w| w.path.clone())
+        .collect())
 }
 
 /// Was `.gitmodules` ever touched in the history of any of `revs`? A submodule's commits are not in a bundle, and an old commit that
@@ -690,7 +707,7 @@ fn resolve_planned(p: &str) -> Result<String, String> {
 #[cfg(feature = "archive-cleanup")]
 fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
     let mut v = Vec::new();
-    match git::run_bytes(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], Duration::from_secs(60)) {
+    match run_unfiltered(path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], Duration::from_secs(60)) {
         Ok(out) => {
             let (mut untracked, mut conflicted) = (0, 0);
             let mut entries = out.split(|b| *b == 0);
@@ -759,7 +776,7 @@ fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: 
     if head != w.head {
         return Err("its HEAD moved after the backup".into());
     }
-    let now = git::run_bytes(&w.path, &DIFF_ARGS, Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
+    let now = run_unfiltered(&w.path, &DIFF_ARGS, Duration::from_secs(120)).map_err(|e| format!("could not read its changes again ({e})"))?;
     if now != saved_diff {
         return Err("its tracked changes differ from the saved patch (edited after the backup)".into());
     }
@@ -768,7 +785,7 @@ fn recheck_worktree(w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: 
 
 /// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
-fn archive_plan(repo: &str, snap: &git::Snapshot, keys: &[String], ack_no_process_check: bool) -> Result<ArchivePlan, String> {
+fn archive_plan(repo: &str, snap: &git::Snapshot, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut worktrees = Vec::new();
     let mut stale = false;
@@ -873,13 +890,6 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, keys: &[String], ack_no_proces
     match history_has_submodules(repo, &revs) {
         Ok(false) => {}
         Ok(true) => problems.push("the history of a branch or worktree being removed has used submodules, whose commits a branch backup cannot hold".to_string()),
-        Err(e) => problems.push(e),
-    }
-    match filters_in_use(repo, keys, &revs, &worktrees) {
-        Ok(false) => {}
-        Ok(true) => problems.push(
-            "a clean/smudge filter (Git LFS, for example) applies here; running it during the backup could execute a program and change what the patch holds, and its content is not in a bundle".to_string(),
-        ),
         Err(e) => problems.push(e),
     }
     if !problems.is_empty() {
@@ -1534,21 +1544,32 @@ mod archive_tests {
     }
 
     #[test]
-    fn a_configured_but_unused_filter_does_not_block_and_one_that_applies_does() {
-        // Git for Windows enables LFS machine-wide: a filter that nothing refers to must not refuse every repository
-        let fx = fixture("filter-unused");
-        g(&fx.repo, &["config", "filter.x.clean", "tool-that-does-not-exist"]);
+    fn configured_filters_never_run_during_the_backup() {
+        let fx = fixture("filter-off");
+        let marker = fx.root.join("filter-ran").to_string_lossy().replace('\\', "/");
+        g(&fx.repo, &["config", "filter.x.clean", &format!("touch {marker}; cat")]);
+        g(&fx.repo, &["config", "filter.x.required", "true"]);
+        std::fs::write(fx.repo.join(".git").join("info").join("attributes"), "*.txt filter=x\n").unwrap();
+        // prove the setup: plain git does run the filter on the edited file
+        let _ = g(&fx.wt, &["diff", "HEAD"]);
+        assert!(Path::new(&marker).exists(), "the scenario is not built: plain git did not run the filter");
+        std::fs::remove_file(&marker).unwrap();
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(res.ok, "{}", res.message);
+        assert!(!Path::new(&marker).exists(), "a configured filter ran during the backup");
+        let patch = std::fs::read_dir(&fx.backups).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "patch")).unwrap();
+        assert!(std::fs::read_to_string(patch).unwrap().contains("edited in the worktree"));
+    }
 
-        let fx = fixture("filter-used");
-        g(&fx.repo, &["config", "filter.x.clean", "tool-that-does-not-exist"]);
-        g(&fx.repo, &["checkout", "-q", "local-only"]);
-        commit(&fx.repo, ".gitattributes", "*.dat filter=x\n", "route .dat files through the filter");
-        g(&fx.repo, &["checkout", "-q", "main"]);
-        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
-        assert!(!res.ok && res.message.contains("filter"), "{}", res.message);
-        assert!(fx.branch_exists("local-only") && fx.wt.exists() && fx.bundles().is_empty(), "nothing may change");
+    #[test]
+    fn stale_records_that_appear_after_planning_block_the_repository_wide_prune() {
+        let fx = fixture("lateprune");
+        let late = fx.root.join("late-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", late.to_str().unwrap()]);
+        std::fs::remove_dir_all(&late).unwrap(); // now stale, and the (empty) plan never knew about it
+        let extra = unplanned_stale(fx.r(), &[]).unwrap();
+        assert_eq!(extra.len(), 1, "{extra:?}");
+        assert!(unplanned_stale(fx.r(), &[extra[0].clone()]).unwrap().is_empty());
     }
 
     #[test]
