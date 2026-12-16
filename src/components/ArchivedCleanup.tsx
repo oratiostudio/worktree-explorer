@@ -19,15 +19,16 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   const [ack, setAck] = useState(false);
   const [canCheck, setCanCheck] = useState(true);
   const [ackProc, setAckProc] = useState(false);
+  const [ghDefault, setGhDefault] = useState<string | null>(null); // GitHub's default branch: the backend never deletes it, whatever origin/HEAD says
   const [procUnsure, setProcUnsure] = useState(false); // the backend could not be sure no program is running (lsof partial)
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ActionResult | null>(null);
 
-  useEffect(() => { setState("idle"); setResult(null); setProcUnsure(false); }, [snap.path]);
+  useEffect(() => { setState("idle"); setResult(null); setProcUnsure(false); setGhDefault(null); }, [snap.path]);
   useEffect(() => { api.processCheckAvailable().then(setCanCheck).catch(() => setCanCheck(false)); }, []);
   useEffect(() => { api.homeDir().then((h) => setDir(`${h}/worktree-explorer-backups`)); }, []);
 
-  const branches = snap.branches.filter((b) => !b.isDefault && !b.isCurrent);
+  const branches = snap.branches.filter((b) => !b.isDefault && !b.isCurrent && b.name !== ghDefault);
   const worktrees = snap.worktrees.filter((w) => !w.isMain);
   const localOnly = branches.filter((b) => b.aheadMain > 0 && (!b.upstream || b.upstreamGone)).length;
   const dirty = worktrees.filter((w) => w.status === "NEEDS COMMIT").length;
@@ -35,7 +36,9 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   const check = async () => {
     setState("checking"); setError(""); setResult(null);
     try {
-      setState((await api.checkArchived(snap.path)) ? "archived" : "active");
+      const info = await api.checkArchived(snap.path);
+      setGhDefault(info.defaultBranch);
+      setState(info.archived ? "archived" : "active");
     } catch (e) {
       setError(String(e)); setState("error");
     }

@@ -7,37 +7,33 @@
 
 use crate::gh::find_gh;
 use crate::git;
-use serde::Deserialize;
 use std::process::Command;
 use std::time::Duration;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct View {
-    is_archived: bool,
-    /// null for a repository with no commits
-    default_branch_ref: Option<Branch>,
-}
-
-#[derive(Deserialize)]
-struct Branch {
-    name: String,
-}
-
 /// What GitHub says about the repository.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoInfo {
     pub archived: bool,
-    /// GitHub's default branch. The local `origin/HEAD` is only a hint that can be stale; this is the authority.
+    /// GitHub's default branch. The local `origin/HEAD` is only a hint that can be stale; this is the authority. None only for a repository
+    /// with no commits, which GitHub reports as an explicit `null`.
     pub default_branch: Option<String>,
 }
 
-/// Parse `gh repo view --json isArchived,defaultBranchRef`. Anything but that object is an error, so an unexpected answer never counts
-/// as "archived".
+/// Parse `gh repo view --json isArchived,defaultBranchRef`. Anything but that exact shape is an error, so an unexpected or partial answer
+/// never counts as "archived": `isArchived` must be a boolean and `defaultBranchRef` must be present, an object with a string `name` or an
+/// explicit `null`.
 pub fn parse(json: &str) -> Result<RepoInfo, String> {
-    serde_json::from_str::<View>(json)
-        .map(|v| RepoInfo { archived: v.is_archived, default_branch: v.default_branch_ref.map(|b| b.name) })
-        .map_err(|e| format!("unexpected output from gh: {e}"))
+    let bad = |what: &str| format!("unexpected output from gh: {what}");
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("unexpected output from gh: {e}"))?;
+    let obj = v.as_object().ok_or_else(|| bad("not an object"))?;
+    let archived = obj.get("isArchived").and_then(|a| a.as_bool()).ok_or_else(|| bad("isArchived is missing or not a boolean"))?;
+    let default_branch = match obj.get("defaultBranchRef") {
+        None => return Err(bad("defaultBranchRef is missing")),
+        Some(serde_json::Value::Null) => None,
+        Some(r) => Some(r.get("name").and_then(|n| n.as_str()).ok_or_else(|| bad("defaultBranchRef has no name"))?.to_string()),
+    };
+    Ok(RepoInfo { archived, default_branch })
 }
 
 /// Ask GitHub, through `gh` run in the repository, about the repository. Read-only.
@@ -52,11 +48,6 @@ pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
     parse(&o.stdout)
 }
 
-/// Is the repository archived on GitHub?
-pub fn is_archived(repo: &str) -> Result<bool, String> {
-    lookup(repo).map(|i| i.archived)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,7 +57,10 @@ mod tests {
         let ok = |archived, d: Option<&str>| Ok(RepoInfo { archived, default_branch: d.map(String::from) });
         assert_eq!(parse(r#"{"isArchived":true,"defaultBranchRef":{"name":"main"}}"#), ok(true, Some("main")));
         assert_eq!(parse(r#"{"isArchived":false,"defaultBranchRef":null}"#), ok(false, None));
-        assert_eq!(parse(r#"{"isArchived":true}"#), ok(true, None)); // a missing field is a repository with no default
+        assert!(parse(r#"{"isArchived":true}"#).is_err(), "a missing defaultBranchRef is not the same as null");
+        assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{}}"#).is_err());
+        assert!(parse(r#"{"isArchived":true,"defaultBranchRef":{"name":5}}"#).is_err());
+        assert!(parse("[]").is_err());
         assert!(parse("").is_err());
         assert!(parse("{}").is_err());
         assert!(parse(r#"{"isArchived":"true","defaultBranchRef":null}"#).is_err());

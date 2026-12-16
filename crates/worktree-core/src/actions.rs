@@ -482,6 +482,11 @@ fn archived_backup_cleanup_with(
             args.push("--force"); // only because the edits are saved in a patch that was just re-verified
         }
         args.extend(["--", &w.path]);
+        // the last look for a running program comes immediately before the removal, not before the HEAD and diff reads that precede it
+        if let Err(m) = process_guard_with(&w.path, ack_no_process_check, true) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
         let cfg = match git::filter_config(repo) {
             Ok(c) => c,
             Err(e) => {
@@ -512,7 +517,20 @@ fn archived_backup_cleanup_with(
         Ok(d)
     };
     for (name, tip) in &plan.branches {
-        if github_default.as_deref() == Some(name.as_str()) {
+        // GitHub's default can change while the backup is made: asked again right before this deletion, and the repository must still be
+        // archived. Any failure or surprise keeps the branch.
+        let gh_now = match lookup(repo) {
+            Ok(i) if i.archived => i,
+            Ok(_) => {
+                notes.push(format!("kept {name}: GitHub no longer reports the repository as archived"));
+                continue;
+            }
+            Err(e) => {
+                notes.push(format!("kept {name}: could not re-check GitHub ({e})"));
+                continue;
+            }
+        };
+        if [gh_now.default_branch.as_deref(), github_default.as_deref()].contains(&Some(name.as_str())) {
             notes.push(format!("kept {name}: GitHub's default branch"));
             continue;
         }
@@ -1874,5 +1892,31 @@ mod archive_tests {
             }
         }
         assert_eq!(seen, 2, "a bundle and a patch were expected");
+    }
+
+    #[test]
+    fn a_github_default_that_changes_during_the_backup_is_still_protected() {
+        let fx = fixture("ghchange");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            // the first answer (the planning one) names main; every later one, asked right before a deletion, names local-only
+            let d = if calls.get() == 1 { "main" } else { "local-only" };
+            Ok(crate::archive::RepoInfo { archived: true, default_branch: Some(d.into()) })
+        });
+        assert!(fx.branch_exists("local-only"), "a branch GitHub made the default meanwhile was deleted: {}", res.message);
+        assert!(res.message.contains("GitHub's default branch"), "{}", res.message);
+    }
+
+    #[test]
+    fn a_repository_that_stops_being_archived_during_the_backup_keeps_its_branches() {
+        let fx = fixture("unarchived");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|_| {
+            calls.set(calls.get() + 1);
+            Ok(crate::archive::RepoInfo { archived: calls.get() == 1, default_branch: Some("main".into()) })
+        });
+        assert!(!res.ok && res.message.contains("no longer reports"), "{}", res.message);
+        assert!(fx.branch_exists("local-only"), "{}", res.message);
     }
 }

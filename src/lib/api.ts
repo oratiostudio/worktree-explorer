@@ -50,7 +50,7 @@ export const api = {
   deleteGoneBranch: (repo: string, name: string, acknowledged: boolean) =>
     inTauri ? invoke<ActionResult>("delete_gone_branch", { repo, name, acknowledged }) : refuseInBrowser(),
   checkArchived: (repo: string) =>
-    inTauri ? invoke<boolean>("check_archived", { repo }) : Promise.reject(new Error("Checking GitHub needs the desktop app (npm run tauri dev).")),
+    inTauri ? invoke<{ archived: boolean; defaultBranch: string | null }>("check_archived", { repo }) : Promise.reject(new Error("Checking GitHub needs the desktop app (npm run tauri dev).")),
   archivedCleanup: (repo: string, backupDir: string, acknowledged: boolean, ackNoProcessCheck = false) =>
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
