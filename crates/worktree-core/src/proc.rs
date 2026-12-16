@@ -85,7 +85,9 @@ fn under(cwd: &str, path: &str) -> bool {
 
 /// Is process detection possible on this system (needs `lsof`)?
 pub fn available() -> bool {
-    Command::new("lsof").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
+    let mut cmd = Command::new("lsof");
+    crate::git::hide_window(&mut cmd);
+    cmd.arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
 
 /// Processes whose cwd is inside any of `paths`. Excludes this app itself.
