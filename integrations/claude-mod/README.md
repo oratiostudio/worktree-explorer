@@ -9,7 +9,7 @@ through its MCP server, started read-only with your scan folder. By default noth
 ## Setup
 
 1. Load this mod: `claude --plugin-dir /absolute/path/to/worktree-explorer/integrations/claude-mod`.
-2. Get `worktree-explorer-cli`. Either type `/worktrees-install`, which downloads v0.2.0 from the project's GitHub release
+2. Get `worktree-explorer-cli`. Either type `/worktrees-install`, which downloads v0.3.0 from the project's GitHub release
    (macOS arm64/x86_64, Linux x86_64, Windows x86_64) after checking it against a SHA-256 pinned in the mod, and prints
    where it put it; or build it from source (`cargo build --release -p worktree-cli`) or take it from the Releases page and
    put it on your `PATH`.
