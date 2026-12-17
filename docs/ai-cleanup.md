@@ -18,7 +18,7 @@ Review the old worktrees and branches in my repo "<name>" using the worktree-exp
 3. Give me one table: item, verdict, why, and your recommendation (keep, commit first, or safe to remove).
    - Only recommend "safe to remove" for allOnDefault or superseded, and only if the reasons name a rule and the files list agrees.
    - Treat unknown, uniqueWork, partlyOnDefault and superseded-but-dirty as keep, and say what would have to happen first.
-   - If changes.namesWithheld is present, the worktree is outside the folders you were given: you have counts, not file names. Say so in the row.
+   - If outsideRoots is true, the worktree is outside the folders you were given: you have totals (changes.trackedTotal, changes.untrackedTotal), not file names. Say so in the row.
 4. Wait for me to approve specific rows. For approved rows, call remove_worktree or delete_branch one at a time, with a reason. If a tool refuses, tell me why
    and do not try another way around it.
 ```

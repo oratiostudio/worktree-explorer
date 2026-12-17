@@ -610,7 +610,15 @@ pub struct LocalChanges {
     pub ignored_count: usize,
     /// `tracked` and `untracked` together were cut at `MAX_FILES`.
     pub truncated: bool,
+    /// How many tracked files have changes, counted before any cut (so it can exceed `tracked.len()`).
+    pub tracked_total: usize,
+    /// How many untracked, not ignored files there are, counted before any cut.
+    pub untracked_total: usize,
 }
+
+/// How a reason starts when the worktree's uncommitted work could not be read. What follows it is git's own message, which can name files
+/// in the worktree folder; a front end that must not show such names can recognise the reason by this prefix.
+pub const CHANGES_UNREADABLE: &str = "could not read the worktree's changes";
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -845,7 +853,7 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
                     ev.changes = Some(l.changes);
                 }
                 Err(e) => {
-                    ev.reasons.push(format!("could not read the worktree's changes: {e}"));
+                    ev.reasons.push(format!("{CHANGES_UNREADABLE}: {e}"));
                     failed = true;
                 }
             },
@@ -1018,6 +1026,7 @@ fn local_changes(dir: &str, gitdir: &std::path::Path) -> Result<Local, String> {
         ch.untracked.push(String::from_utf8_lossy(&p).into_owned());
     }
     ch.truncated = total > MAX_FILES;
+    (ch.tracked_total, ch.untracked_total) = (tracked_total, untracked_total);
     ch.conflicted = conflicted;
     ch.ignored_count = ignored_count;
     if ch.truncated {

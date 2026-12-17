@@ -601,7 +601,8 @@ fn a_worktree_outside_the_roots_gets_a_verdict_and_counts_but_no_file_names() {
     let v = evidence(&t);
     assert_eq!(v["verdict"], "superseded-but-dirty", "{t}");
     let ch = &v["evidence"]["changes"];
-    assert_eq!((&ch["trackedCount"], &ch["untrackedCount"], &ch["ignoredCount"]), (&json!(1), &json!(2), &json!(1)), "{t}");
+    assert_eq!((&ch["trackedTotal"], &ch["untrackedTotal"], &ch["ignoredCount"]), (&json!(1), &json!(2), &json!(1)), "{t}");
+    assert_eq!(v["evidence"]["outsideRoots"], true, "{t}");
     assert!(ch.get("tracked").is_none() && ch.get("untracked").is_none(), "{t}");
     assert!(ch["namesWithheld"].as_str().is_some_and(|n| n.contains("outside the folders")), "{t}");
     for name in ["secret-plan", "second-untracked", "a.txt", ".env"] {
@@ -615,13 +616,14 @@ fn a_worktree_outside_the_roots_gets_a_verdict_and_counts_but_no_file_names() {
     let ch = &evidence(&t)["evidence"]["changes"];
     assert_eq!(ch["untracked"], json!(["second-untracked.txt", "secret-plan.txt"]), "{t}");
     assert_eq!(ch["tracked"][0]["path"], "a.txt", "{t}");
-    assert!(ch.get("namesWithheld").is_none() && ch.get("trackedCount").is_none(), "{t}");
+    assert!(ch.get("namesWithheld").is_none() && evidence(&t)["evidence"].get("outsideRoots").is_none(), "{t}");
+    assert_eq!((&ch["trackedTotal"], &ch["untrackedTotal"]), (&json!(1), &json!(2)), "{t}");
 
     // a clean worktree outside the roots is still plainly superseded, with zero counts
     let (_, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&clean)}));
     let v = evidence(&t);
     assert_eq!(v["verdict"], "superseded", "{t}");
-    assert_eq!((&v["evidence"]["changes"]["trackedCount"], &v["evidence"]["changes"]["untrackedCount"]), (&json!(0), &json!(0)), "{t}");
+    assert_eq!((&v["evidence"]["changes"]["trackedTotal"], &v["evidence"]["changes"]["untrackedTotal"]), (&json!(0), &json!(0)), "{t}");
     drop(c);
     assert_eq!(before, repo_state(&f.repo), "the repository changed");
     let _ = std::fs::remove_dir_all(&outside);

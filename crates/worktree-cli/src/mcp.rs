@@ -503,18 +503,23 @@ fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[(&str, &str)]) -> Result<
 }
 
 /// Why `withhold_file_names` removed the lists, as told to the caller.
-const NAMES_WITHHELD: &str = "this worktree's folder is outside the folders this server was started with, so its uncommitted files are counted, not named; the verdict and reasons were computed over all of them";
+const NAMES_WITHHELD: &str = "this worktree's folder is outside the folders this server was started with, so its uncommitted files are counted (trackedTotal, untrackedTotal), not named; the verdict and reasons were computed over all of them";
 
-/// In serialized worktree evidence, replace the lists of uncommitted files (`changes.tracked`, `changes.untracked`) by their lengths
-/// (`trackedCount`, `untrackedCount`) and say so in `changes.namesWithheld`. The verdict, the reasons, the other counts and the branch
-/// evidence (commits and committed files, which belong to the repository, not to the folder) stay. When core cut the lists itself
-/// (`changes.truncated`), the counts are of what it kept, a lower bound.
+/// In serialized worktree evidence, for a worktree outside the roots: remove the lists of uncommitted files (`changes.tracked`,
+/// `changes.untracked`; their totals stay), cut git's own message, which can name files in the folder, from a "could not read the changes"
+/// reason, and say so in `outsideRoots` (always) and `changes.namesWithheld`. The verdict, the other reasons and counts, and the branch
+/// evidence (commits and committed files, which belong to the repository, not to the folder) stay.
 fn withhold_file_names(evidence: &mut Value) {
-    let Some(changes) = evidence.get_mut("changes").and_then(Value::as_object_mut) else { return };
-    for (list, count) in [("tracked", "trackedCount"), ("untracked", "untrackedCount")] {
-        let n = changes.remove(list).as_ref().and_then(Value::as_array).map_or(0, Vec::len);
-        changes.insert(count.to_string(), json!(n));
+    let Some(obj) = evidence.as_object_mut() else { return };
+    obj.insert("outsideRoots".to_string(), json!(true));
+    for r in obj.get_mut("reasons").and_then(Value::as_array_mut).into_iter().flatten() {
+        if r.as_str().is_some_and(|t| t.starts_with(evidence::CHANGES_UNREADABLE)) {
+            *r = json!(format!("{} (git's message is withheld: the folder is outside the folders this server was started with)", evidence::CHANGES_UNREADABLE));
+        }
     }
+    let Some(changes) = obj.get_mut("changes").and_then(Value::as_object_mut) else { return };
+    changes.remove("tracked");
+    changes.remove("untracked");
     changes.insert("namesWithheld".to_string(), json!(NAMES_WITHHELD));
 }
 
@@ -557,7 +562,7 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
         read("branch_evidence", "Read-only evidence for whether the work on one local branch is already on the repo's default branch (compared with origin/<default> when that exists, else the local default). It checks ancestry, patch-equivalent commits (git cherry) and whether each file the branch changed is identical on the default branch today, and lists the unique commits and changed files. The result starts with `verdict` and `reasons`. Verdicts: allOnDefault (a rule named in reasons proved that everything on the branch is on the default branch), partlyOnDefault (some of it is, some is not), uniqueWork (none of the unique work is there), unknown (could not be decided; treat it as keep). Fails closed: any git failure, a missing branch or default branch, or a partial clone gives unknown, and nothing ever guesses toward allOnDefault. Uses local git data only: no network call and no GitHub lookup, so a merge GitHub knows about but git cannot prove is not seen. This is advice, not permission: delete_branch re-checks provability itself and may still refuse, and unknown means keep. An invalid branch name is refused; a branch that does not exist gives unknown.",
              json!({"repo": repo_prop(), "branch": {"type": "string", "description": "Local branch name, e.g. feature/login (not a remote branch)"}}),
              vec!["repo", "branch"]),
-        read("worktree_evidence", "Read-only evidence for whether one worktree can be discarded without losing work: its branch (or detached HEAD commit) judged as in branch_evidence, plus its uncommitted work (changed, staged, untracked and conflicted files, an operation in progress) read with git status with filters and fsmonitor off; ignored files are counted, never listed. The result starts with `verdict` and `reasons`. Verdicts: superseded (clean, and every commit is on the default branch), superseded-but-dirty (every commit is on the default branch but uncommitted changes remain, are not compared with it, and would be lost; a dirty worktree is never plain superseded), partly-on-default (clean; some commits are on the default branch, some are not), unique-work (commits or uncommitted changes found nowhere else), unknown (could not be decided; always for the main checkout, a locked, missing or prunable worktree, or when anything fails; treat it as keep). Fails closed and never guesses toward superseded. The path must be a worktree git lists for this repo and must not be a symlink or junction; anything else is refused. For a worktree whose folder is outside the folders this server was started with, the uncommitted files are counted (changes.trackedCount, changes.untrackedCount) but not named, and changes.namesWithheld says so; the verdict and reasons are unaffected. Uses local git data only: no network call. This is advice, not permission: remove_worktree re-checks everything itself (live processes included) and may still refuse, and unknown means keep.",
+        read("worktree_evidence", "Read-only evidence for whether one worktree can be discarded without losing work: its branch (or detached HEAD commit) judged as in branch_evidence, plus its uncommitted work (changed, staged, untracked and conflicted files, an operation in progress) read with git status with filters and fsmonitor off; ignored files are counted, never listed. The result starts with `verdict` and `reasons`. Verdicts: superseded (clean, and every commit is on the default branch), superseded-but-dirty (every commit is on the default branch but uncommitted changes remain, are not compared with it, and would be lost; a dirty worktree is never plain superseded), partly-on-default (clean; some commits are on the default branch, some are not), unique-work (commits or uncommitted changes found nowhere else), unknown (could not be decided; always for the main checkout, a locked, missing or prunable worktree, or when anything fails; treat it as keep). Fails closed and never guesses toward superseded. The path must be a worktree git lists for this repo and must not be a symlink or junction; anything else is refused. For a worktree whose folder is outside the folders this server was started with, outsideRoots is true and the uncommitted files are counted (changes.trackedTotal, changes.untrackedTotal) but not named, nor is git's message when they cannot be read; committed files still are. The verdict is unaffected. Uses local git data only: no network call. This is advice, not permission: remove_worktree re-checks everything itself (live processes included) and may still refuse, and unknown means keep.",
              json!({"repo": repo_prop(), "path": {"type": "string", "description": "Worktree path from repo_snapshot"}}),
              vec!["repo", "path"]),
     ];
@@ -576,7 +581,7 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evidence_text, resolve_roots, MAX_RESULT_BYTES};
+    use super::{evidence_text, resolve_roots, withhold_file_names, MAX_RESULT_BYTES};
     use serde_json::{json, Value};
     use std::ffi::OsString;
 
@@ -626,5 +631,28 @@ mod tests {
         assert_eq!(resolve_roots(&[], Some(OsString::from("/b"))), ["/b"]);
         assert_eq!(resolve_roots(&[], Some(OsString::from(""))), [crate::default_root()]);
         assert_eq!(resolve_roots(&[], None), [crate::default_root()]);
+    }
+
+    #[test]
+    fn withholding_removes_the_lists_and_gits_message_and_keeps_everything_else() {
+        let unreadable = format!("{}: git status reported a problem: warning: could not open directory 'secret-plan/': Permission denied", worktree_core::evidence::CHANGES_UNREADABLE);
+        let mut v = json!({
+            "verdict": "unknown", "reasons": ["main checkout", unreadable], "branchEvidence": {"files": [{"path": "committed.txt"}]},
+            "changes": {"tracked": [{"path": "a.txt", "status": " M"}], "untracked": ["secret-plan.txt"], "trackedTotal": 2500, "untrackedTotal": 300, "truncated": true, "ignoredCount": 1, "conflicted": 0},
+        });
+        withhold_file_names(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("secret-plan") && !text.contains("a.txt"), "{text}");
+        assert_eq!(v["outsideRoots"], true);
+        assert_eq!(v["reasons"][0], "main checkout");
+        assert!(v["reasons"][1].as_str().unwrap().starts_with(worktree_core::evidence::CHANGES_UNREADABLE), "{text}");
+        assert_eq!((&v["changes"]["trackedTotal"], &v["changes"]["untrackedTotal"]), (&json!(2500), &json!(300)), "totals are the real ones, not the cut lists' lengths");
+        assert!(v["changes"]["namesWithheld"].is_string() && v["changes"].get("tracked").is_none() && v["changes"].get("untracked").is_none());
+        assert_eq!(v["branchEvidence"]["files"][0]["path"], "committed.txt", "committed files are the repository's");
+        // nothing to list: still flagged
+        let mut v = json!({"verdict": "unknown", "reasons": [], "changes": null});
+        withhold_file_names(&mut v);
+        assert_eq!(v["outsideRoots"], true);
+        assert!(v["changes"].is_null());
     }
 }
