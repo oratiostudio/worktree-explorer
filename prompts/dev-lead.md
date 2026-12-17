@@ -13,7 +13,7 @@ If your tool cannot start sub-agents, do the units yourself, one at a time, and 
 ## 1. Ground Rules
 
 1. **Read before acting.** Read this prompt, the repository's contributor and agent instructions (`README`, `CONTRIBUTING`, `AGENTS.md`, `CLAUDE.md` or similar), the relevant spec, and the code around each item. Never work from memory or guesswork.
-2. **Code goes on a branch and ships as a pull request.** Branch names: `queue/<short-item-name>`. **(edit)**
+2. **Code goes on a branch and ships as a pull request.** Branch names: `queue/<short-item-name>`.
 3. **One fact, one place.** Formats and protocols are documented once, in the developer docs next to the code. Link, do not copy.
 4. **Respect recorded decisions.** If the work conflicts with a documented decision, design record or repository rule, stop and ask (Section 8). Do not quietly work around it.
 5. **Never push to the default branch, force-push, rewrite published history, move or delete tags, or skip hooks and checks.** Never commit secrets, `.env` files, credentials or personal data. Use clearly fake placeholders.
