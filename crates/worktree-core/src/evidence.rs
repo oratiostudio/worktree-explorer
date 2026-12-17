@@ -129,6 +129,7 @@ struct Facts {
 
 struct Out {
     ok: bool,
+    code: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
 }
@@ -141,7 +142,22 @@ fn git_out(repo: &str, args: &[&str]) -> Result<Out, String> {
     let mut c = git::command(repo, true);
     c.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(args);
     let o = git::exec_raw_limited(c, GIT_TIMEOUT, OUTPUT_LIMIT.with(|l| l.get())).map_err(|e| format!("git {} failed: {e}", args.first().copied().unwrap_or("")))?;
-    Ok(Out { ok: o.ok, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
+    Ok(Out { ok: o.ok, code: o.code, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
+}
+
+/// Whether the repository has a promisor remote. `git config --get-regexp` exits 1 when nothing matches; any other failure (exit 2 or
+/// more for a config file it cannot parse, a signal) is an error, so the partial-clone guard fails closed.
+fn has_promisor(repo: &str) -> Result<bool, String> {
+    let o = git_out(repo, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
+    promisor_answer(&o)
+}
+
+fn promisor_answer(o: &Out) -> Result<bool, String> {
+    match (o.ok, o.code) {
+        (true, _) => Ok(true),
+        (false, Some(1)) if o.stdout.is_empty() && o.stderr.is_empty() => Ok(false),
+        _ => Err(format!("could not tell whether this is a partial clone: git config failed: {}", o.stderr)),
+    }
 }
 
 fn git_ok(repo: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -296,26 +312,43 @@ fn gather(repo: &str, branch: &str) -> Result<(BranchEvidence, Facts), String> {
             return Ok((ev, f));
         }
     }
-    if let Err(e) = fill(repo, &full, &mut ev, &mut f) {
+    let res = exact_ref(repo, &full)
+        .and_then(|t| t.ok_or_else(|| format!("no local branch named {branch:?}")))
+        .and_then(|tip| fill(repo, &tip, &mut ev, &mut f));
+    if let Err(e) = res {
         ev.reasons.push(e);
         f.failed = true;
     }
     Ok((ev, f))
 }
 
-fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result<(), String> {
+/// `gather` for a commit instead of a branch (a worktree with a detached HEAD). `label` is what `BranchEvidence::branch` shows.
+fn gather_commit(repo: &str, oid: &str, label: &str) -> (BranchEvidence, Facts) {
+    let mut ev = BranchEvidence::empty(label);
+    let mut f = Facts::default();
+    let res = if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        fill(repo, oid, &mut ev, &mut f)
+    } else {
+        Err(format!("{oid:?} is not a full commit id"))
+    };
+    if let Err(e) = res {
+        ev.reasons.push(e);
+        f.failed = true;
+    }
+    (ev, f)
+}
+
+fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result<(), String> {
     // This comes before any object lookup (`cat-file -t` on a missing commit would already lazy-fetch on a git without GIT_NO_LAZY_FETCH).
     // A partial clone can fetch a missing object from its promisor remote through a transport the repository chooses. GIT_NO_LAZY_FETCH
     // stops that only on git 2.44 and later, so on any version a repository that has a promisor remote is simply not inspected.
-    let promisor = git_out(repo, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
-    if promisor.ok || !promisor.stdout.is_empty() {
+    if has_promisor(repo)? {
         return Err("this is a partial clone (it has a promisor remote), so a missing object could trigger a fetch; no evidence is given".into());
     }
-    let tip = exact_ref(repo, full)?.ok_or_else(|| format!("no local branch named {:?}", ev.branch))?;
-    if !is_commit(repo, &tip)? {
+    if !is_commit(repo, tip)? {
         return Err(format!("the branch tip {tip} is not a commit"));
     }
-    ev.tip = tip.clone();
+    ev.tip = tip.to_string();
 
     let default = git::default_branch_name(repo)?;
     ev.default_branch = default.clone();
@@ -348,7 +381,7 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
     f.empty_commits = f.unique.saturating_sub(f.merges).saturating_sub(touching);
 
     // merge-base exits 1 with no output when the histories share nothing
-    let mb = git_out(repo, &["merge-base", "--all", &tip, &def])?;
+    let mb = git_out(repo, &["merge-base", "--all", tip, &def])?;
     let bases: Vec<String> = if mb.ok {
         String::from_utf8_lossy(&mb.stdout).split_whitespace().map(str::to_string).collect()
     } else if mb.stdout.is_empty() && mb.stderr.is_empty() {
@@ -362,7 +395,7 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
     // `git cherry` lists non-merge commits only: `-` has a patch-equivalent upstream, `+` does not
     let mut applied: HashMap<String, bool> = HashMap::new();
     if f.unique > 0 {
-        for line in String::from_utf8_lossy(&git_ok(repo, &["cherry", &def, &tip])?).lines().filter(|l| !l.trim().is_empty()) {
+        for line in String::from_utf8_lossy(&git_ok(repo, &["cherry", &def, tip])?).lines().filter(|l| !l.trim().is_empty()) {
             let (mark, sha) = line.split_once(' ').ok_or_else(|| format!("unexpected output from git cherry: {line:?}"))?;
             let is_applied = match mark {
                 "-" => true,
@@ -395,12 +428,12 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
     }
 
     match bases.first() {
-        Some(base) => files(repo, base, &tip, &def, ev, f)?,
+        Some(base) => files(repo, base, tip, &def, ev, f)?,
         None => ev.reasons.push(format!("the branch shares no history with {compared_with}; changed files cannot be listed")),
     }
     // with a criss-cross history, look for submodule changes against every merge-base, not only the one the files are listed against
     for base in bases.iter().skip(1) {
-        let raw = git_ok(repo, &["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", base, &tip])?;
+        let raw = git_ok(repo, &["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", base, tip])?;
         f.gitlinks |= nul_fields(&raw).iter().any(|m| is_gitlink_meta(m));
     }
     Ok(())
@@ -546,10 +579,534 @@ fn decide(ev: &mut BranchEvidence, f: &Facts, pr_proved: bool) {
     }
 }
 
+// ============================================================ worktrees ====
+//
+// "Is this worktree safe to discard, or does it hold work that exists nowhere else?" The worktree must be one git lists for the
+// repository; its folder must be that worktree of that repository (not a symlink or junction, not another repository's checkout, not a
+// folder whose `.git` points elsewhere); its committed work is judged by the branch rules above, and its uncommitted work is read with
+// `git status` run read-only with every configured filter and fsmonitor switched off. Uncommitted work is never compared with the default
+// branch, so a dirty worktree is never "superseded".
+
+/// A tracked file with a change in the worktree or the index.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    /// Path relative to the worktree root (lossy UTF-8, for display only).
+    pub path: String,
+    /// Two-letter porcelain status (index, worktree), e.g. `" M"`, `"A "`, `" D"`, `"UU"`.
+    pub status: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalChanges {
+    /// Tracked files with staged or unstaged changes, conflicted files included, sorted by path.
+    pub tracked: Vec<ChangedFile>,
+    /// Untracked, not ignored files (each file, not just its directory), sorted by path (lossy UTF-8, for display only).
+    pub untracked: Vec<String>,
+    /// Files with an unresolved merge conflict.
+    pub conflicted: usize,
+    /// Ignored files and directories; counted, never listed.
+    pub ignored_count: usize,
+    /// `tracked` and `untracked` together were cut at `MAX_FILES`.
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeVerdict {
+    /// Clean, and every commit is on the default branch. Ignored files are not considered (only counted, with a reason), as git itself
+    /// treats them as disposable; check `LocalChanges::ignored_count`.
+    Superseded,
+    /// Every commit is on the default branch, but uncommitted changes remain (not compared with the default branch).
+    SupersededButDirty,
+    /// Clean; some of the commits are on the default branch, some are not.
+    PartlyOnDefault,
+    /// Holds commits, or uncommitted changes, found nowhere else.
+    UniqueWork,
+    /// Could not be decided; `reasons` says why.
+    Unknown,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeEvidence {
+    /// The worktree path as git records it.
+    pub path: String,
+    pub is_main: bool,
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// Full commit id of HEAD as git records it (all zeros for an unborn branch).
+    pub head: String,
+    /// The lock reason (`"locked"` when none was given).
+    pub locked: Option<String>,
+    /// Why git considers the worktree prunable.
+    pub prunable: Option<String>,
+    /// The folder does not exist.
+    pub missing: bool,
+    /// Evidence for the branch, or for the HEAD commit when detached.
+    pub branch_evidence: Option<BranchEvidence>,
+    /// `None` when the folder is missing, unreadable or not the worktree it should be.
+    pub changes: Option<LocalChanges>,
+    pub verdict: WorktreeVerdict,
+    pub reasons: Vec<String>,
+}
+
+/// Evidence for whether the worktree at `path` can be discarded without losing work. Read-only; no network call.
+///
+/// Returns `Err` when `path` is not one of the repository's registered worktrees (compared as canonical paths, ignoring letter case on
+/// Windows and macOS), when it is a symlink or junction, or when `repo` cannot be read. Everything else is `Ok`, with
+/// `WorktreeVerdict::Unknown` and the cause in `reasons` whenever anything could not be established.
+pub fn worktree_evidence(repo: &str, path: &str) -> Result<WorktreeEvidence, String> {
+    worktree_evidence_by(repo, path, &|b| branch_evidence(repo, b))
+}
+
+/// `worktree_evidence`, with the branch evidence from `branch_evidence_with_pr` (asks GitHub through `gh`). A detached HEAD has no branch to
+/// look up, so it gets git evidence only.
+#[cfg(feature = "pr-merge-check")]
+pub fn worktree_evidence_with_pr(repo: &str, path: &str) -> Result<WorktreeEvidence, String> {
+    worktree_evidence_with_lookup(repo, path, &crate::prmerge::lookup_gh)
+}
+
+/// The lookup is a parameter only so tests can stand in for GitHub. It is private, so no caller can supply its own evidence.
+#[cfg(feature = "pr-merge-check")]
+fn worktree_evidence_with_lookup(repo: &str, path: &str, lookup: &crate::prmerge::Lookup<'_>) -> Result<WorktreeEvidence, String> {
+    worktree_evidence_by(repo, path, &|b| branch_evidence_with_lookup(repo, b, lookup))
+}
+
+/// One entry of `git worktree list --porcelain -z`.
+struct WtEntry {
+    path: std::path::PathBuf,
+    head: String,
+    branch: Option<String>,
+    detached: bool,
+    bare: bool,
+    locked: Option<String>,
+    prunable: Option<String>,
+}
+
+/// A path from git's output, byte for byte where the platform allows it (never through a lossy string).
+fn path_from_bytes(b: &[u8]) -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(b).map(std::path::PathBuf::from).map_err(|_| "git reported a worktree path that is not valid UTF-8".to_string())
+    }
+}
+
+fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WtEntry>, String> {
+    let mut v: Vec<WtEntry> = Vec::new();
+    let mut cur: Option<WtEntry> = None;
+    // records are NUL-terminated lines; an empty one ends a worktree
+    for field in out.split(|b| *b == 0) {
+        if field.is_empty() {
+            if let Some(w) = cur.take() {
+                v.push(w);
+            }
+            continue;
+        }
+        if let Some(p) = field.strip_prefix(b"worktree ") {
+            if let Some(w) = cur.take() {
+                v.push(w);
+            }
+            cur = Some(WtEntry { path: path_from_bytes(p)?, head: String::new(), branch: None, detached: false, bare: false, locked: None, prunable: None });
+            continue;
+        }
+        let w = cur.as_mut().ok_or("unexpected output from git worktree list")?;
+        let text = String::from_utf8_lossy(field);
+        if let Some(h) = text.strip_prefix("HEAD ") {
+            w.head = h.to_string();
+        } else if let Some(b) = field.strip_prefix(b"branch ") {
+            // a branch name is only ever used as a ref name, so it must be exact
+            let b = std::str::from_utf8(b).map_err(|_| "git reported a branch name that is not valid UTF-8")?;
+            w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+        } else if text == "detached" {
+            w.detached = true;
+        } else if text == "bare" {
+            w.bare = true;
+        } else if text == "locked" {
+            w.locked = Some("locked".into());
+        } else if let Some(r) = text.strip_prefix("locked ") {
+            w.locked = Some(r.to_string());
+        } else if text == "prunable" {
+            w.prunable = Some("prunable".into());
+        } else if let Some(r) = text.strip_prefix("prunable ") {
+            w.prunable = Some(r.to_string());
+        }
+    }
+    if let Some(w) = cur.take() {
+        v.push(w);
+    }
+    Ok(v)
+}
+
+/// A comparable form of a path: canonical when it exists (symlinks resolved, `\\?\` and separators normalised on Windows), lexical
+/// otherwise; letter case folded on Windows and macOS, whose file systems ignore it by default. On other systems the bytes are compared.
+fn path_key(p: &std::path::Path) -> std::ffi::OsString {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    if cfg!(any(windows, target_os = "macos")) {
+        let s = c.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+        let s = s.trim_end_matches('/');
+        std::ffi::OsString::from(s.to_lowercase())
+    } else {
+        c.into_os_string()
+    }
+}
+
+/// The path itself (not its target) is a symlink, a junction or another reparse point.
+fn is_link(p: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    m.file_type().is_symlink() || reparse
+}
+
+/// Timeouts: every git subprocess is bounded by GIT_TIMEOUT and the output limit. The few direct file-system probes made here
+/// (lstat, canonicalize, exists, reading a gitdir file) are plain std::fs calls with no timeout of their own; on a stalled network
+/// share they block for as long as the operating system lets them.
+fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Result<BranchEvidence, String>) -> Result<WorktreeEvidence, String> {
+    if path.is_empty() {
+        return Err("worktree path is empty".into());
+    }
+    // `lstat("link/")` follows the link, so the check must see the name without trailing separators
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let given = std::path::Path::new(if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed });
+    if is_link(given) {
+        return Err(format!("refusing {path:?}: it is a symlink or junction, not a worktree folder"));
+    }
+    let out = git_ok(repo, &["worktree", "list", "--porcelain", "-z"]).map_err(|e| format!("could not list the worktrees of {repo:?}: {e}"))?;
+    let entries = parse_worktrees_z(&out)?;
+    let want = path_key(given);
+    let matches: Vec<usize> = entries.iter().enumerate().filter(|(_, w)| path_key(&w.path) == want).map(|(i, _)| i).collect();
+    let idx = match matches[..] {
+        [i] => i,
+        [] => return Err(format!("{path:?} is not a registered worktree of this repository")),
+        // two worktrees that differ only in letter case, on a case-sensitive volume: refuse rather than pick one
+        _ => return Err(format!("{path:?} matches more than one registered worktree")),
+    };
+    let w = &entries[idx];
+    if w.bare {
+        return Err(format!("{path:?} is the bare repository itself, not a worktree"));
+    }
+    if is_link(&w.path) {
+        return Err(format!("refusing {path:?}: the registered worktree folder is a symlink or junction"));
+    }
+    let common = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not read {repo:?}: {e}"))?;
+
+    let mut ev = WorktreeEvidence {
+        path: w.path.to_string_lossy().into_owned(),
+        is_main: idx == 0,
+        branch: w.branch.clone(),
+        detached: w.detached,
+        head: w.head.clone(),
+        locked: w.locked.clone(),
+        prunable: w.prunable.clone(),
+        // only a confirmed "not found" is missing; a folder that cannot be inspected fails later and gives Unknown for that reason
+        missing: matches!(std::fs::symlink_metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        branch_evidence: None,
+        changes: None,
+        verdict: WorktreeVerdict::Unknown,
+        reasons: Vec::new(),
+    };
+    let mut failed = false;
+    let mut in_progress = false;
+
+    // committed work: the branch, or the HEAD commit when detached
+    match (&w.branch, w.detached) {
+        (Some(b), false) => match branch_ev(b) {
+            Ok(be) => ev.branch_evidence = Some(be),
+            Err(e) => {
+                ev.reasons.push(format!("branch evidence: {e}"));
+                failed = true;
+            }
+        },
+        (None, true) => {
+            let (mut be, f) = gather_commit(repo, &w.head, "HEAD");
+            decide(&mut be, &f, false);
+            ev.branch_evidence = Some(be);
+        }
+        _ => {
+            ev.reasons.push("git reports neither a branch nor a detached HEAD for this worktree".into());
+            failed = true;
+        }
+    }
+
+    // uncommitted work, only from a folder proven to be this worktree of this repository
+    if ev.missing {
+        ev.reasons.push("the worktree folder is missing; its uncommitted work cannot be checked".into());
+    } else if let Some(p) = &w.prunable {
+        ev.reasons.push(format!("git considers the worktree prunable ({p}); its folder is not inspected"));
+    } else {
+        match verify_folder(&w.path, &common, idx == 0) {
+            Ok((dir, gitdir)) => match local_changes(&dir, &gitdir) {
+                Ok(l) => {
+                    failed |= !l.blockers.is_empty();
+                    in_progress = !l.in_progress.is_empty();
+                    ev.reasons.extend(l.blockers);
+                    ev.reasons.extend(l.in_progress);
+                    ev.reasons.extend(l.notes);
+                    ev.changes = Some(l.changes);
+                }
+                Err(e) => {
+                    ev.reasons.push(format!("could not read the worktree's changes: {e}"));
+                    failed = true;
+                }
+            },
+            Err(e) => {
+                ev.reasons.push(e);
+                failed = true;
+            }
+        }
+    }
+
+    decide_worktree(&mut ev, failed, in_progress);
+    Ok(ev)
+}
+
+/// The folder must be the top of a worktree whose common git directory is the repository's: a `.git` file pointing at another repository,
+/// a `core.worktree` pointing elsewhere, or a folder that is not a worktree at all (git would find a parent repository) all fail here.
+fn verify_folder(dir: &std::path::Path, common: &str, is_main: bool) -> Result<(String, std::path::PathBuf), String> {
+    let d = dir.to_str().ok_or("the worktree path is not valid UTF-8; it is not inspected")?;
+    let o = git_out(d, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"])?;
+    if !o.ok {
+        return Err(format!("the worktree folder could not be read as a git worktree: {}", o.stderr));
+    }
+    let lines: Vec<&[u8]> = o.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
+    let [top, wt_common, gitdir] = lines[..] else {
+        return Err("unexpected output from git rev-parse".into());
+    };
+    let top = path_from_bytes(top)?;
+    if path_key(&top) != path_key(dir) {
+        return Err(format!("the folder is not the top of this worktree (git finds the worktree at {:?}); it is not inspected", top.to_string_lossy()));
+    }
+    if path_key(&path_from_bytes(wt_common)?) != path_key(std::path::Path::new(common)) {
+        return Err("the folder holds a checkout of another repository; it is not inspected".into());
+    }
+    // and it must be this worktree, not another worktree of the same repository whose `.git` was copied or swapped in: the main checkout
+    // uses the common directory itself; a linked worktree uses `<common>/worktrees/<id>`, whose `gitdir` file names this folder's `.git`
+    let gitdir = path_from_bytes(gitdir)?;
+    let common_key = path_key(std::path::Path::new(common));
+    let own = if is_main {
+        path_key(&gitdir) == common_key
+    } else {
+        let back = std::fs::read(gitdir.join("gitdir")).ok().map(|b| b.strip_suffix(b"\n").map(<[u8]>::to_vec).unwrap_or(b));
+        let back = back.map(|b| b.strip_suffix(b"\r").map(<[u8]>::to_vec).unwrap_or(b));
+        gitdir.parent().and_then(|p| p.parent()).is_some_and(|c| path_key(c) == common_key)
+            && gitdir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "worktrees")
+            // `worktree.useRelativePaths` stores it relative to the administrative directory
+            && back.and_then(|b| path_from_bytes(&b).ok()).is_some_and(|b| path_key(&gitdir.join(b)) == path_key(&dir.join(".git")))
+    };
+    if !own {
+        return Err("the folder's git directory belongs to another worktree of this repository; it is not inspected".into());
+    }
+    Ok((d.to_string(), gitdir))
+}
+
+/// `git status` of a worktree: read-only (no optional locks, so the index is never refreshed), with every configured clean/smudge/process
+/// filter and fsmonitor switched off, so no program the repository configures runs. Submodule contents are not opened (git would run
+/// status inside each one under its own, unchecked configuration); a worktree that has submodules gets a note, which makes it Unknown.
+fn local_changes(dir: &str, gitdir: &std::path::Path) -> Result<Local, String> {
+    let mut l = Local { changes: LocalChanges::default(), blockers: Vec::new(), in_progress: Vec::new(), notes: Vec::new() };
+    // as in `fill`: GIT_NO_LAZY_FETCH needs git 2.44, so a partial clone is not inspected at all
+    if has_promisor(dir)? {
+        return Err("this is a partial clone (it has a promisor remote), so git status could trigger a fetch".into());
+    }
+    // "<tag> <mode> <oid> <stage>\t<path>": a lowercase tag is assume-unchanged, `S` skip-worktree; git status does not look at those
+    // files, so edits to them would go unseen. Mode 160000 is a submodule, whose contents status is not allowed to open (see above).
+    let (mut hidden, mut gitlinks) = (0usize, false);
+    for rec in nul_fields(&git_ok(dir, &["ls-files", "-v", "-s", "-z"])?) {
+        let tag = rec.first().copied().unwrap_or(b'?');
+        hidden += usize::from(tag.is_ascii_lowercase() || tag == b'S');
+        gitlinks |= rec.get(2..8) == Some(b"160000".as_slice());
+    }
+    if gitlinks {
+        l.blockers.push("the worktree has submodules; uncommitted work inside them is not inspected".into());
+    }
+    if hidden > 0 {
+        l.blockers.push(format!("{hidden} file(s) are marked assume-unchanged or skip-worktree, so git status cannot see edits to them"));
+    }
+    // state that lives only in this worktree's git directory and is deleted with it
+    for (f, what) in [("rebase-merge", "a rebase"), ("rebase-apply", "a rebase or git am"), ("BISECT_LOG", "a bisect"), ("sequencer", "a cherry-pick or revert sequence")] {
+        if gitdir.join(f).exists() {
+            l.blockers.push(format!("{what} is in progress in this worktree"));
+        }
+    }
+    for (f, what) in [("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"), ("REVERT_HEAD", "a revert")] {
+        if gitdir.join(f).exists() {
+            l.in_progress.push(format!("{what} is in progress in this worktree"));
+        }
+    }
+    let refs = git_ok(dir, &["for-each-ref", "--count=1", "--format=%(refname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/"])?;
+    if !refs.iter().all(u8::is_ascii_whitespace) {
+        l.blockers.push("the worktree has refs of its own (refs/worktree, refs/bisect or refs/rewritten) that would be deleted with it".into());
+    }
+    let cfg = git::filter_config(dir)?;
+    let mut c = git::command(dir, true);
+    git::apply_config(&mut c, &cfg);
+    c.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=dirty",
+    ]);
+    let o = git::exec_raw_limited(c, GIT_TIMEOUT, OUTPUT_LIMIT.with(|l| l.get())).map_err(|e| format!("git status failed: {e}"))?;
+    if !o.ok {
+        return Err(format!("git status failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    // git status exits 0 when it could not open a directory or read an ignore file, and simply leaves those files out: a warning means the
+    // listing may be incomplete, so it must never end in a "clean" or "superseded" verdict
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    if let Some(l) = stderr.lines().find(|l| ["warning:", "error:", "fatal:"].iter().any(|p| l.trim_start().starts_with(p))) {
+        return Err(format!("git status reported a problem, so its file list may be incomplete: {}", l.trim()));
+    }
+    let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
+    let mut conflicted = 0usize;
+    let mut ignored_count = 0usize;
+    let fields = nul_fields(&o.stdout);
+    let mut i = 0;
+    while i < fields.len() {
+        let rec = fields[i];
+        i += 1;
+        // "1 XY sub mH mI mW hH hI path", "2 XY sub mH mI mW hH hI Xscore path\0orig", "u XY sub m1 m2 m3 mW h1 h2 h3 path", "? path", "! path"
+        let (n, kind) = match rec.first() {
+            Some(b'1') => (9, 1),
+            Some(b'2') => (10, 2),
+            Some(b'u') => (11, 3),
+            Some(b'?') => (2, 4),
+            Some(b'!') => (2, 5),
+            Some(b'#') => continue,
+            _ => return Err("unexpected output from git status".into()),
+        };
+        let parts: Vec<&[u8]> = rec.splitn(n, |b| *b == b' ').collect();
+        if parts.len() != n {
+            return Err("unexpected output from git status".into());
+        }
+        let p = parts[n - 1];
+        match kind {
+            4 => untracked.push(p.to_vec()),
+            5 => ignored_count += 1,
+            _ => {
+                let xy: String = String::from_utf8_lossy(parts[1]).chars().map(|c| if c == '.' { ' ' } else { c }).collect();
+                if xy.chars().count() != 2 {
+                    return Err("unexpected output from git status".into());
+                }
+                if kind == 2 {
+                    i += 1; // the original path of a rename or copy
+                }
+                if kind == 3 {
+                    conflicted += 1;
+                }
+                tracked.push((p.to_vec(), xy));
+            }
+        }
+    }
+    tracked.sort();
+    untracked.sort();
+    let mut ch = l.changes;
+    let total = tracked.len() + untracked.len();
+    let (tracked_total, untracked_total) = (tracked.len(), untracked.len());
+    for (p, s) in tracked {
+        if ch.tracked.len() + ch.untracked.len() >= MAX_FILES {
+            break;
+        }
+        ch.tracked.push(ChangedFile { path: String::from_utf8_lossy(&p).into_owned(), status: s });
+    }
+    for p in untracked {
+        if ch.tracked.len() + ch.untracked.len() >= MAX_FILES {
+            break;
+        }
+        ch.untracked.push(String::from_utf8_lossy(&p).into_owned());
+    }
+    ch.truncated = total > MAX_FILES;
+    ch.conflicted = conflicted;
+    ch.ignored_count = ignored_count;
+    if ch.truncated {
+        l.notes.push(format!("{tracked_total} tracked change(s) and {untracked_total} untracked file(s); only the first {MAX_FILES} are listed"));
+    }
+    l.changes = ch;
+    Ok(l)
+}
+
+/// What `local_changes` found: the changes, causes that make the verdict Unknown, an operation in progress (uncommitted work), notes.
+struct Local {
+    changes: LocalChanges,
+    blockers: Vec<String>,
+    in_progress: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool, in_progress: bool) {
+    let mut unknown = failed;
+    if ev.is_main {
+        ev.reasons.push("main checkout".into());
+        unknown = true;
+    }
+    if let Some(l) = &ev.locked {
+        ev.reasons.push(format!("the worktree is locked ({l}); someone marked it to be kept"));
+        unknown = true;
+    }
+    if ev.prunable.is_some() || ev.missing || ev.changes.is_none() {
+        unknown = true;
+    }
+    let bv = ev.branch_evidence.as_ref().map(|b| b.verdict);
+    let what = if ev.detached { "the detached HEAD commit" } else { "the branch" };
+    if bv.is_none() || bv == Some(Verdict::Unknown) {
+        ev.reasons.push(format!("could not tell whether {what} is on the default branch"));
+        unknown = true;
+    }
+    if let Some(c) = &ev.changes {
+        if c.ignored_count > 0 {
+            ev.reasons.push(format!("{} ignored file(s) or folder(s) would be deleted with the worktree (counted, not listed)", c.ignored_count));
+        }
+    }
+    if unknown {
+        ev.verdict = WorktreeVerdict::Unknown;
+        return;
+    }
+    let c = ev.changes.as_ref().expect("checked above");
+    let dirty = !c.tracked.is_empty() || !c.untracked.is_empty() || c.conflicted > 0 || in_progress;
+    if dirty {
+        ev.reasons.push(format!("uncommitted work: changed or untracked files, {} conflict(s), or an operation in progress", c.conflicted));
+    }
+    ev.verdict = match (bv, dirty) {
+        (Some(Verdict::AllOnDefault), false) => WorktreeVerdict::Superseded,
+        (Some(Verdict::AllOnDefault), true) => {
+            ev.reasons.push(format!("every commit of {what} is on the default branch, but the uncommitted edits are not compared with it and would be lost"));
+            WorktreeVerdict::SupersededButDirty
+        }
+        (Some(Verdict::PartlyOnDefault), false) => WorktreeVerdict::PartlyOnDefault,
+        _ => WorktreeVerdict::UniqueWork,
+    };
+}
+
 #[cfg(test)]
 mod limit_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_failed_promisor_probe_is_an_error_not_no_promisor() {
+        let out = |ok, code, stdout: &[u8], stderr: &str| Out { ok, code, stdout: stdout.to_vec(), stderr: stderr.into() };
+        assert_eq!(promisor_answer(&out(true, Some(0), b"remote.origin.promisor true\n", "")), Ok(true));
+        assert_eq!(promisor_answer(&out(false, Some(1), b"", "")), Ok(false), "exit 1 with no output is \"no match\"");
+        assert!(promisor_answer(&out(false, Some(3), b"", "fatal: bad config line 1")).is_err(), "an unparsable config must fail closed");
+        assert!(promisor_answer(&out(false, Some(1), b"", "error: something")).is_err());
+        assert!(promisor_answer(&out(false, None, b"", "")).is_err(), "killed by a signal");
+    }
 
     #[test]
     fn git_output_over_the_limit_is_unknown_not_buffered() {
@@ -676,6 +1233,32 @@ mod tests {
         g(&repo, &["branch", "-q", "old", "main~1"]);
         let ev = branch_evidence_with_lookup(r, "old", &|_, _| Err("offline".into())).unwrap();
         assert_eq!(ev.verdict, Verdict::AllOnDefault);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_evidence_uses_the_pr_lookup_for_its_branch_only() {
+        let repo = fixture("worktree");
+        let r = repo.to_str().unwrap();
+        let wt = repo.with_file_name(format!("{}-wt", repo.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&wt);
+        g(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"]);
+        let w = wt.to_str().unwrap();
+        let tip = g(&repo, &["rev-parse", "refs/heads/feat"]);
+        assert_eq!(worktree_evidence(r, w).unwrap().verdict, WorktreeVerdict::UniqueWork, "git alone cannot prove it");
+        let ev = worktree_evidence_with_lookup(r, w, &|_, b| {
+            assert_eq!(b, "feat");
+            Ok(vec![pr(4, &tip, "main")])
+        })
+        .unwrap();
+        assert_eq!(ev.verdict, WorktreeVerdict::Superseded, "{:?}", ev.reasons);
+        assert_eq!(ev.branch_evidence.unwrap().merged_pr, Some(PrEvidence { number: 4, base: "main".into() }));
+
+        // a detached HEAD has no branch to ask about
+        g(&wt, &["checkout", "-q", "--detach"]);
+        let never = |_: &str, _: &str| -> Result<Vec<MergedPr>, String> { panic!("must not ask GitHub") };
+        assert_eq!(worktree_evidence_with_lookup(r, w, &never).unwrap().verdict, WorktreeVerdict::UniqueWork);
+        let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

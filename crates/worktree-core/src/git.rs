@@ -221,6 +221,8 @@ pub(crate) struct Output {
 
 pub(crate) struct RawOutput {
     pub ok: bool,
+    /// the exit code, or None when the process was ended by a signal
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -299,7 +301,7 @@ pub(crate) fn exec_raw_limited(mut cmd: Command, timeout: Duration, max_stdout: 
     if stdout.len() > max_stdout {
         return Err(too_much());
     }
-    Ok(RawOutput { ok: status.success(), stdout, stderr })
+    Ok(RawOutput { ok: status.success(), code: status.code(), stdout, stderr })
 }
 
 /// Like `exec_raw`, with output decoded lossily as text.
