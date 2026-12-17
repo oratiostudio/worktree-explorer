@@ -38,7 +38,8 @@ These are accepted and documented rather than open bugs. Reports that only resta
   inside the repository; one that lives inside the repository, its git folder or any of its worktrees is refused, not skipped (so a repository that
   contains your tool folders, such as a dotfiles repository whose worktree is your home folder, cannot use the GitHub checks). The repository asked
   about is passed explicitly as `HOST/OWNER/NAME`, from the remote gh itself would pick (`gh repo set-default`, else `upstream`, `github`, `origin`,
-  else the only remote), counting only remotes on github.com or a host gh is signed in to, as gh does; with no such remote the cleanup refuses.
+  else the only remote), counting only remotes on github.com or a host gh is signed in to, as gh does; with no such remote the cleanup refuses. An SSH host alias
+  (`git@github-work:o/n`) is not resolved and does not count.
 - **A worktree folder that is a symlink, junction or any other reparse point refuses the cleanup**, because removal and the backup scans would act
   on what a link points to. On Windows this includes cloud-synced (OneDrive Files On-Demand) folders, which also carry a reparse point. Only the
   folder itself is checked, not the folders above it.

@@ -15,8 +15,9 @@ use std::time::Duration;
 /// Folders a desktop app started from the Dock or Start menu may need, because it may not have the shell's PATH.
 const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 
-/// The first `gh` in the absolute folders of `path_var` (then `EXTRA_DIRS`), canonicalised. An error when there is none, or when the one
-/// found lives inside any of `roots`.
+/// The first `gh` in the absolute folders of `path_var` (then `EXTRA_DIRS`), as found (an absolute path; a link is kept, because launchers
+/// such as Snap's pick the program by the name they are started as). An error when there is none, or when it, or what it resolves to,
+/// lives inside any of `roots`.
 fn find_gh_in(path_var: &OsStr, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let name = if cfg!(windows) { "gh.exe" } else { "gh" };
     let dirs = std::env::split_paths(path_var).chain(EXTRA_DIRS.iter().map(PathBuf::from));
@@ -34,7 +35,7 @@ fn find_gh_in(path_var: &OsStr, roots: &[PathBuf]) -> Result<PathBuf, String> {
             root.display()
         ));
     }
-    Ok(real)
+    Ok(found)
 }
 
 /// `HOST/OWNER/NAME` from a GitHub remote URL (`https://host/owner/name(.git)`, `ssh://[user@]host[:port]/owner/name(.git)` or
@@ -85,6 +86,12 @@ fn rank(name: &str) -> u8 {
 /// (`remote.<name>.gh-resolved`: `base`, or the OWNER/NAME it chose on that host) wins, then `upstream`, `github`, `origin`, else the
 /// only remote. `remote_v` is `git remote -v` output, `resolved` is `git config --get-regexp` output.
 fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool) -> Result<String, String> {
+    let chosen = |name: &str| {
+        resolved.lines().find_map(|l| {
+            let (key, value) = l.split_once(' ')?;
+            (key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")? == name).then(|| value.trim().to_string())
+        })
+    };
     let mut remotes: Vec<(String, String)> = Vec::new();
     for l in remote_v.lines() {
         let Some(rest) = l.strip_suffix(" (fetch)") else { continue };
@@ -92,15 +99,12 @@ fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool) -> 
         let Some(slug) = parse_remote(url) else { continue };
         if known(slug.split('/').next().unwrap_or_default()) {
             remotes.push((name.to_string(), slug));
+        } else if chosen(name).is_some() {
+            // the user's `gh repo set-default` choice must never be replaced silently by another remote
+            return Err(format!("the `{name}` remote chosen with `gh repo set-default` is on a host gh is not signed in to (or could not be asked)"));
         }
     }
     remotes.sort_by_key(|(n, _)| std::cmp::Reverse(rank(n)));
-    let chosen = |name: &str| {
-        resolved.lines().find_map(|l| {
-            let (key, value) = l.split_once(' ')?;
-            (key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")? == name).then(|| value.trim().to_string())
-        })
-    };
     for (name, slug) in &remotes {
         match chosen(name).as_deref() {
             None => {}
@@ -134,15 +138,6 @@ fn read_remotes(repo: &str) -> Result<(String, String), String> {
     Ok((remote_v, resolved))
 }
 
-/// `\\?\C:\...` (what `canonicalize` gives on Windows) as plain `C:\...`, which every API accepts as a program and a working folder.
-fn without_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => p,
-    }
-}
-
 fn base_command(gh: &Path) -> Result<Command, String> {
     // its own install folder: known to exist, absolute and outside the repository (checked by the caller)
     let cwd = gh.parent().ok_or("the GitHub CLI has no parent folder")?;
@@ -164,7 +159,7 @@ fn gh_knows(gh: &Path, host: &str) -> bool {
 
 fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>) -> Result<(Command, String), String> {
     let (remote_v, resolved) = read_remotes(repo)?;
-    let gh = without_verbatim(find_gh_in(path_var, &git::repo_roots(repo)?)?);
+    let gh = find_gh_in(path_var, &git::repo_roots(repo)?)?;
     let slug = match known {
         Some(k) => pick_remote(&remote_v, &resolved, k)?,
         None => pick_remote(&remote_v, &resolved, &|h| gh_knows(&gh, h))?,
@@ -218,17 +213,12 @@ mod tests {
         // a host gh is not signed in to never counts: not as the answer, not as a reason to skip origin
         let hostile = "upstream\thttps://evil.example.com/o/n (fetch)\norigin\thttps://github.com/me/proj (fetch)\n";
         assert_eq!(pick(hostile, "").unwrap(), "github.com/me/proj");
-        assert_eq!(pick(hostile, "remote.upstream.gh-resolved base\n").unwrap(), "github.com/me/proj");
+        assert!(pick(hostile, "remote.upstream.gh-resolved base\n").is_err(), "a set-default on an unknown host refuses, it is never answered by it");
         assert!(pick("origin\thttps://evil.example.com/o/n (fetch)\n", "").is_err());
+        // but a set-default choice on a host gh does not confirm is never swapped for another remote
+        assert!(pick("upstream\tgit@ghe.example.com:org/proj (fetch)\norigin\thttps://github.com/me/proj (fetch)\n", "remote.upstream.gh-resolved base\n").is_err());
         let ghe = |h: &str| h == "github.com" || h == "ghe.example.com";
         assert_eq!(pick_remote("origin\tgit@ghe.example.com:o/n (fetch)\n", "", &ghe).unwrap(), "ghe.example.com/o/n");
-    }
-
-    #[test]
-    fn a_verbatim_windows_path_is_made_plain() {
-        assert_eq!(without_verbatim(PathBuf::from(r"\\?\C:\Program Files\gh.exe")), PathBuf::from(r"C:\Program Files\gh.exe"));
-        assert_eq!(without_verbatim(PathBuf::from(r"\\?\UNC\srv\share\gh.exe")), PathBuf::from(r"\\?\UNC\srv\share\gh.exe"));
-        assert_eq!(without_verbatim(PathBuf::from("/usr/bin/gh")), PathBuf::from("/usr/bin/gh"));
     }
 
     struct Tmp(PathBuf);
@@ -259,7 +249,7 @@ mod tests {
         assert!(err.contains("inside the repository"), "{err}");
 
         let path: OsString = std::env::join_paths([PathBuf::from("."), PathBuf::from("tools"), t.0.join("bin")]).unwrap();
-        assert_eq!(find_gh_in(&path, &roots).unwrap(), std::fs::canonicalize(&good).unwrap());
+        assert_eq!(find_gh_in(&path, &roots).unwrap(), good);
         // a root given in another letter case or with a trailing separator is still the same folder on Windows and macOS
         if cfg!(any(windows, target_os = "macos")) {
             let path: OsString = std::env::join_paths([repo.join("tools")]).unwrap();
@@ -289,7 +279,7 @@ mod tests {
 
         let (c, slug) = command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap(), Some(&gh_com)).unwrap();
         assert_eq!(slug, "github.com/example/project");
-        assert_eq!(Path::new(c.get_program()), without_verbatim(std::fs::canonicalize(&good).unwrap()));
+        assert_eq!(Path::new(c.get_program()), good);
         assert!(Path::new(c.get_program()).is_absolute());
         let cwd = c.get_current_dir().expect("a working folder is always set");
         assert!(!git::is_inside(cwd, &repo) && !git::is_inside(cwd, &wt));

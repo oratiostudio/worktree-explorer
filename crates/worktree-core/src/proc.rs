@@ -143,10 +143,19 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
     // a tool found on PATH must not come from anywhere in the repositories being inspected: the main checkout, the git folder or a
     // sibling worktree included
     let near: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-    // asked once, and only if PATH has to be searched; a folder whose repository git cannot describe makes every PATH folder untrusted
+    // asked once, and only if PATH has to be searched. For a destructive action's guard (strict), a folder whose repository git cannot
+    // describe makes every PATH folder untrusted; for display, that folder only falls back to excluding itself.
     let far_cache: std::cell::OnceCell<Option<Vec<PathBuf>>> = std::cell::OnceCell::new();
-    let far = || far_cache.get_or_init(|| paths.iter().map(|p| crate::git::repo_roots(p).ok()).collect::<Option<Vec<_>>>().map(|v| v.concat())).clone();
-    let lsof = resolve_tool("lsof", LSOF_DIRS, &path_var(), &near, &far).ok_or("process detection unavailable: lsof was not found")?;
+    let far = || {
+        far_cache
+            .get_or_init(|| {
+                let each = paths.iter().map(|p| crate::git::repo_roots(p).ok());
+                if strict { each.collect::<Option<Vec<_>>>().map(|v| v.concat()) } else { Some(each.flatten().flatten().collect()) }
+            })
+            .clone()
+    };
+    let lsof = resolve_tool("lsof", LSOF_DIRS, &path_var(), &near, &far)
+        .ok_or("process detection unavailable: lsof was not found in a system folder or a trusted PATH folder")?;
     let mut cmd = Command::new(lsof);
     cmd.args(["+c", "0", "-d", "cwd", "-Fpcn"]).stdin(Stdio::null());
     let lsof = exec(cmd, Duration::from_secs(15)).map_err(|e| format!("process detection unavailable: {e}"))?;
