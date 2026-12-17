@@ -573,6 +573,60 @@ fn worktree_evidence_gives_verdicts_and_changes_nothing() {
     assert_eq!(dirty_files_before, std::fs::read_dir(&dirty).unwrap().count());
 }
 
+/// A worktree git registers for an allowed repository, but whose folder is outside the server's roots: the verdict, reasons and counts
+/// are given, the names of its uncommitted files are not. The same worktree inside the roots is unaffected.
+#[test]
+fn a_worktree_outside_the_roots_gets_a_verdict_and_counts_but_no_file_names() {
+    let f = fixture("ev-outside");
+    let outside = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-ev-outside-elsewhere-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    let wt = outside.join("wt-far");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "feat/far", s(&wt)]);
+    let clean = outside.join("wt-far-clean");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "feat/far-clean", s(&clean)]);
+    let inside = add_worktree(&f, "wt-near");
+    for w in [&wt, &inside] {
+        std::fs::write(w.join("secret-plan.txt"), "x").unwrap();
+        std::fs::write(w.join("second-untracked.txt"), "x").unwrap();
+        std::fs::write(w.join("a.txt"), "changed").unwrap();
+        std::fs::write(w.join(".env"), "ignored").unwrap();
+    }
+    let before = repo_state(&f.repo);
+    let mut c = Client::start(&f.root, false);
+    let repo = s(&f.repo);
+
+    let (e, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&wt)}));
+    assert!(!e, "{t}");
+    let v = evidence(&t);
+    assert_eq!(v["verdict"], "superseded-but-dirty", "{t}");
+    let ch = &v["evidence"]["changes"];
+    assert_eq!((&ch["trackedCount"], &ch["untrackedCount"], &ch["ignoredCount"]), (&json!(1), &json!(2), &json!(1)), "{t}");
+    assert!(ch.get("tracked").is_none() && ch.get("untracked").is_none(), "{t}");
+    assert!(ch["namesWithheld"].as_str().is_some_and(|n| n.contains("outside the folders")), "{t}");
+    for name in ["secret-plan", "second-untracked", "a.txt", ".env"] {
+        assert!(!t.contains(name), "{name} leaked: {t}");
+    }
+    assert_eq!(v["evidence"]["branchEvidence"]["verdict"], "allOnDefault", "branch evidence is the repository's and stays: {t}");
+
+    // inside the roots nothing is withheld
+    let (e, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&inside)}));
+    assert!(!e, "{t}");
+    let ch = &evidence(&t)["evidence"]["changes"];
+    assert_eq!(ch["untracked"], json!(["second-untracked.txt", "secret-plan.txt"]), "{t}");
+    assert_eq!(ch["tracked"][0]["path"], "a.txt", "{t}");
+    assert!(ch.get("namesWithheld").is_none() && ch.get("trackedCount").is_none(), "{t}");
+
+    // a clean worktree outside the roots is still plainly superseded, with zero counts
+    let (_, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&clean)}));
+    let v = evidence(&t);
+    assert_eq!(v["verdict"], "superseded", "{t}");
+    assert_eq!((&v["evidence"]["changes"]["trackedCount"], &v["evidence"]["changes"]["untrackedCount"]), (&json!(0), &json!(0)), "{t}");
+    drop(c);
+    assert_eq!(before, repo_state(&f.repo), "the repository changed");
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 /// Through the real binary, an oversized result is cut at the lists the call site names: core's own flags for those lists are set, the
 /// verdict stays first, and the text is valid JSON within the 200000-byte cap.
 #[test]

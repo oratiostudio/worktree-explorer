@@ -262,8 +262,15 @@ impl Server<'_> {
                 only_args(args, &["repo", "path"])?;
                 let repo = self.repo(args)?;
                 let path = arg_req(args, "path")?;
+                let ev = evidence::worktree_evidence(&repo, &path)?;
+                let mut v = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
+                // The repo is under a configured root, but git may register a worktree of it anywhere. Outside the roots the verdict,
+                // the reasons and the counts are still given; the names of the uncommitted files in that folder are not.
+                if !self.inside_roots(&ev.path) {
+                    withhold_file_names(&mut v);
+                }
                 evidence_text(
-                    &evidence::worktree_evidence(&repo, &path)?,
+                    &v,
                     &[
                         ("/branchEvidence/commits", "/branchEvidence/commitsTruncated"),
                         ("/branchEvidence/files", "/branchEvidence/filesTruncated"),
@@ -322,6 +329,13 @@ impl Server<'_> {
             return Err(not_allowed());
         }
         Ok(r.path.clone())
+    }
+
+    /// Is the folder `path` inside a configured root, links resolved? A folder that cannot be resolved (missing, unreadable) counts as
+    /// outside, as does everything when no root can be resolved: what cannot be shown to be inside is treated as outside.
+    fn inside_roots(&self, path: &str) -> bool {
+        let Ok(c) = std::fs::canonicalize(path) else { return false };
+        self.cfg.roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).any(|root| c.starts_with(root))
     }
 
     fn root_within_config(&self, root: &str) -> Result<String, String> {
@@ -488,6 +502,22 @@ fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[(&str, &str)]) -> Result<
     Ok((cap(render(&Value::Array(short), Value::Null, Some(note))?), false))
 }
 
+/// Why `withhold_file_names` removed the lists, as told to the caller.
+const NAMES_WITHHELD: &str = "this worktree's folder is outside the folders this server was started with, so its uncommitted files are counted, not named; the verdict and reasons were computed over all of them";
+
+/// In serialized worktree evidence, replace the lists of uncommitted files (`changes.tracked`, `changes.untracked`) by their lengths
+/// (`trackedCount`, `untrackedCount`) and say so in `changes.namesWithheld`. The verdict, the reasons, the other counts and the branch
+/// evidence (commits and committed files, which belong to the repository, not to the folder) stay. When core cut the lists itself
+/// (`changes.truncated`), the counts are of what it kept, a lower bound.
+fn withhold_file_names(evidence: &mut Value) {
+    let Some(changes) = evidence.get_mut("changes").and_then(Value::as_object_mut) else { return };
+    for (list, count) in [("tracked", "trackedCount"), ("untracked", "untrackedCount")] {
+        let n = changes.remove(list).as_ref().and_then(Value::as_array).map_or(0, Vec::len);
+        changes.insert(count.to_string(), json!(n));
+    }
+    changes.insert("namesWithheld".to_string(), json!(NAMES_WITHHELD));
+}
+
 fn tool_result(text: &str, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
@@ -527,7 +557,7 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
         read("branch_evidence", "Read-only evidence for whether the work on one local branch is already on the repo's default branch (compared with origin/<default> when that exists, else the local default). It checks ancestry, patch-equivalent commits (git cherry) and whether each file the branch changed is identical on the default branch today, and lists the unique commits and changed files. The result starts with `verdict` and `reasons`. Verdicts: allOnDefault (a rule named in reasons proved that everything on the branch is on the default branch), partlyOnDefault (some of it is, some is not), uniqueWork (none of the unique work is there), unknown (could not be decided; treat it as keep). Fails closed: any git failure, a missing branch or default branch, or a partial clone gives unknown, and nothing ever guesses toward allOnDefault. Uses local git data only: no network call and no GitHub lookup, so a merge GitHub knows about but git cannot prove is not seen. This is advice, not permission: delete_branch re-checks provability itself and may still refuse, and unknown means keep. An invalid branch name is refused; a branch that does not exist gives unknown.",
              json!({"repo": repo_prop(), "branch": {"type": "string", "description": "Local branch name, e.g. feature/login (not a remote branch)"}}),
              vec!["repo", "branch"]),
-        read("worktree_evidence", "Read-only evidence for whether one worktree can be discarded without losing work: its branch (or detached HEAD commit) judged as in branch_evidence, plus its uncommitted work (changed, staged, untracked and conflicted files, an operation in progress) read with git status with filters and fsmonitor off; ignored files are counted, never listed. The result starts with `verdict` and `reasons`. Verdicts: superseded (clean, and every commit is on the default branch), superseded-but-dirty (every commit is on the default branch but uncommitted changes remain, are not compared with it, and would be lost; a dirty worktree is never plain superseded), partly-on-default (clean; some commits are on the default branch, some are not), unique-work (commits or uncommitted changes found nowhere else), unknown (could not be decided; always for the main checkout, a locked, missing or prunable worktree, or when anything fails; treat it as keep). Fails closed and never guesses toward superseded. The path must be a worktree git lists for this repo and must not be a symlink or junction; anything else is refused. Uses local git data only: no network call. This is advice, not permission: remove_worktree re-checks everything itself (live processes included) and may still refuse, and unknown means keep.",
+        read("worktree_evidence", "Read-only evidence for whether one worktree can be discarded without losing work: its branch (or detached HEAD commit) judged as in branch_evidence, plus its uncommitted work (changed, staged, untracked and conflicted files, an operation in progress) read with git status with filters and fsmonitor off; ignored files are counted, never listed. The result starts with `verdict` and `reasons`. Verdicts: superseded (clean, and every commit is on the default branch), superseded-but-dirty (every commit is on the default branch but uncommitted changes remain, are not compared with it, and would be lost; a dirty worktree is never plain superseded), partly-on-default (clean; some commits are on the default branch, some are not), unique-work (commits or uncommitted changes found nowhere else), unknown (could not be decided; always for the main checkout, a locked, missing or prunable worktree, or when anything fails; treat it as keep). Fails closed and never guesses toward superseded. The path must be a worktree git lists for this repo and must not be a symlink or junction; anything else is refused. For a worktree whose folder is outside the folders this server was started with, the uncommitted files are counted (changes.trackedCount, changes.untrackedCount) but not named, and changes.namesWithheld says so; the verdict and reasons are unaffected. Uses local git data only: no network call. This is advice, not permission: remove_worktree re-checks everything itself (live processes included) and may still refuse, and unknown means keep.",
              json!({"repo": repo_prop(), "path": {"type": "string", "description": "Worktree path from repo_snapshot"}}),
              vec!["repo", "path"]),
     ];
