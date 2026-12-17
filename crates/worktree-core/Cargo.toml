@@ -7,8 +7,8 @@ repository = "https://github.com/oratiostudio/worktree-explorer"
 edition = "2021"
 
 [features]
-# Off by default. Adds `actions::delete_branch_merged_by_pr`, which asks GitHub (through `gh`) whether a pull request from the branch
-# was merged. Without this feature the crate makes no network call except a fetch the caller asks for.
+# Off by default. Adds `actions::delete_branch_merged_by_pr` and `evidence::branch_evidence_with_pr`, which ask GitHub (through `gh`)
+# whether a pull request from the branch was merged. Without this feature the crate makes no network call except a fetch the caller asks for.
 pr-merge-check = []
 # Off by default. Adds `actions::archived_backup_cleanup`, which asks GitHub (through `gh`) whether the repository is archived and, if so,
 # backs every local branch up with `git bundle` before removing worktrees and branches. Without it the crate makes no network call.

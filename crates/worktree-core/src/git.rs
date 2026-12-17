@@ -238,15 +238,29 @@ pub fn hide_window(cmd: &mut Command) -> &mut Command {
 }
 
 /// Run a command with a hard timeout so a hung git/network call can't freeze the app.
-pub(crate) fn exec_raw(mut cmd: Command, timeout: Duration) -> Result<RawOutput, String> {
+pub(crate) fn exec_raw(cmd: Command, timeout: Duration) -> Result<RawOutput, String> {
+    exec_raw_limited(cmd, timeout, usize::MAX)
+}
+
+/// `exec_raw`, but standard output is never buffered past `max_stdout` bytes: once the command writes more, it is killed and the call
+/// fails, so an untrusted repository cannot make one call hold an unbounded amount of memory.
+pub(crate) fn exec_raw_limited(mut cmd: Command, timeout: Duration, max_stdout: usize) -> Result<RawOutput, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     hide_window(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("failed to run {}: {e}", cmd.get_program().to_string_lossy()))?;
-    let mut so = child.stdout.take().ok_or("no stdout")?;
+    let so = child.stdout.take().ok_or("no stdout")?;
     let mut se = child.stderr.take().ok_or("no stderr")?;
+    let over = Arc::new(AtomicBool::new(false));
+    let over_r = Arc::clone(&over);
     let t_out = std::thread::spawn(move || {
         let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
+        // read one byte past the limit to tell "exactly at the limit" from "over it"; dropping the pipe afterwards stops the writer
+        let _ = so.take((max_stdout as u64).saturating_add(1)).read_to_end(&mut b);
+        if b.len() > max_stdout {
+            over_r.store(true, Ordering::SeqCst);
+        }
         b
     });
     let t_err = std::thread::spawn(move || {
@@ -255,7 +269,15 @@ pub(crate) fn exec_raw(mut cmd: Command, timeout: Duration) -> Result<RawOutput,
         b
     });
     let start = Instant::now();
+    let too_much = || format!("output was larger than {max_stdout} bytes");
     let status = loop {
+        if over.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Err(too_much());
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => {
@@ -271,7 +293,13 @@ pub(crate) fn exec_raw(mut cmd: Command, timeout: Duration) -> Result<RawOutput,
             Err(e) => return Err(e.to_string()),
         }
     };
-    Ok(RawOutput { ok: status.success(), stdout: t_out.join().unwrap_or_default(), stderr: t_err.join().unwrap_or_default() })
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    // the process may have exited before the reader noticed it was over the limit
+    if stdout.len() > max_stdout {
+        return Err(too_much());
+    }
+    Ok(RawOutput { ok: status.success(), stdout, stderr })
 }
 
 /// Like `exec_raw`, with output decoded lossily as text.
@@ -505,7 +533,6 @@ fn cherry_all_applied(path: &str, base: &str, tip: &str) -> bool {
 }
 
 /// Just the name of the default branch, for a re-check that must be cheap and repeatable.
-#[cfg(feature = "archive-cleanup")]
 pub(crate) fn default_branch_name(path: &str) -> Result<String, String> {
     detect_default(path).map(|(d, _)| d)
 }
@@ -1231,5 +1258,20 @@ mod tests {
         let t = Instant::now();
         let r = exec(c, Duration::from_millis(200));
         assert!(r.is_err() && t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn exec_raw_limited_refuses_output_over_the_limit() {
+        let mut c = Command::new("git");
+        c.arg("--version");
+        let full = exec_raw(c, Duration::from_secs(30)).unwrap().stdout;
+        assert!(full.len() > 4);
+        let mut c = Command::new("git");
+        c.arg("--version");
+        let r = exec_raw_limited(c, Duration::from_secs(30), 4);
+        assert!(r.as_ref().is_err_and(|e| e.contains("larger than 4 bytes")), "{:?}", r.map(|o| o.stdout));
+        let mut c = Command::new("git");
+        c.arg("--version");
+        assert_eq!(exec_raw_limited(c, Duration::from_secs(30), full.len()).unwrap().stdout, full, "exactly at the limit is fine");
     }
 }
