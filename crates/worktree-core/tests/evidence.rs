@@ -488,3 +488,51 @@ fn it_never_modifies_the_repo_or_runs_repository_configured_programs() {
     assert!(!marker.exists(), "a repository-configured program ran");
     assert_eq!(repo_state(&f.repo), before, "the repository changed");
 }
+
+#[test]
+fn the_default_branch_itself_is_unknown() {
+    let f = fixture("itself");
+    let ev = f.ev("main");
+    assert_eq!(ev.verdict, Verdict::Unknown, "comparing main with itself must never read as all on default");
+    assert!(has(&ev, "is the default branch"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn a_path_that_is_not_a_repository_is_unknown_with_the_real_cause() {
+    // outside the build folder, which sits inside this project's own repository
+    let plain = std::env::temp_dir().join(format!("wte-ev-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&plain).unwrap();
+    let ev = branch_evidence(plain.to_str().unwrap(), "feat").unwrap();
+    let _ = std::fs::remove_dir_all(&plain);
+    assert_eq!(ev.verdict, Verdict::Unknown);
+    assert!(!has(&ev, "no local branch named"), "{:?}", ev.reasons);
+    assert!(has(&ev, "not a git repository"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn a_submodule_change_hidden_by_ignore_all_is_never_all_on_default() {
+    let f = fixture("submodule");
+    let base = g(&f.repo, &["rev-parse", "main"]);
+    let gm = "[submodule \"lib\"]\n\tpath = lib\n\turl = ./lib\n\tignore = all\n";
+    // base: .gitmodules with ignore = all and a gitlink; feat bumps the gitlink and edits README in one commit; main takes only the
+    // README edit, so with the gitlink hidden both the patch and the content would look identical
+    let stream = format!(
+        "commit refs/heads/main\ncommitter t <t@example.com> 1700000000 +0000\ndata 2\nsm\nfrom {base}\n\
+         M 100644 inline .gitmodules\ndata {}\n{gm}\n\
+         M 160000 1111111111111111111111111111111111111111 lib\n\
+         M 100644 inline README\ndata 2\nr\n\n\
+         commit refs/heads/feat\ncommitter t <t@example.com> 1700000001 +0000\ndata 4\nbump\nfrom refs/heads/main\n\
+         M 160000 2222222222222222222222222222222222222222 lib\n\
+         M 100644 inline README\ndata 4\nr\nf\n\n\
+         commit refs/heads/main\ncommitter t <t@example.com> 1700000002 +0000\ndata 6\nreadme\n\
+         M 100644 inline README\ndata 4\nr\nf\n\n",
+        gm.len()
+    );
+    fast_import(&f.repo, stream.as_bytes());
+    let ev = f.ev("feat");
+    let lib = ev.files.iter().find(|x| x.path == "lib").expect("the gitlink change must be listed");
+    assert!(!lib.identical_on_default);
+    assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
+    assert_eq!(ev.verdict, Verdict::PartlyOnDefault);
+    assert!(has(&ev, "submodule pointer"), "{:?}", ev.reasons);
+}

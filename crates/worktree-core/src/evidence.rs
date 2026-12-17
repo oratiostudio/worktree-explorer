@@ -105,6 +105,9 @@ struct Facts {
     merge_bases: usize,
     changed_files: u64,
     identical_files: u64,
+    /// The branch changes a submodule pointer (a gitlink, mode 160000). `git cherry` cannot be trusted then: a repository's
+    /// `submodule.<name>.ignore` hides the change from its patch ids, so the commit looks empty and matches any empty commit upstream.
+    gitlinks: bool,
 }
 
 // ------------------------------------------------------------------ git ----
@@ -147,7 +150,11 @@ fn git_count(repo: &str, args: &[&str]) -> Result<u64, String> {
 fn exact_ref(repo: &str, full: &str) -> Result<Option<String>, String> {
     let o = git_out(repo, &["show-ref", "--verify", "--hash", full])?;
     if !o.ok {
-        return Ok(None);
+        // only "not a valid ref" means missing; anything else (not a repository, a broken ref store) is a failure to report
+        if o.stderr.contains("not a valid ref") {
+            return Ok(None);
+        }
+        return Err(format!("git show-ref failed for {full}: {}", o.stderr));
     }
     let oid = String::from_utf8_lossy(&o.stdout).trim().to_string();
     if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -245,7 +252,7 @@ fn branch_evidence_with_lookup(repo: &str, branch: &str, lookup: &crate::prmerge
                     ev.default_branch
                 )),
             },
-            Err(e) => ev.reasons.push(format!("could not ask GitHub ({e}); the verdict uses git evidence only")),
+            Err(e) => ev.reasons.push(format!("{e}; the verdict uses git evidence only")),
         }
     }
     decide(&mut ev, &f, proved);
@@ -300,7 +307,8 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
     }
     ev.compared_with = compared_with.clone();
     if ev.branch == default {
-        ev.reasons.push(format!("{} is the default branch itself; compared with {compared_with}", ev.branch));
+        // comparing the default branch with itself would always say "all on default", which must never read as safe to delete
+        return Err(format!("{} is the default branch; evidence is only given for other branches", ev.branch));
     }
     if git_text(repo, &["rev-parse", "--is-shallow-repository"])? == "true" {
         ev.reasons.push("shallow clone: history is incomplete, so fewer commits may be recognised as already on the default branch".into());
@@ -362,13 +370,24 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
         Some(base) => files(repo, base, &tip, &def, ev, f)?,
         None => ev.reasons.push(format!("the branch shares no history with {compared_with}; changed files cannot be listed")),
     }
+    // with a criss-cross history, look for submodule changes against every merge-base, not only the one the files are listed against
+    for base in bases.iter().skip(1) {
+        let raw = git_ok(repo, &["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", base, &tip])?;
+        f.gitlinks |= nul_fields(&raw).iter().any(|m| is_gitlink_meta(m));
+    }
     Ok(())
+}
+
+/// Whether a `diff-tree --raw` meta field (":<old mode> <new mode> ...") has a gitlink on either side.
+fn is_gitlink_meta(meta: &[u8]) -> bool {
+    meta.starts_with(b":") && meta[1..].split(|b| *b == b' ').take(2).any(|m| m == b"160000")
 }
 
 /// Files changed from `base` to `tip`, each marked identical when the tip and the default branch hold the same object at that path. Only
 /// tree entries are compared (`diff-tree` between commits), so no file content is read and no filter or textconv runs.
 fn files(repo: &str, base: &str, tip: &str, def: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result<(), String> {
-    const DIFF: [&str; 7] = ["diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+    // --ignore-submodules=none: the repository's own `submodule.<name>.ignore` would otherwise hide a changed submodule pointer
+    const DIFF: [&str; 8] = ["diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"];
     let with = |extra: &[&str], a: &str, b: &str| -> Result<Vec<u8>, String> {
         let mut args: Vec<&str> = DIFF.to_vec();
         args.extend_from_slice(extra);
@@ -388,6 +407,7 @@ fn files(repo: &str, base: &str, tip: &str, def: &str, ev: &mut BranchEvidence, 
         if !meta.starts_with(':') {
             return Err("unexpected output from git diff-tree --raw".into());
         }
+        f.gitlinks |= is_gitlink_meta(pair[0]);
         let status = meta.split_whitespace().last().unwrap_or_default().chars().next().unwrap_or('?').to_string();
         changed.push((pair[1].to_vec(), status));
     }
@@ -434,7 +454,13 @@ fn decide(ev: &mut BranchEvidence, f: &Facts, pr_proved: bool) {
     if f.unique == 0 {
         proofs.push(format!("ancestor: the branch tip is already in {to}; nothing is unique"));
     } else {
-        if f.merges == 0 && f.cherry_total == f.unique && f.cherry_applied == f.cherry_total {
+        let cherry_usable = f.merge_bases > 0 && !f.gitlinks;
+        if f.gitlinks {
+            ev.reasons.push("the branch changes a submodule pointer; patch equivalence is not accepted, because a repository's submodule ignore setting can hide that change from git cherry".into());
+        } else if f.merge_bases == 0 {
+            ev.reasons.push("the branch shares no history with the default branch; patch equivalence is not accepted".into());
+        }
+        if cherry_usable && f.merges == 0 && f.cherry_total == f.unique && f.cherry_applied == f.cherry_total {
             proofs.push(format!("patch-equivalent: all {} unique commit(s) have a patch-equivalent commit in {to} (rebase-merge or cherry-pick)", f.unique));
         }
         if f.merges > 0 {
@@ -555,7 +581,7 @@ mod tests {
         assert_eq!(ev.verdict, Verdict::UniqueWork);
         assert_eq!(ev.commits.len(), 1);
         assert_eq!(ev.files.len(), 1);
-        assert!(ev.reasons.iter().any(|r| r.contains("could not ask GitHub (gh: not logged in)")), "{:?}", ev.reasons);
+        assert!(ev.reasons.iter().any(|r| r == "gh: not logged in; the verdict uses git evidence only"), "{:?}", ev.reasons);
 
         // and with a branch that is already merged by git rules, a failed lookup does not downgrade it
         g(&repo, &["branch", "-q", "old", "main~1"]);
