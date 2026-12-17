@@ -43,6 +43,60 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// One word of an undo command: a fixed word that never needs quoting (`git`, `-C`, a full commit id), or a value (a path, a branch
+/// name, a refspec) that is quoted for the shell.
+enum Word<'a> {
+    Lit(&'a str),
+    Val(&'a str),
+}
+
+/// An undo command the person can paste into the shell they actually use: POSIX `sh` quoting on Unix; on Windows a form that works in
+/// both cmd and PowerShell where one exists (see `windows_command`).
+fn undo_command(words: &[Word]) -> String {
+    if cfg!(windows) {
+        windows_command(words)
+    } else {
+        posix_command(words)
+    }
+}
+
+fn posix_command(words: &[Word]) -> String {
+    words.iter().map(|w| match w {
+        Word::Lit(s) => s.to_string(),
+        Word::Val(s) => sh_quote(s),
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// cmd knows no single quotes, so values are double-quoted, which cmd and PowerShell read alike (a `*` or `:` in a refspec needs nothing
+/// more). Backslashes become forward slashes, which git accepts, so a path ending in one cannot escape the closing quote in Windows
+/// PowerShell 5.1. Inside double quotes PowerShell still expands `$` and a backtick and ends the string at a typographic double quote, and
+/// cmd expands `%`; a value with any of those (or a control character) cannot be written for both, so then the whole command uses
+/// PowerShell's literal single quotes instead, the default Windows terminal shell, with every kind of single quote doubled.
+fn windows_command(words: &[Word]) -> String {
+    let vals: Vec<String> = words.iter().map(|w| match w {
+        Word::Lit(s) => s.to_string(),
+        Word::Val(s) => s.replace('\\', "/"),
+    }).collect();
+    let shared = words.iter().zip(&vals).all(|(w, v)| {
+        matches!(w, Word::Lit(_)) || !v.chars().any(|c| matches!(c, '"' | '%' | '$' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}') || c.is_control())
+    });
+    words.iter().zip(vals).map(|(w, v)| match w {
+        Word::Lit(_) => v,
+        Word::Val(_) if shared => format!("\"{v}\""),
+        Word::Val(_) => {
+            let mut q = String::from("'");
+            for c in v.chars() {
+                q.push(c);
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    q.push(c);
+                }
+            }
+            q.push('\'');
+            q
+        }
+    }).collect::<Vec<_>>().join(" ")
+}
+
 /// Refuse (or require acknowledgement) when programs may be using the worktree.
 fn process_guard(path: &str, ack_no_check: bool) -> Result<(), String> {
     process_guard_with(path, ack_no_check, false)
@@ -111,7 +165,7 @@ pub fn remove_worktree(repo: &str, path: &str, ack_no_process_check: bool) -> Ac
     match git_mut(repo, &["worktree", "remove", "--", &w.path]) {
         Ok(_) => ok(
             format!("removed worktree {}", w.name),
-            Some(format!("git -C {} worktree add {} {}", sh_quote(repo), sh_quote(&w.path), sh_quote(&restore_ref))),
+            Some(undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("worktree"), Word::Lit("add"), Word::Val(&w.path), Word::Val(&restore_ref)])),
         ),
         Err(e) => refuse(e),
     }
@@ -175,7 +229,7 @@ pub fn delete_branch(repo: &str, name: &str) -> ActionResult {
     match git_mut(repo, &["branch", flag, "--", name]) {
         Ok(_) => ok(
             format!("deleted branch {name}"),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            Some(undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)])),
         ),
         Err(e) => refuse(e),
     }
@@ -223,7 +277,7 @@ pub fn delete_gone_branch(repo: &str, name: &str, acknowledged: bool) -> ActionR
                 "deleted branch {name}, which had {} commit(s) not in {} (upstream was already gone)",
                 b.ahead_main, snap.base
             ),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            Some(undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)])),
         ),
         Err(e) => refuse(e),
     }
@@ -289,7 +343,7 @@ fn delete_branch_merged_by_pr_with(
     match git_mut(repo, &["branch", "-D", "--", name]) {
         Ok(_) => ok(
             format!("deleted branch {name}, merged by pull request #{} into {}", pr.number, snap.default_branch),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            Some(undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)])),
         ),
         Err(e) => refuse(e),
     }
@@ -611,7 +665,7 @@ fn archived_backup_cleanup_with(
     if !notes.is_empty() {
         message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
     }
-    let undo = format!("git -C {} fetch {} 'refs/heads/*:refs/heads/restored/*'", sh_quote(repo), sh_quote(&bundle));
+    let undo = undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("fetch"), Word::Val(&bundle), Word::Val("refs/heads/*:refs/heads/restored/*")]);
     ActionResult { ok: notes.is_empty(), message, undo: Some(undo) }
 }
 
@@ -1265,6 +1319,145 @@ pub fn fetch(repo: &str) -> ActionResult {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod undo_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Runs `cmd` for real through every shell a user of this platform may paste it into (cmd and Windows PowerShell, plus PowerShell 7 if
+    /// installed, on Windows; `sh` elsewhere). `reset` runs before each and `check` after each; returns a line for every shell it failed in.
+    pub(crate) fn failures_in_host_shells(cmd: &str, scratch: &Path, reset: &dyn Fn(), check: &dyn Fn() -> bool) -> Vec<String> {
+        std::fs::create_dir_all(scratch).unwrap();
+        let mut runs: Vec<(&str, Command)> = Vec::new();
+        if cfg!(windows) {
+            let bat = scratch.join("undo.cmd");
+            std::fs::write(&bat, format!("@echo off\r\n{cmd}\r\nexit /b %errorlevel%\r\n")).unwrap();
+            let mut c = Command::new("cmd");
+            c.arg("/D").arg("/C").arg(&bat);
+            runs.push(("cmd", c));
+            let ps1 = scratch.join("undo.ps1");
+            // with a byte-order mark, so Windows PowerShell 5.1 reads it as UTF-8
+            std::fs::write(&ps1, [b"\xEF\xBB\xBF".as_slice(), format!("{cmd}\r\nexit $LASTEXITCODE\r\n").as_bytes()].concat()).unwrap();
+            for shell in ["powershell", "pwsh"] {
+                let mut c = Command::new(shell);
+                c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&ps1);
+                if shell == "pwsh" && Command::new("pwsh").args(["-NoProfile", "-Command", "exit 0"]).output().is_err() {
+                    continue; // PowerShell 7 is optional
+                }
+                runs.push((shell, c));
+            }
+        } else {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            runs.push(("sh", c));
+        }
+        let mut failed = Vec::new();
+        for (name, mut c) in runs {
+            reset();
+            match c.current_dir(scratch).output() {
+                Ok(o) if o.status.success() && check() => {}
+                Ok(o) => failed.push(format!("{name}: exit {:?}, {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => failed.push(format!("{name}: could not start ({e})")),
+            }
+        }
+        failed
+    }
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repository under a folder whose name has a space and an apostrophe, with a branch `done` that is merged into main.
+    fn fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("wc undo it's {tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "init"]);
+        g(&repo, &["branch", "done"]);
+        (root, repo)
+    }
+
+    #[test]
+    fn the_posix_form_quotes_every_value_and_leaves_fixed_words_alone() {
+        let c = posix_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val("/a b/it's"), Word::Lit("fetch"), Word::Val("refs/heads/*:refs/heads/restored/*")]);
+        assert_eq!(c, r#"git -C '/a b/it'\''s' fetch 'refs/heads/*:refs/heads/restored/*'"#);
+    }
+
+    #[test]
+    fn the_windows_form_has_no_single_quotes_when_cmd_and_powershell_can_share_it() {
+        let c = windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(r"C:\a b\it's\"), Word::Lit("fetch"), Word::Val("refs/heads/*:refs/heads/restored/*")]);
+        // forward slashes: git takes them, and a trailing backslash cannot escape the closing quote in Windows PowerShell 5.1
+        assert_eq!(c, r#"git -C "C:/a b/it's/" fetch "refs/heads/*:refs/heads/restored/*""#);
+        // `$` or a backtick would be expanded by PowerShell inside double quotes, `%` by cmd: then a PowerShell-only literal form is used
+        for odd in ["C:/a$b", "C:/a`b", "C:/a%b%", "C:/a\u{201C}b"] {
+            let c = windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(odd), Word::Lit("branch"), Word::Val("it's")]);
+            assert!(c.starts_with(&format!("git -C '{odd}' branch 'it''s'")), "{c}");
+        }
+        let c = windows_command(&[Word::Val("a\u{2019}b$")]);
+        assert_eq!(c, "'a\u{2019}\u{2019}b$'", "PowerShell also ends a single-quoted string at a typographic quote");
+    }
+
+    #[test]
+    fn the_undo_of_delete_branch_works_in_the_shells_of_this_platform() {
+        let (root, repo) = fixture("branch");
+        let r = repo.to_str().unwrap();
+        let tip = g(&repo, &["rev-parse", "done"]);
+        let res = delete_branch(r, "done");
+        assert!(res.ok, "{}", res.message);
+        let undo = res.undo.unwrap();
+        let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
+        assert!(!exists());
+        let failed = failures_in_host_shells(
+            &undo,
+            &root.join("scratch"),
+            &|| {
+                if exists() {
+                    g(&repo, &["branch", "-D", "done"]);
+                }
+            },
+            &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
+        );
+        assert!(failed.is_empty(), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_cmd_cannot_quote_gets_an_undo_that_still_works_in_powershell() {
+        // `$` would be expanded by PowerShell inside double quotes; on Windows the fallback is PowerShell's literal form, which cmd cannot run
+        let (root, repo) = fixture("$HOME `x");
+        let tip = g(&repo, &["rev-parse", "done"]);
+        let res = delete_branch(repo.to_str().unwrap(), "done");
+        assert!(res.ok, "{}", res.message);
+        let undo = res.undo.unwrap();
+        let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
+        let failed = failures_in_host_shells(
+            &undo,
+            &root.join("scratch"),
+            &|| {
+                if exists() {
+                    g(&repo, &["branch", "-D", "done"]);
+                }
+            },
+            &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
+        );
+        assert!(failed.iter().all(|f| f.starts_with("cmd:")), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[cfg(all(test, feature = "pr-merge-check"))]
 mod pr_merge_tests {
     use super::*;
@@ -1501,6 +1694,28 @@ mod archive_tests {
         assert!(undo.contains("fetch") && undo.contains(".bundle"), "{undo}");
         g(&fx.repo, &["fetch", "-q", bundles[0].to_str().unwrap(), "refs/heads/*:refs/heads/restored/*"]);
         assert_eq!(g(&fx.repo, &["rev-parse", "restored/local-only"]), tip);
+    }
+
+    #[test]
+    fn the_undo_command_itself_restores_the_branches_in_the_shells_of_this_platform() {
+        // a space and an apostrophe in every path the command names
+        let fx = fixture("undo it's");
+        let tip = g(&fx.repo, &["rev-parse", "local-only"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let undo = res.undo.unwrap();
+        let restored = || g(&fx.repo, &["for-each-ref", "--format=%(objectname)", "refs/heads/restored/local-only"]);
+        let failed = super::undo_tests::failures_in_host_shells(
+            &undo,
+            &fx.root.join("scratch"),
+            &|| {
+                for r in g(&fx.repo, &["for-each-ref", "--format=%(refname)", "refs/heads/restored"]).lines() {
+                    g(&fx.repo, &["update-ref", "-d", r]);
+                }
+            },
+            &|| restored() == tip,
+        );
+        assert!(failed.is_empty(), "the undo `{undo}` did not restore the branches in: {failed:?}");
     }
 
     #[test]
