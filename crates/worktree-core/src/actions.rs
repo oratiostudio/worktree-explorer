@@ -48,9 +48,10 @@ fn process_guard(path: &str, ack_no_check: bool) -> Result<(), String> {
     process_guard_with(path, ack_no_check, false)
 }
 
-/// `strict`: a partial `lsof` list counts as "cannot check" (the archive cleanup, which removes worktrees with `--force`).
+/// `strict`: a partial `lsof` list counts as "cannot check" (the archive cleanup, which removes worktrees with `--force`). Either way the
+/// guard form is used, which never trusts a PATH folder when the repository cannot be described.
 fn process_guard_with(path: &str, ack_no_check: bool, strict: bool) -> Result<(), String> {
-    let found = if strict { proc::active_strict(&[path.to_string()]) } else { proc::active(&[path.to_string()]) };
+    let found = if strict { proc::active_strict(&[path.to_string()]) } else { proc::active_guard(&[path.to_string()]) };
     match found {
         Ok(live) if live.is_empty() => Ok(()),
         Ok(live) => {

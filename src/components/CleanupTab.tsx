@@ -76,6 +76,8 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
         } catch (e) {
           result = { ok: false, message: String(e), undo: null };
         }
+        // the backend could not run its process check for this worktree even though lsof exists: offer the acknowledgement as when it is missing
+        if (item.kind === "worktree" && !result.ok && result.message.includes("cannot check whether programs")) setCanCheck(false);
         done.push({ item, result });
       }
     } finally {

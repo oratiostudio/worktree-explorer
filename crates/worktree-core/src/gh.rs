@@ -213,7 +213,10 @@ fn gh_knows(gh: &Path, host: &str) -> bool {
     git::exec_raw(c, Duration::from_secs(15)).map(|o| o.ok).unwrap_or(false)
 }
 
-fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>) -> Result<(Command, String), String> {
+/// A `gh` command for asking about `repo`, and the `HOST/OWNER/NAME` to pass it (`--repo`, or the repository argument). The program is
+/// an absolute path outside the repository and the working folder is not inside it. Read-only use only. `path_var` is the PATH gh is
+/// looked for in (`path_var()` outside tests); `known` replaces the "is gh signed in to this host" probe in tests (None: ask gh).
+pub(crate) fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>) -> Result<(Command, String), String> {
     let (remote_v, resolved) = read_remotes(repo)?;
     let gh = find_gh_in(path_var, &git::repo_roots(repo)?)?;
     let slug = match known {
@@ -228,14 +231,52 @@ fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>
     Ok((base_command(&gh)?, slug))
 }
 
-/// A `gh` command for asking about `repo`, and the `HOST/OWNER/NAME` to pass it (`--repo`, or the repository argument). The program is
-/// an absolute path outside the repository and the working folder is not inside it. Read-only use only.
-pub(crate) fn command(repo: &str) -> Result<(Command, String), String> {
-    command_in(repo, &std::env::var_os("PATH").unwrap_or_default(), None)
+/// The PATH `gh` is looked for in.
+pub(crate) fn path_var() -> std::ffi::OsString {
+    std::env::var_os("PATH").unwrap_or_default()
+}
+
+/// A git repository with a GitHub `origin` and a `gh` planted inside it (`tools/`), for the callers' tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Removes its folder when dropped.
+    pub(crate) struct Tmp(pub(crate) PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An empty file named like gh in `dir`.
+    pub(crate) fn plant(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let f = dir.join(if cfg!(windows) { "gh.exe" } else { "gh" });
+        std::fs::write(&f, b"").unwrap();
+        f
+    }
+
+    /// (folder, repository, gh outside the repository); the repository has a gh in `tools/`.
+    pub(crate) fn repo_with_planted_gh(tag: &str) -> (Tmp, PathBuf, PathBuf) {
+        let t = Tmp(std::env::temp_dir().join(format!("wc-{tag}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let repo = t.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "init"], &["remote", "add", "origin", "https://github.com/example/project.git"]] {
+            let o = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        plant(&repo.join("tools"));
+        let good = plant(&t.0.join("bin"));
+        (t, repo, good)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{plant, Tmp};
     use super::*;
     use std::ffi::OsString;
 
@@ -356,8 +397,12 @@ mod tests {
         assert!(!marker.exists(), "a gh inside the repository was run");
         // only relative entries, which from the repository would reach its gh: never that one (a gh installed in a fixed system folder,
         // as on CI runners, may still be found, so it is not started here)
-        if let Ok((c, _)) = command_in(r, &std::env::join_paths([PathBuf::from("."), PathBuf::from("tools")]).unwrap(), Some(&gh_com)) {
-            assert!(!git::is_inside(Path::new(c.get_program()), &repo), "{:?}", c.get_program());
+        match command_in(r, &std::env::join_paths([PathBuf::from("."), PathBuf::from("tools")]).unwrap(), Some(&gh_com)) {
+            Ok((c, _)) => {
+                let prog = Path::new(c.get_program());
+                assert!(prog.is_absolute() && !git::is_inside(prog, &repo), "{prog:?}");
+            }
+            Err(e) => assert!(e.contains("could not find the GitHub CLI"), "refused for another reason: {e}"),
         }
         assert!(!marker.exists());
 
@@ -369,19 +414,6 @@ mod tests {
         assert!(!git::is_inside(Path::new(cwd), &repo), "gh ran inside the repository: {cwd}");
     }
 
-    struct Tmp(PathBuf);
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn plant(dir: &Path) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
-        let f = dir.join(if cfg!(windows) { "gh.exe" } else { "gh" });
-        std::fs::write(&f, b"").unwrap();
-        f
-    }
 
     #[test]
     fn a_gh_inside_the_repository_is_refused_and_relative_path_entries_are_never_used() {

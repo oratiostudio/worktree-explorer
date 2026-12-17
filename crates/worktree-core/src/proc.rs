@@ -105,6 +105,16 @@ fn resolve_tool(name: &str, fixed: &[&str], path_var: &std::ffi::OsStr, near: &[
     candidates.find(|p| outside(p, near) && outside(p, &far))
 }
 
+/// The whole repositories of `paths`, which a PATH folder must be outside of. For a destructive action's guard, a folder whose repository
+/// `roots_of` cannot describe makes every PATH folder untrusted (None); for display, that folder only falls back to excluding itself.
+fn far_roots(paths: &[String], mode: Mode, roots_of: &dyn Fn(&str) -> Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> {
+    let each = paths.iter().map(|p| roots_of(p));
+    match mode {
+        Mode::Display => Some(each.flatten().flatten().collect()),
+        Mode::Guard | Mode::Strict => each.collect::<Option<Vec<_>>>().map(|v| v.concat()),
+    }
+}
+
 fn path_var() -> std::ffi::OsString {
     std::env::var_os("PATH").unwrap_or_default()
 }
@@ -119,18 +129,36 @@ pub fn available() -> bool {
 /// Processes whose cwd is inside any of `paths`. Excludes this app itself.
 /// Returns `Err` when detection is impossible, so callers that *guard* a destructive
 /// action can fail closed instead of mistaking "couldn't look" for "nothing there".
+/// For display: when git cannot describe an inspected folder's repository, PATH folders outside that folder are still used to find
+/// `lsof` and `ps`. A guard before a destructive action uses `active_guard` or `active_strict` instead.
 pub fn active(paths: &[String]) -> Result<Vec<Proc>, String> {
-    active_impl(paths, false, &path_var())
+    active_impl(paths, Mode::Display, &path_var())
 }
 
-/// Like `active`, but a non-zero exit from `lsof` (it could not inspect every process, so its list may be partial) is an error too.
+/// Like `active`, for the guard of a destructive action: when git cannot describe an inspected folder's repository, no PATH folder is
+/// trusted (system folders still are), so detection is unavailable rather than run with a tool that may live in that repository.
+pub(crate) fn active_guard(paths: &[String]) -> Result<Vec<Proc>, String> {
+    active_impl(paths, Mode::Guard, &path_var())
+}
+
+/// Like `active_guard`, but a non-zero exit from `lsof` (it could not inspect every process, so its list may be partial) is an error too.
 /// For destructive actions that cannot tolerate a program being missed.
 pub fn active_strict(paths: &[String]) -> Result<Vec<Proc>, String> {
-    active_impl(paths, true, &path_var())
+    active_impl(paths, Mode::Strict, &path_var())
+}
+
+/// How much `active_impl` may assume. `Display` trusts PATH folders outside an inspected folder whose repository git cannot describe;
+/// `Guard` and `Strict` trust none then; `Strict` also treats a partial `lsof` list as an error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Display,
+    Guard,
+    Strict,
 }
 
 /// `path_var` is the PATH that `lsof` and `ps` are looked for in (after the system folders).
-fn active_impl(paths: &[String], strict: bool, path_var: &std::ffi::OsStr) -> Result<Vec<Proc>, String> {
+fn active_impl(paths: &[String], mode: Mode, path_var: &std::ffi::OsStr) -> Result<Vec<Proc>, String> {
+    let strict = mode == Mode::Strict;
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -146,17 +174,9 @@ fn active_impl(paths: &[String], strict: bool, path_var: &std::ffi::OsStr) -> Re
     // a tool found on PATH must not come from anywhere in the repositories being inspected: the main checkout, the git folder or a
     // sibling worktree included
     let near: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-    // asked once, and only if PATH has to be searched. For a destructive action's guard (strict), a folder whose repository git cannot
-    // describe makes every PATH folder untrusted; for display, that folder only falls back to excluding itself.
+    // asked once, and only if PATH has to be searched
     let far_cache: std::cell::OnceCell<Option<Vec<PathBuf>>> = std::cell::OnceCell::new();
-    let far = || {
-        far_cache
-            .get_or_init(|| {
-                let each = paths.iter().map(|p| crate::git::repo_roots(p).ok());
-                if strict { each.collect::<Option<Vec<_>>>().map(|v| v.concat()) } else { Some(each.flatten().flatten().collect()) }
-            })
-            .clone()
-    };
+    let far = || far_cache.get_or_init(|| far_roots(paths, mode, &|p| crate::git::repo_roots(p).ok())).clone();
     let lsof = resolve_tool("lsof", LSOF_DIRS, path_var, &near, &far)
         .ok_or("process detection unavailable: lsof was not found in a system folder or a trusted PATH folder")?;
     let mut cmd = Command::new(lsof);
@@ -280,6 +300,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn only_display_trusts_path_when_a_repository_cannot_be_described() {
+        let paths = vec!["/known".to_string(), "/broken".to_string()];
+        let roots_of = |p: &str| (p == "/known").then(|| vec![PathBuf::from("/known"), PathBuf::from("/known-main")]);
+        assert_eq!(far_roots(&paths, Mode::Display, &roots_of), Some(vec![PathBuf::from("/known"), PathBuf::from("/known-main")]));
+        // the guard of a destructive action, strict or not, trusts no PATH folder then
+        assert_eq!(far_roots(&paths, Mode::Guard, &roots_of), None);
+        assert_eq!(far_roots(&paths, Mode::Strict, &roots_of), None);
+        let known = vec!["/known".to_string()];
+        assert!(far_roots(&known, Mode::Guard, &roots_of).is_some());
+    }
+
     /// Unix only (CI): `lsof` and `ps` planted in the inspected repository, reachable through PATH (absolute and relative entries), are
     /// real programs that leave a marker when run; process detection must never start them.
     #[cfg(unix)]
@@ -303,8 +335,9 @@ mod tests {
         let path = std::env::join_paths([repo.join("bin"), PathBuf::from("."), PathBuf::from("bin")]).unwrap();
         let paths = vec![repo.to_string_lossy().into_owned()];
         // with a system lsof this may answer, without one it cannot check; either way the planted tools never ran
-        let res = active_impl(&paths, true, &path);
-        let _ = active_impl(&paths, false, &path);
+        let res = active_impl(&paths, Mode::Strict, &path);
+        let _ = active_impl(&paths, Mode::Guard, &path);
+        let _ = active_impl(&paths, Mode::Display, &path);
         assert!(!marker.exists(), "a planted tool ran: {}; result {res:?}", std::fs::read_to_string(&marker).unwrap_or_default());
         let _ = std::fs::remove_dir_all(&root);
     }
