@@ -29,7 +29,7 @@ npm test
 - **Anything that mutates a repository must go through `crates/worktree-core/src/actions.rs`**, re-verify safety at execution
   time, and come with a test in `crates/worktree-core/tests/actions.rs` showing it refuses the unsafe case. No `--force`.
 - `worktree-core` makes no network call except a fetch the caller asks for. The one other is the opt-in `pr-merge-check` feature
-  (`actions::delete_branch_merged_by_pr` and the read-only `evidence::branch_evidence_with_pr`, which run `gh pr list`); keep it
+  (`actions::delete_branch_merged_by_pr` and the read-only `evidence::branch_evidence_with_pr` / `worktree_evidence_with_pr`, which run `gh pr list`; the plain `branch_evidence` and `worktree_evidence`, and the MCP tools over them, make no network call and must stay that way); keep it
   behind that feature, look the evidence up inside the function rather than accepting it as a parameter, and test it through the
   private lookup seam. The other opt-in is `archive-cleanup`
   (`actions::archived_backup_cleanup`, which runs `gh repo view`); it is the only action allowed to use `--force`, and only after a

@@ -45,6 +45,31 @@ refuses when `gh` is missing, signed out or returns anything unexpected, and the
 as everywhere else. A forged "merged" pull request can only vouch for a commit that GitHub reports as the head of a pull request merged
 on the repository's own remote. Without the feature the crate makes no network call except a fetch the caller asks for.
 
+## Read-only evidence: branch and worktree
+
+`worktree-core` has `evidence::branch_evidence` and `evidence::worktree_evidence`, exposed as the MCP tools of the same names. They answer "is the work
+here already on the default branch?" and never write: they use git plumbing with `GIT_OPTIONAL_LOCKS=0`, compare object ids rather than reading file
+contents through filters, textconv or external diff, switch configured filters and fsmonitor off for `git status`, bound every call by time and output
+size, and take branch names and paths only after validation (a branch name is checked as a ref and passed fully qualified; a worktree must be one git
+lists for the repository and must not be a symlink or junction). They make no network call; the optional GitHub proof (`*_with_pr`, feature
+`pr-merge-check`) is not reachable from the CLI or MCP server. A repository with a promisor remote (partial clone) is refused, because a missing object
+could trigger a fetch through a transport the repository configures.
+
+The verdicts fail closed: any doubt gives `unknown` or a lower verdict, never `allOnDefault` or `superseded`, and a worktree with uncommitted work is never
+plain `superseded`.
+
+### Known limitations of the evidence tools
+
+- **Advice, not permission.** Every delete action re-checks provability itself; a verdict is never accepted as proof by a write tool.
+- **Patch equivalence is lossy.** `git cherry` ignores whitespace changes and does not notice a later revert on the default branch. The reasons say so and
+  the files list shows where today's content differs.
+- **Uncommitted work is listed, not compared.** `superseded-but-dirty` does not say whether the edits are already on the default branch.
+- **Commits reachable only from a worktree's HEAD reflog are not flagged**; amend and rebase leave such commits in nearly every worktree.
+- **A worktree with a submodule is `unknown`.** `git status` would otherwise run inside the submodule under its own configuration.
+- **A registered worktree outside the configured `--root` folders can be inspected** through `worktree_evidence`, as `compare_file` and `remove_worktree` can; core
+  only requires a verified, registered worktree of an allowed repository.
+- **Only a Windows machine has run the Windows-specific parts** (junctions), and only CI the Unix-only parts (unreadable directories, non-UTF-8 names).
+
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems. Use GitHub's private reporting instead:
