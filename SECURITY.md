@@ -70,8 +70,10 @@ plain `superseded`.
 - **Uncommitted work is listed, not compared.** `superseded-but-dirty` does not say whether the edits are already on the default branch.
 - **Commits reachable only from a worktree's HEAD reflog are not flagged**; amend and rebase leave such commits in nearly every worktree.
 - **A worktree with a submodule is `unknown`.** `git status` would otherwise run inside the submodule under its own configuration.
-- **A registered worktree outside the configured `--root` folders can be inspected** through `worktree_evidence`, as `compare_file` and `remove_worktree` can; core
-  only requires a verified, registered worktree of an allowed repository.
+- **A registered worktree outside the configured `--root` folders can still be judged** through `worktree_evidence`. The MCP server then marks the result
+  `outsideRoots` and leaves out the names of its uncommitted files (totals stay) and git's own message when they cannot be read. Everything that belongs to the
+  allowed repository is still shown: the worktree's path, branch, lock reason, commits and the names of committed files. `compare_file` and `remove_worktree`
+  still act on such a worktree; core only requires a verified, registered worktree of an allowed repository.
 - **Only a Windows machine has run the Windows-specific parts** (junctions), and only CI the Unix-only parts (unreadable directories, non-UTF-8 names).
 
 ## Reporting a vulnerability
