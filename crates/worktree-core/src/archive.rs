@@ -5,9 +5,8 @@
 //! safety net before cleanup instead of "push it first". The answer is looked up inside that action, never passed in by
 //! a caller, so a caller cannot fake it. This is a network call (`gh repo view`) and only ever happens on request.
 
-use crate::gh::find_gh;
+use crate::gh;
 use crate::git;
-use std::process::Command;
 use std::time::Duration;
 
 /// What GitHub says about the repository.
@@ -43,11 +42,11 @@ pub fn parse(json: &str) -> Result<RepoInfo, String> {
     Ok(RepoInfo { archived, default_branch })
 }
 
-/// Ask GitHub, through `gh` run in the repository, about the repository. Read-only.
+/// Ask GitHub, through `gh`, about the repository its `origin` remote names. Read-only. `gh` never runs inside the repository and must
+/// not live in it (see `gh::command`).
 pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
-    let mut c = Command::new(find_gh()?);
-    // GH_REPO would override the repository gh finds from the folder, so a stray variable could make an unrelated repository answer
-    c.current_dir(repo).env_remove("GH_REPO").args(["repo", "view", "--json", "isArchived,defaultBranchRef"]);
+    let (mut c, slug) = gh::command(repo)?;
+    c.args(["repo", "view", &slug, "--json", "isArchived,defaultBranchRef"]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
     if !o.ok {
         return Err(format!("gh could not look up the repository: {}", o.stderr.trim()));

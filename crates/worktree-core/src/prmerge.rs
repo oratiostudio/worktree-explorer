@@ -7,10 +7,9 @@
 //! The evidence is looked up *inside* the action that deletes (`actions::delete_branch_merged_by_pr`), never passed in by a caller,
 //! so a caller cannot fake it. This is the only network call in the crate other than a fetch the caller asks for.
 
-use crate::gh::find_gh;
+use crate::gh;
 use crate::git;
 use serde::Deserialize;
-use std::process::Command;
 use std::time::Duration;
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -39,14 +38,14 @@ pub fn proves<'a>(prs: &'a [MergedPr], full_tip: &str, default_branch: &str) -> 
     prs.iter().find(|p| p.head_ref_oid.eq_ignore_ascii_case(full_tip) && p.base_ref_name == default_branch)
 }
 
-/// Ask GitHub, through `gh` run in the repository, for the merged pull requests whose head branch is `branch`. Read-only.
+/// Ask GitHub, through `gh` (never run inside the repository, see `gh::command`), for the merged pull requests whose head branch is
+/// `branch` in the repository the `origin` remote names. Read-only.
 pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
     if branch.starts_with('-') {
         return Err("refusing a branch name that looks like an option".into());
     }
-    let mut c = Command::new(find_gh()?);
-    c.current_dir(repo)
-        .args(["pr", "list", "--state", "merged", "--limit", "30", "--json", "number,headRefOid,baseRefName", "--head", branch]);
+    let (mut c, slug) = gh::command(repo)?;
+    c.args(["pr", "list", "--repo", &slug, "--state", "merged", "--limit", "30", "--json", "number,headRefOid,baseRefName", "--head", branch]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
     if !o.ok {
         return Err(format!("gh could not list pull requests: {}", o.stderr.trim()));
