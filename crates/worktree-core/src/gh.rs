@@ -130,13 +130,13 @@ mod tests {
         std::fs::create_dir_all(&tools).unwrap();
         std::os::unix::fs::symlink(&good, tools.join("gh")).unwrap();
         let path = std::env::join_paths([tools]).unwrap();
-        let err = find_gh_in(&path, &[repo.clone()]).unwrap_err();
+        let err = find_gh_in(&path, std::slice::from_ref(&repo)).unwrap_err();
         assert!(err.contains("inside the repository"), "{err}");
         // and a folder that is itself a link into the repository
         let dir = t.0.join("alias-bin");
         std::os::unix::fs::symlink(repo.join("tools"), &dir).unwrap();
         let path = std::env::join_paths([dir]).unwrap();
-        assert!(find_gh_in(&path, &[repo]).is_err());
+        assert!(find_gh_in(&path, std::slice::from_ref(&repo)).is_err());
     }
 
     #[test]
