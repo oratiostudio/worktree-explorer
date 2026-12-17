@@ -541,12 +541,20 @@ fn archived_backup_cleanup_with(
             Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
         }
     }
+    let mut stale_summary = None;
     if plan.stale {
         let planned: Vec<(String, String)> = plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect();
-        match remove_planned_stale_records(repo, &planned) {
-            Ok((_, more)) => notes.extend(more),
-            Err(e) => notes.push(format!("did not remove the stale worktree records: {e}")),
-        }
+        let outcome = match remove_planned_stale_records(repo, &planned) {
+            Ok((n, more)) => {
+                notes.extend(more);
+                Ok(n)
+            }
+            Err(e) => {
+                notes.push(format!("did not remove the stale worktree records: {e}"));
+                Err(e)
+            }
+        };
+        stale_summary = Some(stale_records_summary(planned.len(), &outcome));
     }
     // The default can change while we work (origin/HEAD moved): it is read again right before EACH deletion, must be a real local branch
     // (a stale origin/HEAD names one that is not, which would protect nothing), and what it names is never deleted.
@@ -597,14 +605,27 @@ fn archived_backup_cleanup_with(
     if !patches.is_empty() {
         message.push_str(&format!(". Uncommitted changes saved as: {}", patches.join(", ")));
     }
-    if plan.stale {
-        message.push_str(". Missing worktree records were pruned; that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)");
+    if let Some(s) = stale_summary {
+        message.push_str(&format!(". {s}"));
     }
     if !notes.is_empty() {
         message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
     }
     let undo = format!("git -C {} fetch {} 'refs/heads/*:refs/heads/restored/*'", sh_quote(repo), sh_quote(&bundle));
     ActionResult { ok: notes.is_empty(), message, undo: Some(undo) }
+}
+
+/// The part of the result message about missing worktree records: `total` were planned, and `outcome` is how many were removed, or why
+/// the removal did not run. It claims only what happened; the reasons for any record left are in the notes.
+#[cfg(feature = "archive-cleanup")]
+fn stale_records_summary(total: usize, outcome: &Result<usize, String>) -> String {
+    const ONLY_BOOKKEEPING: &str = "that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)";
+    match outcome {
+        Ok(n) if *n >= total => format!("Removed {n} missing worktree record(s); {ONLY_BOOKKEEPING}"),
+        Ok(0) => format!("None of the {total} missing worktree record(s) was removed (see what did not go through)"),
+        Ok(n) => format!("Removed {n} of {total} missing worktree record(s), the rest were kept (see what did not go through); {ONLY_BOOKKEEPING}"),
+        Err(_) => format!("The {total} missing worktree record(s) were not removed (see what did not go through)"),
+    }
 }
 
 /// Create `path` exclusively and write `bytes` to it. It never overwrites and never follows a symlink, a dangling one included.
@@ -1550,6 +1571,7 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(res.ok, "{}", res.message);
         assert!(!g(&fx.repo, &["worktree", "list"]).contains("gone"), "stale record pruned");
+        assert!(res.message.contains("Removed 1 missing worktree record(s)"), "{}", res.message);
         assert!(!fx.branch_exists("gone-wt"));
     }
 
@@ -1934,6 +1956,55 @@ mod archive_tests {
         let (removed, notes) = remove_planned_stale_records(fx.r(), &[(gone.to_str().unwrap().replace('\\', "/"), head)]).unwrap();
         assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
         assert!(!admin_dir(&fx, "rel-wt").exists(), "the planned record with a relative gitdir is gone");
+    }
+
+    #[test]
+    fn the_message_says_how_many_stale_records_were_really_removed() {
+        // two stale records; the lookup GitHub is asked through right before the removals locks one of them, so only one can go
+        let fx = fixture("stalecount");
+        for name in ["gone-a", "gone-b"] {
+            g(&fx.repo, &["worktree", "add", "-q", "-b", name, fx.root.join(name).to_str().unwrap(), "main"]);
+            std::fs::remove_dir_all(fx.root.join(name)).unwrap();
+        }
+        let lock_b = admin_dir(&fx, "gone-b").join("locked");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|r| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::write(&lock_b, "locked after planning\n").unwrap();
+            }
+            archived(r)
+        });
+        assert!(!res.ok, "{}", res.message);
+        assert!(res.message.contains("Removed 1 of 2 missing worktree record(s)"), "{}", res.message);
+        assert!(!res.message.contains("were pruned"), "it claims more than happened: {}", res.message);
+        assert!(res.message.contains("was locked after planning"), "{}", res.message);
+
+        // nothing removed: say so, never "pruned"
+        let fx = fixture("stalenone");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "gone-c", fx.root.join("gone-c").to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(fx.root.join("gone-c")).unwrap();
+        let lock_c = admin_dir(&fx, "gone-c").join("locked");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|r| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::write(&lock_c, "locked after planning\n").unwrap();
+            }
+            archived(r)
+        });
+        assert!(!res.ok, "{}", res.message);
+        assert!(res.message.contains("None of the 1 missing worktree record(s) was removed"), "{}", res.message);
+        assert!(!res.message.contains("were pruned"), "{}", res.message);
+    }
+
+    #[test]
+    fn the_stale_record_summary_only_claims_what_happened() {
+        assert!(stale_records_summary(2, &Ok(2)).starts_with("Removed 2 missing worktree record(s)"));
+        assert!(stale_records_summary(3, &Ok(1)).starts_with("Removed 1 of 3 missing worktree record(s)"));
+        assert!(stale_records_summary(1, &Ok(0)).starts_with("None of the 1 missing worktree record(s) was removed"));
+        let skipped = stale_records_summary(2, &Err("boom".into()));
+        assert!(skipped.contains("were not removed") && !skipped.contains("Removed 2"), "{skipped}");
     }
 
     #[test]
