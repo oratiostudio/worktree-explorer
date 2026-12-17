@@ -441,3 +441,75 @@ fn a_partial_clone_is_not_inspected() {
     assert!(ev.changes.is_none());
     assert!(has(&ev, "partial clone"), "{:?}", ev.reasons);
 }
+
+#[test]
+fn a_clean_tree_with_a_merge_in_progress_is_superseded_but_dirty() {
+    let (f, wt) = merged("mergehead");
+    // a merge left with nothing to resolve and no change to the tree: only MERGE_HEAD records it
+    let gitdir = PathBuf::from(g(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]));
+    let head = g(&wt, &["rev-parse", "HEAD"]);
+    std::fs::write(gitdir.join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let ev = f.ev(&wt);
+    let c = ev.changes.as_ref().unwrap();
+    assert!(c.tracked.is_empty() && c.untracked.is_empty() && c.conflicted == 0);
+    assert_eq!(ev.verdict, WorktreeVerdict::SupersededButDirty, "{:?}", ev.reasons);
+    assert!(has(&ev, "a merge is in progress"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn a_worktree_with_a_submodule_is_unknown() {
+    let f = fixture("submodule");
+    let head = g(&f.repo, &["rev-parse", "HEAD"]);
+    g(&f.repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},sub")]);
+    g(&f.repo, &["commit", "-q", "-m", "submodule"]);
+    let wt = f.add("feat", "main");
+    commit(&wt, "a.txt", "a\nfeat\n", "feat");
+    g(&f.repo, &["merge", "-q", "--ff-only", "feat"]);
+    let ev = f.ev(&wt);
+    assert_eq!(ev.branch_evidence.as_ref().unwrap().verdict, Verdict::AllOnDefault);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "submodules"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn an_unborn_branch_is_unknown() {
+    let f = fixture("unborn");
+    let wt = f.add("feat", "main");
+    g(&wt, &["checkout", "-q", "--orphan", "fresh"]);
+    let ev = f.ev(&wt);
+    assert_eq!(ev.branch.as_deref(), Some("fresh"));
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+}
+
+#[test]
+fn a_registered_worktree_folder_that_is_a_link_is_refused() {
+    let (f, wt) = merged("reglink");
+    let real = f.root.join("real");
+    std::fs::rename(&wt, &real).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(wt.to_str().unwrap().replace('/', "\\"))
+            .arg(real.to_str().unwrap().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &wt).unwrap();
+    // naming the real folder resolves to the registered (linked) path, which must still be refused
+    let e = worktree_evidence(f.r(), s(&real)).unwrap_err();
+    assert!(e.contains("registered worktree folder is a symlink or junction"), "{e}");
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&wt);
+}
+
+#[test]
+fn the_bare_repository_itself_is_refused() {
+    let f = fixture("bare");
+    let bare = f.root.join("bare.git");
+    g(&f.root, &["clone", "-q", "--bare", s(&f.repo), s(&bare)]);
+    let e = worktree_evidence(s(&bare), s(&bare)).unwrap_err();
+    assert!(e.contains("bare repository"), "{e}");
+}

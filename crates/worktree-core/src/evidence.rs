@@ -747,6 +747,9 @@ fn is_link(p: &std::path::Path) -> bool {
     false
 }
 
+/// Timeouts: every git subprocess is bounded by GIT_TIMEOUT and the output limit. The few direct file-system probes made here
+/// (lstat, canonicalize, exists, reading a gitdir file) are plain std::fs calls with no timeout of their own; on a stalled network
+/// share they block for as long as the operating system lets them.
 fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Result<BranchEvidence, String>) -> Result<WorktreeEvidence, String> {
     if path.is_empty() {
         return Err("worktree path is empty".into());
