@@ -76,6 +76,37 @@ plain `superseded`.
   still act on such a worktree; core only requires a verified, registered worktree of an allowed repository.
 - **Only a Windows machine has run the Windows-specific parts** (junctions), and only CI the Unix-only parts (unreadable directories, non-UTF-8 names).
 
+## Starting Claude Code: "Fix with Claude…"
+
+The desktop app's **Fix with Claude…** button starts the Claude Code CLI (`claude`) in a terminal window, in the repository's folder, with the
+prompt from `docs/ai-cleanup.md` as its one argument. It runs only when you click it. The app does not change Claude's settings, passes no
+option that skips Claude's permission prompts, and does nothing to the repository itself. The prompt tells Claude to remove things only
+through the guarded MCP tools, which need `--allow-writes`.
+
+- **Nothing goes through a shell unquoted.** On Windows `claude.exe` is started directly with the prompt as one quoted argument. On macOS and
+  Linux a terminal has to be given a command, so the app writes a small script to the temporary folder (owner-only, never over an existing
+  file, every value in single quotes) that removes itself and then becomes `claude`.
+- **Only a plain folder name goes into the prompt** (letters, digits, spaces and `. _ - +`, at most 100 characters). For a folder name with
+  anything else (an accent stored as a separate combining character counts) nothing is started, because the name becomes part of text
+  Claude reads as instructions; the app offers the prompt with `<name>` left for you to fill in.
+- **`claude` must be `claude.exe`/`claude` in an absolute PATH folder or a usual install folder** (`~/.local/bin`, `~/.claude/local`,
+  `/opt/homebrew/bin`, `/usr/local/bin`), **and not inside the repository or any of its worktrees**. Otherwise, or when the program or the
+  terminal fails to start, the app offers the prompt to copy. A `claude.cmd` wrapper (an npm install on Windows) is not used.
+
+Known limitations:
+
+- **Claude Code runs in the repository with your account and your settings.** It reads that repository's own Claude files (`CLAUDE.md`,
+  `.claude/`), as it would if you started it there yourself; whether to trust the folder is Claude Code's own question to you. If you have
+  set Claude Code to act without asking, it will.
+- **The prompt asks, it does not enforce.** The session is an ordinary Claude Code session: besides the MCP tools it has Claude Code's own
+  tools (its shell among them), under Claude Code's own permission prompts and your settings. The app's safety checks cover only what goes
+  through the MCP tools; a `git worktree remove` that Claude runs in its own shell, if you allow it, is not checked by this project.
+- **A plain folder name can still read like a sentence.** The name check stops quotes and line breaks, not words.
+- **The launch script can be left behind** in the temporary folder if the terminal never runs it. It holds the repository's path and the prompt.
+- **Only the Windows launch has been run for real.** The macOS (`Terminal`) and Linux (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
+  `xfce4-terminal`, `xterm`) launches are covered by tests of the script and by CI builds, not by a terminal actually opening.
+- **The app does not check that the MCP server is connected.** Without it Claude says it has no such tools.
+
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems. Use GitHub's private reporting instead:

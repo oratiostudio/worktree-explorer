@@ -41,6 +41,7 @@ export interface Snapshot {
 export interface RepoRef { path: string; name: string; viaWorktree: boolean }
 
 export interface Proc { pid: number; command: string; cwd: string; kind: "agent" | "editor" | "shell" | "other"; label: string }
+export interface ClaudeLaunch { launched: boolean; reason: string | null; prompt: string }
 export interface ActionResult { ok: boolean; message: string; undo: string | null }
 
 export type CompareSource = "workingTree" | "committed";

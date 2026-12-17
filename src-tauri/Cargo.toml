@@ -19,3 +19,10 @@ worktree-core = { path = "../crates/worktree-core", features = ["archive-cleanup
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+
+# Only to start Claude Code in a console window of its own ("Fix with Claude…"); see src/claude.rs.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }

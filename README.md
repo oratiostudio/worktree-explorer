@@ -49,6 +49,11 @@ shell commands are shown, and nothing runs until you confirm.
 - **Topology** and **History** views drawn with Mermaid; **light / dark / dimmed / system** themes using
   GitHub's Primer design tokens, and diagrams re-theme live.
 
+- **Fix with Claude…** — one button per repository opens [Claude Code](https://claude.com/claude-code) in a terminal in that repository,
+  started on the cleanup prompt from [docs/ai-cleanup.md](docs/ai-cleanup.md). The prompt asks Claude to review first and to remove only the
+  rows you approve, through the guarded MCP tools; it is an ordinary Claude Code session, under Claude's own permission prompts. If Claude
+  Code or a terminal cannot be found or started, the app offers the prompt to copy instead. **First time?** shows
+  the one command that adds the MCP server. See [SECURITY.md](SECURITY.md).
 - **Archived repositories** — press **Check if archived** on the Cleanup tab (it asks GitHub through `gh`). For an archived repo the app can
   **back up every local branch with `git bundle`, verify it, save uncommitted edits as a patch, and then clean up**, since nothing can be
   pushed any more. See [SECURITY.md](SECURITY.md).
@@ -249,7 +254,8 @@ Rules that hold however the server is started:
 ### Cleaning up with AI
 
 Ask Claude to review old worktrees and branches with the evidence tools, then clean up with the guarded ones. A prompt to start from is in
-[docs/ai-cleanup.md](docs/ai-cleanup.md). The evidence is advice, not permission:
+[docs/ai-cleanup.md](docs/ai-cleanup.md); the desktop app's **Fix with Claude…** button starts Claude Code on that same prompt. The evidence is
+advice, not permission:
 
 - **`allOnDefault` / `superseded`**: a rule named in `reasons` shows the work is already on the default branch.
 - **`partlyOnDefault`, `uniqueWork`, `unique-work`**: some or all of it exists nowhere else. Keep it, or commit or move it first.
@@ -310,11 +316,8 @@ settings and what is still to do.
 
 Ideas that are not built yet, roughly in the order they would be useful:
 
-- **Hand a worktree to Claude Code.** The MCP server above lets Claude *read* your repos and do guarded cleanup, but the app cannot yet start
-  an agent itself. A **Fix with Claude…** button would open Claude Code (`claude`) in a chosen worktree with a prompt built from what the app
-  already knows (for example: "this worktree has 514 deleted files and no upstream; decide whether the work is superseded by `main`, and
-  commit, discard or move it"). It would only start the CLI in a terminal for you to watch and approve; the app would not run it unattended
-  or give it extra write access.
+- **A prompt for one worktree.** **Fix with Claude…** starts Claude Code on the whole repository. A per-worktree version would build the prompt
+  from what the app already knows about that worktree (for example: "this worktree has 514 deleted files and no upstream").
 - **"Is this superseded?" evidence in the app.** The MCP server already has it (`branch_evidence`, `worktree_evidence`); the desktop app does not
   show it yet. An optional GitHub merged-pull-request proof exists in `worktree-core` behind the `pr-merge-check` feature but is not wired to MCP or the UI.
 - **Archive-aware bulk cleanup in the CLI and MCP server**, once the desktop flow has been used for a while.
