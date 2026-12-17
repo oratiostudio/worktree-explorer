@@ -36,6 +36,7 @@ These are accepted and documented rather than open bugs. Reports that only resta
 - **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
 - **`gh` must be `gh.exe`/`gh` in an absolute PATH folder, and not inside the repository or any of its worktrees** (a link that leads into one counts). It still runs in the repository, so it picks the remote itself.
 - **A worktree folder that is a link or reparse point (OneDrive placeholders too) refuses the cleanup**; its parent folders are not checked.
+- **`gh` and `git` run with your PATH as it is.** `gh` starts `git` itself, so a PATH that names a folder inside a repository can still make that repository's own programs run. Keep repository folders off PATH.
 - **`lsof` and `ps` come from system folders, else absolute PATH folders outside the inspected repositories.**
 
 ## Opt-in network check: squash-merged branches
