@@ -324,7 +324,7 @@ struct ArchivePlan {
 /// 4. each worktree with tracked edits gets a `git diff HEAD --binary` patch next to the bundle, and the patch must be written.
 ///
 /// Only then are worktrees removed (`--force` is used only for a worktree whose edits are saved in a patch) and local branches deleted
-/// with `branch -D`. The default branch, the branch of the main checkout, remote branches and stashes are never touched. The result's
+/// with `update-ref -d` against the exact backed-up commit, so a branch that moved in between is kept. The default branch, the branch of the main checkout, remote branches and stashes are never touched. The result's
 /// `undo` is a command that restores every branch from the bundle under `refs/heads/restored/`.
 #[cfg(feature = "archive-cleanup")]
 pub fn archived_backup_cleanup(repo: &str, backup_dir: &str, acknowledged: bool, ack_no_process_check: bool) -> ActionResult {
