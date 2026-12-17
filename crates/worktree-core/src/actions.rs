@@ -665,8 +665,13 @@ fn archived_backup_cleanup_with(
     if !notes.is_empty() {
         message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
     }
-    // a Windows path holds no double quote or control character, so there is always a command; should there not be, the backup path is in the message
+    // on Windows a path with `$`, `%`, a backtick or a double quote has no command that is right in both shells: then say how to restore by hand
     let undo = undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("fetch"), Word::Val(&bundle), Word::Val("refs/heads/*:refs/heads/restored/*")]);
+    if undo.is_none() {
+        message.push_str(&format!(
+            ". No undo command can be written safely for this shell; to restore the branches, run git fetch with the backup bundle above inside {repo}, using the refspec refs/heads/*:refs/heads/restored/*"
+        ));
+    }
     ActionResult { ok: notes.is_empty(), message, undo }
 }
 
@@ -1740,6 +1745,21 @@ mod archive_tests {
         assert!(undo.contains("fetch") && undo.contains(".bundle"), "{undo}");
         g(&fx.repo, &["fetch", "-q", bundles[0].to_str().unwrap(), "refs/heads/*:refs/heads/restored/*"]);
         assert_eq!(g(&fx.repo, &["rev-parse", "restored/local-only"]), tip);
+    }
+
+    #[test]
+    fn a_path_no_windows_shell_can_quote_still_tells_how_to_restore_the_backup_by_hand() {
+        // `$` in the repository path: on Windows no undo command is written, and the result must still say how to use the bundle
+        let fx = fixture("by$hand");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        if cfg!(windows) {
+            assert!(res.undo.is_none(), "{:?}", res.undo);
+            assert!(res.message.contains("No undo command can be written safely") && res.message.contains("refs/heads/restored/*"), "{}", res.message);
+            assert!(res.message.contains(".bundle"), "the backup path stays in the message: {}", res.message);
+        } else {
+            assert!(res.undo.is_some() && !res.message.contains("No undo command"), "{}", res.message);
+        }
     }
 
     #[test]
