@@ -232,6 +232,7 @@ Claude Desktop (`claude_desktop_config.json`):
 | --- | --- | --- |
 | `list_repos`, `repo_snapshot`, `active_processes` | no | Inspect repos, worktrees, branches, safety status and live processes |
 | `compare_file` | no | Compare one file across a repo's worktrees (same path only): state per worktree and a unified diff for text files. Binary and large files are compared but never returned |
+| `branch_evidence`, `worktree_evidence` | no | Read-only "is this superseded?" evidence for one branch or worktree: which commits are already on the default branch (ancestry, `git cherry`), which changed files are identical there today, and for a worktree its uncommitted work. Returns a `verdict` and `reasons`. Advice only: see [Cleaning up with AI](#cleaning-up-with-ai) |
 | `remove_worktree`, `delete_branch`, `prune_worktrees` | yes | Guarded cleanup; each needs a `reason`, which is written to the server's stderr log |
 
 Rules that hold however the server is started:
@@ -242,6 +243,19 @@ Rules that hold however the server is started:
 - Repo content (branch names, commit messages) reaches the model, so treat it as untrusted. Refusals come from the code, not the model.
 - Destructive tools carry `destructiveHint`, so clients that confirm tool calls will ask you first. Keep that on; enable
   `--allow-writes` only for sessions where you want cleanup.
+
+### Cleaning up with AI
+
+Ask Claude to review old worktrees and branches with the evidence tools, then clean up with the guarded ones. A prompt to start from is in
+[docs/ai-cleanup.md](docs/ai-cleanup.md). The evidence is advice, not permission:
+
+- **`allOnDefault` / `superseded`**: a rule named in `reasons` shows the work is already on the default branch.
+- **`partlyOnDefault`, `uniqueWork`, `unique-work`**: some or all of it exists nowhere else. Keep it, or commit or move it first.
+- **`superseded-but-dirty`**: every commit is on the default branch, but uncommitted changes would be lost. Nothing compares them with the default branch.
+- **`unknown`**: the tool could not decide (a git failure, a partial clone, a locked or missing worktree, the main checkout, a submodule, ...). Treat it as keep.
+
+The evidence tools make no network call and never write. A merge that only GitHub can prove (a squash merge whose content later changed) is not seen
+by them, so `delete_branch` still has the final say.
 
 ## Integrations
 
@@ -299,8 +313,8 @@ Ideas that are not built yet, roughly in the order they would be useful:
   already knows (for example: "this worktree has 514 deleted files and no upstream; decide whether the work is superseded by `main`, and
   commit, discard or move it"). It would only start the CLI in a terminal for you to watch and approve; the app would not run it unattended
   or give it extra write access.
-- **"Is this superseded?" evidence.** For an old worktree or branch, show whether each commit is patch-equivalent to something already in the
-  default branch, which files differ from `main` today, and whether a merged pull request covers it, so the decision does not need a shell.
+- **"Is this superseded?" evidence in the app.** The MCP server already has it (`branch_evidence`, `worktree_evidence`); the desktop app does not
+  show it yet. An optional GitHub merged-pull-request proof exists in `worktree-core` behind the `pr-merge-check` feature but is not wired to MCP or the UI.
 - **Archive-aware bulk cleanup in the CLI and MCP server**, once the desktop flow has been used for a while.
 
 ## Platform support

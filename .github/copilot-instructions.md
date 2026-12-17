@@ -19,3 +19,11 @@ Do raise a finding for a way to lose data **without** a prior verified backup, t
 or to weaken a check that exists today. Please read `SECURITY.md` and the existing tests before commenting on this feature.
 
 `gh repo view --json` takes `defaultBranchRef` (not `defaultBranchRefName`); this was verified against the installed `gh`.
+
+## Branch and worktree evidence (`crates/worktree-core/src/evidence.rs`)
+
+These functions are read-only advice (`allOnDefault`, `superseded`, ...), exposed as MCP tools. Their documented limitations are in `SECURITY.md` under
+"Known limitations of the evidence tools". Do **not** raise a new finding for: patch ids ignoring whitespace or later reverts; uncommitted work being
+listed but not compared with the default branch; reflog-only commits; a worktree with a submodule being `unknown`; a registered worktree outside the
+configured roots being inspectable; or tests that are gated to one operating system. Do raise a finding for any write, any network call or repository-supplied
+program in the default (non-feature) path, an option-injection or path-traversal route, or any way a doubtful case can end in `allOnDefault` or `superseded`.
