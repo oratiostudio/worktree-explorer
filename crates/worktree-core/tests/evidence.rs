@@ -5,9 +5,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use worktree_core::evidence::{branch_evidence, BranchEvidence, Verdict, MAX_COMMITS, MAX_FILES};
 
+/// The null device, as git on this platform accepts it for `GIT_CONFIG_GLOBAL`.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// A fixture git command that ignores the developer's global and system config (an excludesFile, hooksPath or autocrlf there would
+/// otherwise change what the fixtures commit), with the few settings the fixtures need passed explicitly.
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C")
+    c.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"]);
     c
@@ -614,4 +627,59 @@ fn a_submodule_change_hidden_by_ignore_all_is_never_all_on_default() {
     assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
     assert_eq!(ev.verdict, Verdict::PartlyOnDefault);
     assert!(has(&ev, "submodule pointer"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn fixture_git_ignores_the_developers_global_config() {
+    // a global excludesFile ignoring *.bin (or a hooksPath, or autocrlf) would change what the fixtures commit; the fixture command must
+    // read only the repository's own config (Git for Windows always ships a system config, so this fails there without the isolation)
+    let f = empty_fixture("isolated");
+    let out = git(&f.repo).args(["config", "--list", "--show-scope"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let scopes = String::from_utf8_lossy(&out.stdout);
+    assert!(!scopes.lines().any(|l| l.starts_with("global") || l.starts_with("system")), "{scopes}");
+    assert!(scopes.lines().any(|l| l == "command\tuser.name=t"), "sanity: the fixture's own settings still apply: {scopes}");
+}
+
+#[test]
+fn a_partial_clone_never_fetches_missing_objects() {
+    // source: feat has a commit, main has its cherry-pick, so `git cherry` and `--numstat` both need blob contents; main moves first, so
+    // the cherry-pick can never be the very same commit (same parent, tree and second) and fast-forward the comparison away
+    let src = fixture("lazy");
+    src.write("a.txt", "a\nfeat\n");
+    src.commit("feat");
+    g(&src.repo, &["checkout", "-q", "main"]);
+    src.write("b.txt", "b\nmain\n");
+    src.commit("main");
+    g(&src.repo, &["cherry-pick", "feat"]);
+    g(&src.repo, &["config", "uploadpack.allowFilter", "true"]);
+
+    // a blobless bare clone: every blob is missing and would be fetched on demand from the promisor remote
+    let clone = src.root.join("clone.git");
+    let url = format!("file://{}", src.repo.to_str().unwrap().replace('\\', "/"));
+    let url = if url.starts_with("file:///") { url } else { url.replacen("file://", "file:///", 1) };
+    g(&src.root, &["clone", "-q", "--bare", "--filter=blob:none", &url, clone.to_str().unwrap()]);
+    let cl = clone.to_str().unwrap();
+    assert_eq!(g(&clone, &["config", "remote.origin.promisor"]), "true", "sanity: the clone must be a partial clone");
+
+    // point the promisor remote at ssh with a repository-configured ssh program that leaves a marker and fails
+    let marker = src.root.join("marker-ssh");
+    let script = src.root.join("ssh.sh");
+    std::fs::write(&script, format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.to_str().unwrap().replace('\\', "/"))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    g(&clone, &["config", "remote.origin.url", "ssh://example.invalid/repo.git"]);
+    g(&clone, &["config", "core.sshCommand", &format!("sh '{}'", script.to_str().unwrap().replace('\\', "/"))]);
+
+    // the trap is live: a plain `git cherry` lazily fetches and runs the configured ssh program
+    let _ = git(&clone).args(["cherry", "main", "feat"]).output().unwrap();
+    assert!(marker.exists(), "sanity: a lazy fetch must run the configured ssh program, or this test proves nothing");
+    std::fs::remove_file(&marker).unwrap();
+
+    let ev = branch_evidence(cl, "feat").unwrap();
+    assert!(!marker.exists(), "a missing object was fetched from the promisor remote");
+    assert_eq!(ev.verdict, Verdict::Unknown, "a missing object must fail closed: {:?}", ev.reasons);
 }

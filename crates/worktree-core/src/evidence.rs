@@ -2,10 +2,13 @@
 //!
 //! `branch_evidence` answers it from git alone: whether the branch tip is an ancestor of the default branch, which unique commits have a
 //! patch-equivalent commit there (`git cherry`), and, for every file the branch changed since the merge-base, whether the default branch holds
-//! the same blob today. A human or Claude can decide a cleanup from it without a shell. Nothing here writes to the repository, runs a program
-//! the repository configures, or reads file contents: only object ids and tree diffs between commits are compared, so no clean/smudge filter,
-//! textconv or external diff can run. The verdict fails closed: any git failure, a missing branch or default branch, or unusual history gives
-//! `Verdict::Unknown`, never a guess toward `AllOnDefault`.
+//! the same blob today. A human or Claude can decide a cleanup from it without a shell. Nothing here writes to the repository or runs a
+//! program the repository configures. Whether a file is the same on both sides is decided from object ids alone; blob contents are read
+//! only as raw objects, by `git cherry` (patch ids) and `--numstat` (line counts), never through a clean/smudge filter, textconv or
+//! external diff. Missing objects are never fetched: in a partial clone a lazy fetch would be a network call through whatever transport
+//! (and `core.sshCommand`) the repository configures, so `GIT_NO_LAZY_FETCH` is set and a missing blob fails the call instead. The verdict
+//! fails closed: any git failure, a missing branch or default branch, or unusual history gives `Verdict::Unknown`, never a guess toward
+//! `AllOnDefault`.
 //!
 //! With the `pr-merge-check` feature, `branch_evidence_with_pr` also asks GitHub, through the same lookup as
 //! `actions::delete_branch_merged_by_pr`, for a merged pull request whose head commit is the branch tip. Without it no network call is made.
@@ -127,10 +130,12 @@ struct Out {
 }
 
 /// One read-only git call through the crate's hardened command (fsmonitor and hooks off, no prompts, no optional locks), with replace
-/// refs ignored so the commits compared are the real objects. Output past `MAX_GIT_OUTPUT` bytes fails the call.
+/// refs ignored so the commits compared are the real objects, and with lazy fetching off so a partial clone never reaches its promisor
+/// remote (a network call, through a transport the repository may configure); a missing object fails the call instead. Output past
+/// `MAX_GIT_OUTPUT` bytes fails the call.
 fn git_out(repo: &str, args: &[&str]) -> Result<Out, String> {
     let mut c = git::command(repo, true);
-    c.env("GIT_NO_REPLACE_OBJECTS", "1").args(args);
+    c.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(args);
     let o = git::exec_raw_limited(c, GIT_TIMEOUT, OUTPUT_LIMIT.with(|l| l.get())).map_err(|e| format!("git {} failed: {e}", args.first().copied().unwrap_or("")))?;
     Ok(Out { ok: o.ok, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
 }
