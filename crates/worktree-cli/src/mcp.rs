@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use worktree_core::actions;
 use worktree_core::compare::{self, FileState, Source};
+use worktree_core::evidence;
 use worktree_core::git;
 use worktree_core::proc;
 
@@ -249,6 +250,23 @@ impl Server<'_> {
                     "skippedWorktrees": c.skipped_worktrees, "versions": versions,
                 }))
             }
+            // Evidence tools: read-only, nothing logged (like the other read tools), and no network call (the CLI does not enable
+            // `pr-merge-check`). A core `Err` (an invalid branch name, a path that is not a registered worktree) is a tool error.
+            "branch_evidence" => {
+                only_args(args, &["repo", "branch"])?;
+                let repo = self.repo(args)?;
+                let branch = arg_req(args, "branch")?;
+                evidence_text(&evidence::branch_evidence(&repo, &branch)?, &["/commits", "/files"])
+            }
+            "worktree_evidence" => {
+                only_args(args, &["repo", "path"])?;
+                let repo = self.repo(args)?;
+                let path = arg_req(args, "path")?;
+                evidence_text(
+                    &evidence::worktree_evidence(&repo, &path)?,
+                    &["/branchEvidence/commits", "/branchEvidence/files", "/changes/tracked", "/changes/untracked"],
+                )
+            }
             "remove_worktree" => {
                 let repo = self.repo(args)?;
                 let path = arg_req(args, "path")?;
@@ -315,7 +333,7 @@ impl Server<'_> {
     }
 }
 
-const READ_TOOLS: [&str; 4] = ["list_repos", "repo_snapshot", "active_processes", "compare_file"];
+const READ_TOOLS: [&str; 6] = ["list_repos", "repo_snapshot", "active_processes", "compare_file", "branch_evidence", "worktree_evidence"];
 // No fetch tool on purpose: `git fetch` runs helpers named in a repo's own config (core.sshCommand,
 // credential.helper, ...), which a model must not be able to trigger. Fetch stays a CLI command.
 const WRITE_TOOLS: [&str; 3] = ["remove_worktree", "delete_branch", "prune_worktrees"];
@@ -350,7 +368,10 @@ fn action(r: actions::ActionResult) -> Result<(String, bool), String> {
 }
 
 fn json_text<T: serde::Serialize>(v: &T) -> Result<(String, bool), String> {
-    let mut s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    Ok((cap(serde_json::to_string_pretty(v).map_err(|e| e.to_string())?), false))
+}
+
+fn cap(mut s: String) -> String {
     if s.len() > MAX_RESULT_BYTES {
         let mut cut = MAX_RESULT_BYTES;
         while !s.is_char_boundary(cut) {
@@ -359,7 +380,83 @@ fn json_text<T: serde::Serialize>(v: &T) -> Result<(String, bool), String> {
         s.truncate(cut);
         s.push_str("\n... [truncated: result exceeded 200000 bytes]");
     }
-    Ok((s, false))
+    s
+}
+
+/// The schemas say `additionalProperties: false`; the evidence tools enforce it, so a misspelt or invented parameter (a "force" or a
+/// "reason") is refused instead of silently ignored.
+fn only_args(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let obj = args.as_object().ok_or("`arguments` must be an object")?;
+    if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unexpected argument; this tool takes only: {}", allowed.join(", ")));
+    }
+    Ok(())
+}
+
+/// A JSON object whose keys keep the order given (serde_json sorts `Value` maps unless `preserve_order` is enabled).
+struct Ordered<'a>(&'a [(&'a str, Value)]);
+
+impl serde::Serialize for Ordered<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in self.0 {
+            m.serialize_entry(k, v)?;
+        }
+        m.end()
+    }
+}
+
+/// Evidence as `{verdict, reasons, responseTruncated, [truncation], evidence}`, with the verdict and reasons lifted out of the core
+/// object so they come first and survive any cut. Past `MAX_RESULT_BYTES`, the lists named by `lists` (JSON pointers into the evidence)
+/// are cut to their first entries, halving until the result fits, and `truncation` says what was removed; the JSON stays valid. The
+/// verdict was computed by core over everything, so a cut list never changes it.
+fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[&str]) -> Result<(String, bool), String> {
+    let mut full = serde_json::to_value(ev).map_err(|e| e.to_string())?;
+    let obj = full.as_object_mut().ok_or("unexpected evidence shape")?;
+    let verdict = obj.remove("verdict").ok_or("evidence without a verdict")?;
+    let reasons = obj.remove("reasons").unwrap_or_else(|| json!([]));
+    let render = |evidence: Value, truncation: Option<Value>| -> Result<String, String> {
+        let mut fields = vec![("verdict", verdict.clone()), ("reasons", reasons.clone()), ("responseTruncated", json!(truncation.is_some()))];
+        if let Some(t) = truncation {
+            fields.push(("truncation", t));
+        }
+        fields.push(("evidence", evidence));
+        serde_json::to_string_pretty(&Ordered(&fields)).map_err(|e| e.to_string())
+    };
+    let s = render(full.clone(), None)?;
+    if s.len() <= MAX_RESULT_BYTES {
+        return Ok((s, false));
+    }
+    let longest = lists.iter().filter_map(|p| full.pointer(p)).filter_map(Value::as_array).map(Vec::len).max().unwrap_or(0);
+    let mut keep = longest / 2;
+    loop {
+        let mut e = full.clone();
+        let mut removed = serde_json::Map::new();
+        for p in lists {
+            if let Some(a) = e.pointer_mut(p).and_then(Value::as_array_mut) {
+                if a.len() > keep {
+                    removed.insert((*p).to_string(), json!(a.len() - keep));
+                    a.truncate(keep);
+                }
+            }
+        }
+        let note = json!({
+            "note": format!("the result exceeded {MAX_RESULT_BYTES} bytes, so the lists below were cut to their first {keep} entries; the verdict and reasons are complete and were computed over everything"),
+            "removedEntries": removed,
+        });
+        let s = render(e, Some(note))?;
+        if s.len() <= MAX_RESULT_BYTES {
+            return Ok((s, false));
+        }
+        if keep == 0 {
+            break;
+        }
+        keep /= 2;
+    }
+    // still too large with every list empty (very long strings): withhold the evidence, keep the verdict and reasons
+    let note = json!({"note": format!("the result exceeded {MAX_RESULT_BYTES} bytes even with every list cut, so the evidence object is withheld; the verdict and reasons are complete")});
+    Ok((cap(render(Value::Null, Some(note))?), false))
 }
 
 fn tool_result(text: &str, is_error: bool) -> Value {
@@ -398,6 +495,12 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
                     "from": {"type": "string", "description": "Worktree path to compare against (default: the repo's main checkout)"},
                     "source": {"type": "string", "enum": ["workingTree", "committed"], "description": "workingTree (default) includes uncommitted edits; committed compares each worktree's HEAD"}}),
              vec!["repo", "path"]),
+        read("branch_evidence", "Read-only evidence for whether the work on one local branch is already on the repo's default branch (compared with origin/<default> when that exists, else the local default). It checks ancestry, patch-equivalent commits (git cherry) and whether each file the branch changed is identical on the default branch today, and lists the unique commits and changed files. The result starts with `verdict` and `reasons`. Verdicts: allOnDefault (a rule named in reasons proved that everything on the branch is on the default branch), partlyOnDefault (some of it is, some is not), uniqueWork (none of the unique work is there), unknown (could not be decided; treat it as keep). Fails closed: any git failure, a missing branch or default branch, or a partial clone gives unknown, and nothing ever guesses toward allOnDefault. Uses local git data only: no network call and no GitHub lookup, so a merge GitHub knows about but git cannot prove is not seen. This is advice, not permission: delete_branch re-checks provability itself and may still refuse, and unknown means keep. An invalid branch name is refused; a branch that does not exist gives unknown.",
+             json!({"repo": repo_prop(), "branch": {"type": "string", "description": "Local branch name, e.g. feature/login (not a remote branch)"}}),
+             vec!["repo", "branch"]),
+        read("worktree_evidence", "Read-only evidence for whether one worktree can be discarded without losing work: its branch (or detached HEAD commit) judged as in branch_evidence, plus its uncommitted work (changed, staged, untracked and conflicted files, an operation in progress) read with git status with filters and fsmonitor off; ignored files are counted, never listed. The result starts with `verdict` and `reasons`. Verdicts: superseded (clean, and every commit is on the default branch), superseded-but-dirty (every commit is on the default branch but uncommitted changes remain, are not compared with it, and would be lost; a dirty worktree is never plain superseded), partly-on-default (clean; some commits are on the default branch, some are not), unique-work (commits or uncommitted changes found nowhere else), unknown (could not be decided; always for the main checkout, a locked, missing or prunable worktree, or when anything fails; treat it as keep). Fails closed and never guesses toward superseded. The path must be a worktree git lists for this repo and must not be a symlink or junction; anything else is refused. Uses local git data only: no network call. This is advice, not permission: remove_worktree re-checks everything itself (live processes included) and may still refuse, and unknown means keep.",
+             json!({"repo": repo_prop(), "path": {"type": "string", "description": "Worktree path from repo_snapshot"}}),
+             vec!["repo", "path"]),
     ];
     if allow_writes {
         t.push(write("remove_worktree", "Remove one worktree. Refuses anything with uncommitted, unpushed or unmerged work, locks, non-regenerable ignored files (such as .env) or live processes. Cannot be forced.",
@@ -414,8 +517,42 @@ pub fn tool_list(allow_writes: bool) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_roots;
+    use super::{evidence_text, resolve_roots, MAX_RESULT_BYTES};
+    use serde_json::{json, Value};
     use std::ffi::OsString;
+
+    #[test]
+    fn evidence_puts_the_verdict_first_and_cuts_lists_to_fit() {
+        let (small, _) = evidence_text(&json!({"files": [1, 2], "verdict": "uniqueWork", "reasons": ["r"]}), &["/files"]).unwrap();
+        assert!(small.trim_start().starts_with("{\n  \"verdict\": \"uniqueWork\",\n  \"reasons\""), "{small}");
+        let v: Value = serde_json::from_str(&small).unwrap();
+        assert_eq!(v["responseTruncated"], false);
+        assert!(v["evidence"].get("verdict").is_none() && v["evidence"]["files"].as_array().unwrap().len() == 2);
+
+        let long = "x".repeat(200);
+        let big = json!({
+            "branchEvidence": {"commits": vec![long.clone(); 3000], "files": vec![long.clone(); 10]},
+            "changes": {"untracked": vec![long; 3000]},
+            "verdict": "unknown", "reasons": ["why"],
+        });
+        let (s, is_err) = evidence_text(&big, &["/branchEvidence/commits", "/branchEvidence/files", "/changes/untracked"]).unwrap();
+        assert!(!is_err && s.len() <= MAX_RESULT_BYTES, "{}", s.len());
+        assert!(s.trim_start().starts_with("{\n  \"verdict\": \"unknown\""));
+        let v: Value = serde_json::from_str(&s).expect("still valid JSON");
+        assert_eq!(v["responseTruncated"], true);
+        assert_eq!(v["reasons"], json!(["why"]));
+        let kept = v["evidence"]["branchEvidence"]["commits"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 3000);
+        assert_eq!(v["truncation"]["removedEntries"]["/branchEvidence/commits"], 3000 - kept);
+        assert_eq!(v["evidence"]["branchEvidence"]["files"].as_array().unwrap().len(), 10, "short lists are not cut");
+
+        // strings too long even with every list empty: the evidence is withheld, the verdict is kept
+        let huge = json!({"blob": "y".repeat(MAX_RESULT_BYTES * 2), "verdict": "unknown", "reasons": []});
+        let (s, _) = evidence_text(&huge, &[]).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["verdict"], "unknown");
+        assert!(v["evidence"].is_null());
+    }
 
     #[test]
     fn flags_beat_env_and_empty_env_falls_back() {

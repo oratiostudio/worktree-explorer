@@ -142,19 +142,30 @@ fn read_only_server_lists_only_read_tools() {
     let f = fixture("list-ro");
     let mut c = Client::start(&f.root, false);
     let r = c.request("tools/list", json!({}));
-    assert_eq!(names(&r), ["list_repos", "repo_snapshot", "active_processes", "compare_file"]);
+    assert_eq!(names(&r), READ_TOOL_NAMES);
     for t in r["result"]["tools"].as_array().unwrap() {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
+        assert_eq!(t["annotations"]["openWorldHint"], false);
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
 }
+
+const READ_TOOL_NAMES: [&str; 6] = ["list_repos", "repo_snapshot", "active_processes", "compare_file", "branch_evidence", "worktree_evidence"];
 
 #[test]
 fn write_server_lists_destructive_tools_with_hints() {
     let f = fixture("list-rw");
     let mut c = Client::start(&f.root, true);
     let r = c.request("tools/list", json!({}));
-    assert_eq!(names(&r).len(), 7);
-    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"] != "list_repos" && t["name"] != "repo_snapshot" && t["name"] != "active_processes" && t["name"] != "compare_file") {
+    let mut want: Vec<&str> = READ_TOOL_NAMES.to_vec();
+    want.extend(["remove_worktree", "delete_branch", "prune_worktrees"]);
+    assert_eq!(names(&r), want);
+    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| READ_TOOL_NAMES.contains(&t["name"].as_str().unwrap())) {
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
+        assert_eq!(t["annotations"]["openWorldHint"], false, "{}", t["name"]);
+        assert!(t["annotations"].get("destructiveHint").is_none(), "{}", t["name"]);
+    }
+    for t in r["result"]["tools"].as_array().unwrap().iter().filter(|t| !READ_TOOL_NAMES.contains(&t["name"].as_str().unwrap())) {
         assert_eq!(t["annotations"]["destructiveHint"], true, "{}", t["name"]);
         assert!(t["inputSchema"]["required"].as_array().unwrap().iter().any(|x| x == "reason"));
     }
@@ -419,6 +430,192 @@ fn clean_worktree_is_removed_when_checks_pass() {
     let (e, t) = c.call("remove_worktree", json!({"repo": s(&f.repo), "path": s(&wt), "reason": "done"}));
     assert!(!e, "{t}");
     assert!(!wt.exists());
+}
+
+// ---- evidence tools (read-only) ----
+
+/// Everything a read-only tool must leave alone: every ref, HEAD, and the index bytes of the main checkout and each linked worktree.
+fn repo_state(repo: &Path) -> (String, String, Vec<(PathBuf, Vec<u8>)>) {
+    let git_out = |args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let refs = git_out(&["for-each-ref", "--format=%(objectname) %(refname) %(symref)"]);
+    let head = std::fs::read_to_string(repo.join(".git/HEAD")).unwrap();
+    let mut indexes = vec![repo.join(".git/index")];
+    if let Ok(rd) = std::fs::read_dir(repo.join(".git/worktrees")) {
+        let mut wts: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        wts.sort();
+        for w in wts {
+            indexes.push(w.join("index"));
+            indexes.push(w.join("HEAD"));
+        }
+    }
+    let bytes = indexes.into_iter().map(|p| {
+        let b = std::fs::read(&p).unwrap_or_default();
+        (p, b)
+    });
+    (refs, head, bytes.collect())
+}
+
+/// Parses an evidence result and checks the top-level shape: verdict and reasons first, evidence nested.
+fn evidence(text: &str) -> Value {
+    assert!(text.trim_start().starts_with("{\n  \"verdict\": "), "verdict first: {text}");
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert!(v["reasons"].is_array() && v["evidence"].is_object() && v["responseTruncated"] == false, "{v}");
+    v
+}
+
+/// A fixture with: `feat/squash`, squash-merged into main and pushed; `feat/unique`, a local commit found nowhere else.
+fn evidence_fixture(name: &str) -> Fx {
+    let f = fixture(name);
+    g(&f.repo, &["checkout", "-q", "-b", "feat/squash"]);
+    std::fs::write(f.repo.join("s.txt"), "one").unwrap();
+    g(&f.repo, &["add", "."]);
+    g(&f.repo, &["commit", "-q", "-m", "s1"]);
+    std::fs::write(f.repo.join("s.txt"), "two").unwrap();
+    g(&f.repo, &["commit", "-q", "-am", "s2"]);
+    g(&f.repo, &["checkout", "-q", "main"]);
+    g(&f.repo, &["merge", "-q", "--squash", "feat/squash"]);
+    g(&f.repo, &["commit", "-q", "-m", "squashed"]);
+    g(&f.repo, &["push", "-q", "origin", "main"]);
+    g(&f.repo, &["checkout", "-q", "-b", "feat/unique"]);
+    std::fs::write(f.repo.join("u.txt"), "u").unwrap();
+    g(&f.repo, &["add", "."]);
+    g(&f.repo, &["commit", "-q", "-m", "unique"]);
+    g(&f.repo, &["checkout", "-q", "main"]);
+    f
+}
+
+#[test]
+fn branch_evidence_gives_verdicts_without_writes_enabled() {
+    let f = evidence_fixture("bev");
+    let before = repo_state(&f.repo);
+    let mut c = Client::start(&f.root, false);
+    let repo = s(&f.repo);
+    for (branch, want) in [("feat/squash", "allOnDefault"), ("feature/merged", "allOnDefault"), ("feat/unique", "uniqueWork"), ("no/such-branch", "unknown")] {
+        let (e, t) = c.call("branch_evidence", json!({"repo": repo, "branch": branch}));
+        assert!(!e, "{branch}: {t}");
+        let v = evidence(&t);
+        assert_eq!(v["verdict"], want, "{branch}: {t}");
+        assert_eq!(v["evidence"]["branch"], branch);
+        assert!(v["evidence"]["mergedPr"].is_null(), "no GitHub lookup");
+    }
+    // the squash-merged branch is proved by content, and its unique commits are listed
+    let (_, t) = c.call("branch_evidence", json!({"repo": repo, "branch": "feat/squash"}));
+    let v = evidence(&t);
+    assert_eq!(v["evidence"]["commits"].as_array().unwrap().len(), 2, "{t}");
+    assert!(v["evidence"]["files"].as_array().unwrap().iter().all(|f| f["identicalOnDefault"] == true), "{t}");
+    drop(c);
+    assert_eq!(before, repo_state(&f.repo), "the repository changed");
+}
+
+#[test]
+fn worktree_evidence_gives_verdicts_and_changes_nothing() {
+    let f = fixture("wev");
+    let clean = add_worktree(&f, "wt-clean");
+    let dirty = add_worktree(&f, "wt-dirty");
+    std::fs::write(dirty.join("scratch.txt"), "x").unwrap();
+    let before = repo_state(&f.repo);
+    let dirty_files_before = std::fs::read_dir(&dirty).unwrap().count();
+    let mut c = Client::start(&f.root, false);
+    let repo = s(&f.repo);
+    // the main checkout is always unknown (and its branch is the default branch itself, so that is unknown too)
+    for (path, want, branch_want) in [(s(&clean), "superseded", "allOnDefault"), (s(&dirty), "superseded-but-dirty", "allOnDefault"), (repo, "unknown", "unknown")] {
+        let (e, t) = c.call("worktree_evidence", json!({"repo": repo, "path": path}));
+        assert!(!e, "{path}: {t}");
+        let v = evidence(&t);
+        assert_eq!(v["verdict"], want, "{path}: {t}");
+        assert!(v["evidence"].get("verdict").is_none(), "the verdict is lifted, not duplicated");
+        assert_eq!(v["evidence"]["branchEvidence"]["verdict"], branch_want, "{t}");
+    }
+    let (_, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&dirty)}));
+    let v = evidence(&t);
+    assert_eq!(v["evidence"]["changes"]["untracked"], json!(["scratch.txt"]), "{t}");
+    let (_, t) = c.call("worktree_evidence", json!({"repo": repo, "path": repo}));
+    assert!(evidence(&t)["reasons"].as_array().unwrap().iter().any(|r| r == "main checkout"), "{t}");
+    drop(c);
+    assert_eq!(before, repo_state(&f.repo), "the repository changed");
+    assert!(dirty.join("scratch.txt").exists() && clean.exists());
+    assert_eq!(dirty_files_before, std::fs::read_dir(&dirty).unwrap().count());
+}
+
+#[test]
+fn evidence_tools_refuse_bad_input_as_tool_errors() {
+    let f = fixture("ev-refuse");
+    let other = fixture("ev-refuse-other");
+    let other_wt = add_worktree(&other, "wt-other");
+    let before = repo_state(&f.repo);
+    let other_before = repo_state(&other.repo);
+    let mut c = Client::start(&f.root, false);
+    let repo = s(&f.repo);
+    for (tool, args, why) in [
+        // repo outside the roots: the same refusal as every other tool
+        ("branch_evidence", json!({"repo": s(&other.repo), "branch": "feature/merged"}), "not under"),
+        ("worktree_evidence", json!({"repo": s(&other.repo), "path": s(&other_wt)}), "not under"),
+        ("branch_evidence", json!({"repo": s(&f.root), "branch": "main"}), "not under"),
+        // an option-looking or malformed branch name is refused by core, before git sees it
+        ("branch_evidence", json!({"repo": repo, "branch": "-D"}), "option"),
+        ("branch_evidence", json!({"repo": repo, "branch": "a..b"}), "branch"),
+        ("branch_evidence", json!({"repo": repo, "branch": ""}), "required"),
+        // a path that is not a registered worktree of this repo
+        ("worktree_evidence", json!({"repo": repo, "path": s(&f.root)}), "not a registered worktree"),
+        ("worktree_evidence", json!({"repo": repo, "path": s(&other.repo)}), "not a registered worktree"),
+        ("worktree_evidence", json!({"repo": repo, "path": s(&other_wt)}), "not a registered worktree"),
+        ("worktree_evidence", json!({"repo": repo, "path": s(&f.root.join("nope"))}), "not a registered worktree"),
+        // missing or mistyped arguments
+        ("branch_evidence", json!({"repo": repo}), "required"),
+        ("worktree_evidence", json!({"repo": repo, "path": 7}), "must be a string"),
+    ] {
+        let (e, t) = c.call(tool, args.clone());
+        assert!(e && t.contains(why), "{tool} {args}: {t}");
+    }
+    // the server is still alive and answering
+    assert_eq!(c.request("ping", json!({}))["result"], json!({}));
+    drop(c);
+    assert_eq!(before, repo_state(&f.repo));
+    assert_eq!(other_before, repo_state(&other.repo));
+}
+
+#[test]
+fn evidence_tools_take_no_extra_acknowledgement_or_force_arguments() {
+    let f = fixture("ev-extra");
+    let wt = add_worktree(&f, "wt-x");
+    for writes in [false, true] {
+        let mut c = Client::start(&f.root, writes);
+        let r = c.request("tools/list", json!({}));
+        for name in ["branch_evidence", "worktree_evidence"] {
+            let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+            assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["annotations"]["openWorldHint"], false);
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+            let props: Vec<&String> = t["inputSchema"]["properties"].as_object().unwrap().keys().collect();
+            assert_eq!(props.len(), 2, "{name}: {props:?}");
+            assert!(!t["inputSchema"]["required"].as_array().unwrap().iter().any(|x| x == "reason"));
+            let d = t["description"].as_str().unwrap();
+            assert!(d.contains("no network call") && d.contains("advice, not permission") && d.contains("unknown means keep"), "{name}: {d}");
+        }
+        let repo = s(&f.repo);
+        for extra in [json!({"reason": "x"}), json!({"force": true}), json!({"acknowledge": true}), json!({"prCheck": true})] {
+            let mut b = json!({"repo": repo, "branch": "feature/merged"});
+            let mut w = json!({"repo": repo, "path": s(&wt)});
+            for (k, v) in extra.as_object().unwrap() {
+                b[k] = v.clone();
+                w[k] = v.clone();
+            }
+            for (tool, args) in [("branch_evidence", b), ("worktree_evidence", w)] {
+                let (e, t) = c.call(tool, args.clone());
+                assert!(e && t.contains("unexpected argument"), "{tool} {args}: {t}");
+            }
+        }
+        // non-object arguments are refused too
+        let (e, _) = c.call("branch_evidence", json!("feature/merged"));
+        assert!(e);
+        // and the plain call works in both modes
+        let (e, t) = c.call("branch_evidence", json!({"repo": repo, "branch": "feature/merged"}));
+        assert!(!e, "{t}");
+    }
 }
 
 // ---- protocol behaviour ----
