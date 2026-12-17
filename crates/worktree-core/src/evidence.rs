@@ -587,7 +587,8 @@ pub struct LocalChanges {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorktreeVerdict {
-    /// Clean, and every commit is on the default branch.
+    /// Clean, and every commit is on the default branch. Ignored files are not considered (only counted, with a reason), as git itself
+    /// treats them as disposable; check `LocalChanges::ignored_count`.
     Superseded,
     /// Every commit is on the default branch, but uncommitted changes remain (not compared with the default branch).
     SupersededButDirty,
@@ -750,17 +751,22 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
     if path.is_empty() {
         return Err("worktree path is empty".into());
     }
-    let given = std::path::Path::new(path);
+    // `lstat("link/")` follows the link, so the check must see the name without trailing separators
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let given = std::path::Path::new(if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed });
     if is_link(given) {
         return Err(format!("refusing {path:?}: it is a symlink or junction, not a worktree folder"));
     }
     let out = git_ok(repo, &["worktree", "list", "--porcelain", "-z"]).map_err(|e| format!("could not list the worktrees of {repo:?}: {e}"))?;
     let entries = parse_worktrees_z(&out)?;
     let want = path_key(given);
-    let idx = entries
-        .iter()
-        .position(|w| path_key(&w.path) == want)
-        .ok_or_else(|| format!("{path:?} is not a registered worktree of this repository"))?;
+    let matches: Vec<usize> = entries.iter().enumerate().filter(|(_, w)| path_key(&w.path) == want).map(|(i, _)| i).collect();
+    let idx = match matches[..] {
+        [i] => i,
+        [] => return Err(format!("{path:?} is not a registered worktree of this repository")),
+        // two worktrees that differ only in letter case, on a case-sensitive volume: refuse rather than pick one
+        _ => return Err(format!("{path:?} matches more than one registered worktree")),
+    };
     let w = &entries[idx];
     if w.bare {
         return Err(format!("{path:?} is the bare repository itself, not a worktree"));
@@ -785,6 +791,7 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
         reasons: Vec::new(),
     };
     let mut failed = false;
+    let mut in_progress = false;
 
     // committed work: the branch, or the HEAD commit when detached
     match (&w.branch, w.detached) {
@@ -812,12 +819,15 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
     } else if let Some(p) = &w.prunable {
         ev.reasons.push(format!("git considers the worktree prunable ({p}); its folder is not inspected"));
     } else {
-        match verify_folder(&w.path, &common) {
-            Ok(dir) => match local_changes(&dir) {
-                Ok((c, notes)) => {
-                    ev.reasons.extend(notes.iter().cloned());
-                    failed |= !notes.is_empty();
-                    ev.changes = Some(c);
+        match verify_folder(&w.path, &common, idx == 0) {
+            Ok((dir, gitdir)) => match local_changes(&dir, &gitdir) {
+                Ok(l) => {
+                    failed |= !l.blockers.is_empty();
+                    in_progress = !l.in_progress.is_empty();
+                    ev.reasons.extend(l.blockers);
+                    ev.reasons.extend(l.in_progress);
+                    ev.reasons.extend(l.notes);
+                    ev.changes = Some(l.changes);
                 }
                 Err(e) => {
                     ev.reasons.push(format!("could not read the worktree's changes: {e}"));
@@ -831,20 +841,20 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
         }
     }
 
-    decide_worktree(&mut ev, failed);
+    decide_worktree(&mut ev, failed, in_progress);
     Ok(ev)
 }
 
 /// The folder must be the top of a worktree whose common git directory is the repository's: a `.git` file pointing at another repository,
 /// a `core.worktree` pointing elsewhere, or a folder that is not a worktree at all (git would find a parent repository) all fail here.
-fn verify_folder(dir: &std::path::Path, common: &str) -> Result<String, String> {
+fn verify_folder(dir: &std::path::Path, common: &str, is_main: bool) -> Result<(String, std::path::PathBuf), String> {
     let d = dir.to_str().ok_or("the worktree path is not valid UTF-8; it is not inspected")?;
-    let o = git_out(d, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?;
+    let o = git_out(d, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"])?;
     if !o.ok {
         return Err(format!("the worktree folder could not be read as a git worktree: {}", o.stderr));
     }
     let lines: Vec<&[u8]> = o.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
-    let [top, wt_common] = lines[..] else {
+    let [top, wt_common, gitdir] = lines[..] else {
         return Err("unexpected output from git rev-parse".into());
     };
     let top = path_from_bytes(top)?;
@@ -854,17 +864,64 @@ fn verify_folder(dir: &std::path::Path, common: &str) -> Result<String, String> 
     if path_key(&path_from_bytes(wt_common)?) != path_key(std::path::Path::new(common)) {
         return Err("the folder holds a checkout of another repository; it is not inspected".into());
     }
-    Ok(d.to_string())
+    // and it must be this worktree, not another worktree of the same repository whose `.git` was copied or swapped in: the main checkout
+    // uses the common directory itself; a linked worktree uses `<common>/worktrees/<id>`, whose `gitdir` file names this folder's `.git`
+    let gitdir = path_from_bytes(gitdir)?;
+    let common_key = path_key(std::path::Path::new(common));
+    let own = if is_main {
+        path_key(&gitdir) == common_key
+    } else {
+        let back = std::fs::read(gitdir.join("gitdir")).ok().map(|b| b.strip_suffix(b"\n").map(<[u8]>::to_vec).unwrap_or(b));
+        let back = back.map(|b| b.strip_suffix(b"\r").map(<[u8]>::to_vec).unwrap_or(b));
+        gitdir.parent().and_then(|p| p.parent()).is_some_and(|c| path_key(c) == common_key)
+            && gitdir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "worktrees")
+            // `worktree.useRelativePaths` stores it relative to the administrative directory
+            && back.and_then(|b| path_from_bytes(&b).ok()).is_some_and(|b| path_key(&gitdir.join(b)) == path_key(&dir.join(".git")))
+    };
+    if !own {
+        return Err("the folder's git directory belongs to another worktree of this repository; it is not inspected".into());
+    }
+    Ok((d.to_string(), gitdir))
 }
 
 /// `git status` of a worktree: read-only (no optional locks, so the index is never refreshed), with every configured clean/smudge/process
 /// filter and fsmonitor switched off, so no program the repository configures runs. Submodule contents are not opened (git would run
 /// status inside each one under its own, unchecked configuration); a worktree that has submodules gets a note, which makes it Unknown.
-fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
-    let mut notes: Vec<String> = Vec::new();
-    let modes = git_ok(dir, &["ls-files", "-z", "--format=%(objectmode)"])?;
-    if nul_fields(&modes).iter().any(|m| *m == b"160000") {
-        notes.push("the worktree has submodules; uncommitted work inside them is not inspected".into());
+fn local_changes(dir: &str, gitdir: &std::path::Path) -> Result<Local, String> {
+    let mut l = Local { changes: LocalChanges::default(), blockers: Vec::new(), in_progress: Vec::new(), notes: Vec::new() };
+    // as in `fill`: GIT_NO_LAZY_FETCH needs git 2.44, so a partial clone is not inspected at all
+    let promisor = git_out(dir, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
+    if promisor.ok || !promisor.stdout.is_empty() {
+        return Err("this is a partial clone (it has a promisor remote), so git status could trigger a fetch".into());
+    }
+    // "<tag> <mode> <oid> <stage>\t<path>": a lowercase tag is assume-unchanged, `S` skip-worktree; git status does not look at those
+    // files, so edits to them would go unseen. Mode 160000 is a submodule, whose contents status is not allowed to open (see above).
+    let (mut hidden, mut gitlinks) = (0usize, false);
+    for rec in nul_fields(&git_ok(dir, &["ls-files", "-v", "-s", "-z"])?) {
+        let tag = rec.first().copied().unwrap_or(b'?');
+        hidden += usize::from(tag.is_ascii_lowercase() || tag == b'S');
+        gitlinks |= rec.get(2..8) == Some(b"160000".as_slice());
+    }
+    if gitlinks {
+        l.blockers.push("the worktree has submodules; uncommitted work inside them is not inspected".into());
+    }
+    if hidden > 0 {
+        l.blockers.push(format!("{hidden} file(s) are marked assume-unchanged or skip-worktree, so git status cannot see edits to them"));
+    }
+    // state that lives only in this worktree's git directory and is deleted with it
+    for (f, what) in [("rebase-merge", "a rebase"), ("rebase-apply", "a rebase or git am"), ("BISECT_LOG", "a bisect"), ("sequencer", "a cherry-pick or revert sequence")] {
+        if gitdir.join(f).exists() {
+            l.blockers.push(format!("{what} is in progress in this worktree"));
+        }
+    }
+    for (f, what) in [("MERGE_HEAD", "a merge"), ("CHERRY_PICK_HEAD", "a cherry-pick"), ("REVERT_HEAD", "a revert")] {
+        if gitdir.join(f).exists() {
+            l.in_progress.push(format!("{what} is in progress in this worktree"));
+        }
+    }
+    let refs = git_ok(dir, &["for-each-ref", "--count=1", "--format=%(refname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/"])?;
+    if !refs.iter().all(u8::is_ascii_whitespace) {
+        l.blockers.push("the worktree has refs of its own (refs/worktree, refs/bisect or refs/rewritten) that would be deleted with it".into());
     }
     let cfg = git::filter_config(dir)?;
     let mut c = git::command(dir, true);
@@ -883,7 +940,8 @@ fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
         return Err(format!("git status failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
     }
     let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
-    let mut ch = LocalChanges::default();
+    let mut conflicted = 0usize;
+    let mut ignored_count = 0usize;
     let fields = nul_fields(&o.stdout);
     let mut i = 0;
     while i < fields.len() {
@@ -906,7 +964,7 @@ fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
         let p = parts[n - 1];
         match kind {
             4 => untracked.push(p.to_vec()),
-            5 => ch.ignored_count += 1,
+            5 => ignored_count += 1,
             _ => {
                 let xy: String = String::from_utf8_lossy(parts[1]).chars().map(|c| if c == '.' { ' ' } else { c }).collect();
                 if xy.chars().count() != 2 {
@@ -916,7 +974,7 @@ fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
                     i += 1; // the original path of a rename or copy
                 }
                 if kind == 3 {
-                    ch.conflicted += 1;
+                    conflicted += 1;
                 }
                 tracked.push((p.to_vec(), xy));
             }
@@ -924,7 +982,9 @@ fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
     }
     tracked.sort();
     untracked.sort();
+    let mut ch = l.changes;
     let total = tracked.len() + untracked.len();
+    let (tracked_total, untracked_total) = (tracked.len(), untracked.len());
     for (p, s) in tracked {
         if ch.tracked.len() + ch.untracked.len() >= MAX_FILES {
             break;
@@ -938,10 +998,24 @@ fn local_changes(dir: &str) -> Result<(LocalChanges, Vec<String>), String> {
         ch.untracked.push(String::from_utf8_lossy(&p).into_owned());
     }
     ch.truncated = total > MAX_FILES;
-    Ok((ch, notes))
+    ch.conflicted = conflicted;
+    ch.ignored_count = ignored_count;
+    if ch.truncated {
+        l.notes.push(format!("{tracked_total} tracked change(s) and {untracked_total} untracked file(s); only the first {MAX_FILES} are listed"));
+    }
+    l.changes = ch;
+    Ok(l)
 }
 
-fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool) {
+/// What `local_changes` found: the changes, causes that make the verdict Unknown, an operation in progress (uncommitted work), notes.
+struct Local {
+    changes: LocalChanges,
+    blockers: Vec<String>,
+    in_progress: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool, in_progress: bool) {
     let mut unknown = failed;
     if ev.is_main {
         ev.reasons.push("main checkout".into());
@@ -964,24 +1038,15 @@ fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool) {
         if c.ignored_count > 0 {
             ev.reasons.push(format!("{} ignored file(s) or folder(s) would be deleted with the worktree (counted, not listed)", c.ignored_count));
         }
-        if c.truncated {
-            ev.reasons.push(format!("more than {MAX_FILES} changed or untracked files; the lists are cut"));
-        }
     }
     if unknown {
         ev.verdict = WorktreeVerdict::Unknown;
         return;
     }
     let c = ev.changes.as_ref().expect("checked above");
-    let dirty = !c.tracked.is_empty() || !c.untracked.is_empty() || c.conflicted > 0;
+    let dirty = !c.tracked.is_empty() || !c.untracked.is_empty() || c.conflicted > 0 || in_progress;
     if dirty {
-        ev.reasons.push(format!(
-            "uncommitted work: {} tracked change(s), {} untracked file(s), {} conflict(s){}",
-            c.tracked.len(),
-            c.untracked.len(),
-            c.conflicted,
-            if c.truncated { " (lists cut)" } else { "" }
-        ));
+        ev.reasons.push(format!("uncommitted work: changed or untracked files, {} conflict(s), or an operation in progress", c.conflicted));
     }
     ev.verdict = match (bv, dirty) {
         (Some(Verdict::AllOnDefault), false) => WorktreeVerdict::Superseded,

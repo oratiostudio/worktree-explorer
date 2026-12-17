@@ -261,8 +261,10 @@ fn a_symlink_or_junction_to_a_worktree_is_refused() {
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&wt, &link).unwrap();
-    let e = worktree_evidence(f.r(), s(&link)).unwrap_err();
-    assert!(e.contains("symlink or junction"), "{e}");
+    for named in [s(&link).to_string(), format!("{}/", s(&link)), format!("{}{}", s(&link), std::path::MAIN_SEPARATOR)] {
+        let e = worktree_evidence(f.r(), &named).unwrap_err();
+        assert!(e.contains("symlink or junction"), "{named}: {e}");
+    }
     // and the worktree itself still works
     assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
     #[cfg(windows)]
@@ -325,7 +327,7 @@ fn the_listing_is_capped_and_marked_truncated() {
     assert_eq!(c.tracked.len() + c.untracked.len(), MAX_FILES);
     assert_eq!(c.tracked.len(), 1, "tracked changes are listed first");
     assert_eq!(ev.verdict, WorktreeVerdict::SupersededButDirty);
-    assert!(has(&ev, "lists are cut"), "{:?}", ev.reasons);
+    assert!(has(&ev, "1 tracked change(s) and 2005 untracked file(s); only the first 2000 are listed"), "{:?}", ev.reasons);
 }
 
 #[test]
@@ -388,4 +390,54 @@ fn a_clean_run_leaves_refs_head_and_index_untouched() {
     let before = snapshot(&f, &wt);
     assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
     assert_eq!(snapshot(&f, &wt), before);
+}
+
+#[test]
+fn a_folder_whose_git_file_names_another_worktree_of_the_same_repo_is_not_inspected() {
+    let (f, wt) = merged("swapped");
+    let other = f.add("other", "main");
+    std::fs::copy(other.join(".git"), wt.join(".git")).unwrap();
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(ev.changes.is_none());
+    assert!(has(&ev, "another worktree of this repository"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn edits_hidden_from_git_status_make_it_unknown() {
+    let (f, wt) = merged("hidden");
+    g(&wt, &["update-index", "--assume-unchanged", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "secret edit\n").unwrap();
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "assume-unchanged or skip-worktree"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn state_only_this_worktree_holds_makes_it_unknown() {
+    let (f, wt) = merged("state");
+    let gitdir = PathBuf::from(g(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]));
+    std::fs::create_dir_all(gitdir.join("rebase-merge")).unwrap();
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "rebase is in progress"), "{:?}", ev.reasons);
+    std::fs::remove_dir_all(gitdir.join("rebase-merge")).unwrap();
+
+    let head = g(&wt, &["rev-parse", "HEAD"]);
+    g(&wt, &["update-ref", "refs/worktree/keep", &head]);
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "refs of its own"), "{:?}", ev.reasons);
+    g(&wt, &["update-ref", "-d", "refs/worktree/keep"]);
+    assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
+}
+
+#[test]
+fn a_partial_clone_is_not_inspected() {
+    let (f, wt) = merged("promisor");
+    g(&f.repo, &["config", "remote.origin.promisor", "true"]);
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(ev.changes.is_none());
+    assert!(has(&ev, "partial clone"), "{:?}", ev.reasons);
 }
