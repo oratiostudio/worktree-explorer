@@ -5,9 +5,8 @@
 //! safety net before cleanup instead of "push it first". The answer is looked up inside that action, never passed in by
 //! a caller, so a caller cannot fake it. This is a network call (`gh repo view`) and only ever happens on request.
 
-use crate::gh::find_gh;
+use crate::gh;
 use crate::git;
-use std::process::Command;
 use std::time::Duration;
 
 /// What GitHub says about the repository.
@@ -43,11 +42,11 @@ pub fn parse(json: &str) -> Result<RepoInfo, String> {
     Ok(RepoInfo { archived, default_branch })
 }
 
-/// Ask GitHub, through `gh` run in the repository, about the repository. Read-only.
+/// Ask GitHub, through `gh` run in the repository, about the repository. Read-only. The `gh` used is never one that lives in the repository
+/// (see `gh::command_in`).
 pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
-    let mut c = Command::new(find_gh()?);
-    // GH_REPO would override the repository gh finds from the folder, so a stray variable could make an unrelated repository answer
-    c.current_dir(repo).env_remove("GH_REPO").args(["repo", "view", "--json", "isArchived,defaultBranchRef"]);
+    let mut c = command(repo, &gh::path_var())?;
+    c.args(["repo", "view", "--json", "isArchived,defaultBranchRef"]);
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
     if !o.ok {
         return Err(format!("gh could not look up the repository: {}", o.stderr.trim()));
@@ -55,9 +54,23 @@ pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
     parse(&o.stdout)
 }
 
+fn command(repo: &str, path_var: &std::ffi::OsStr) -> Result<std::process::Command, String> {
+    gh::command_in(repo, path_var)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lookup_refuses_a_gh_inside_the_repository() {
+        let (_t, repo, good) = gh::test_support::repo_with_planted_gh("archive-gh");
+        let r = repo.to_str().unwrap();
+        let hostile = std::env::join_paths([repo.join("tools"), good.parent().unwrap().to_path_buf()]).unwrap();
+        assert!(command(r, &hostile).unwrap_err().contains("inside the repository"));
+        let c = command(r, &std::env::join_paths([good.parent().unwrap()]).unwrap()).unwrap();
+        assert_eq!(std::path::Path::new(c.get_program()), good);
+    }
 
     #[test]
     fn parses_gh_output_and_rejects_anything_else() {

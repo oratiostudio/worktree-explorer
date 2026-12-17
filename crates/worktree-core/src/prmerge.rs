@@ -7,10 +7,9 @@
 //! The evidence is looked up *inside* the action that deletes (`actions::delete_branch_merged_by_pr`), never passed in by a caller,
 //! so a caller cannot fake it. This is the only network call in the crate other than a fetch the caller asks for.
 
-use crate::gh::find_gh;
+use crate::gh;
 use crate::git;
 use serde::Deserialize;
-use std::process::Command;
 use std::time::Duration;
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -39,14 +38,10 @@ pub fn proves<'a>(prs: &'a [MergedPr], full_tip: &str, default_branch: &str) -> 
     prs.iter().find(|p| p.head_ref_oid.eq_ignore_ascii_case(full_tip) && p.base_ref_name == default_branch)
 }
 
-/// Ask GitHub, through `gh` run in the repository, for the merged pull requests whose head branch is `branch`. Read-only.
+/// Ask GitHub, through `gh` run in the repository, for the merged pull requests whose head branch is `branch`. Read-only. The `gh` used is
+/// never one that lives in the repository (see `gh::command_in`).
 pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
-    if branch.starts_with('-') {
-        return Err("refusing a branch name that looks like an option".into());
-    }
-    let mut c = Command::new(find_gh()?);
-    c.current_dir(repo)
-        .args(["pr", "list", "--state", "merged", "--limit", "30", "--json", "number,headRefOid,baseRefName", "--head", branch]);
+    let c = command(repo, branch, &gh::path_var())?;
     let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
     if !o.ok {
         return Err(format!("gh could not list pull requests: {}", o.stderr.trim()));
@@ -54,9 +49,30 @@ pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
     parse(&o.stdout)
 }
 
+/// The `gh pr list` command `lookup_gh` runs.
+fn command(repo: &str, branch: &str, path_var: &std::ffi::OsStr) -> Result<std::process::Command, String> {
+    if branch.starts_with('-') {
+        return Err("refusing a branch name that looks like an option".into());
+    }
+    let mut c = gh::command_in(repo, path_var)?;
+    c.args(["pr", "list", "--state", "merged", "--limit", "30", "--json", "number,headRefOid,baseRefName", "--head", branch]);
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lookup_refuses_a_gh_inside_the_repository() {
+        let (_t, repo, good) = gh::test_support::repo_with_planted_gh("prmerge-gh");
+        let r = repo.to_str().unwrap();
+        let hostile = std::env::join_paths([repo.join("tools"), good.parent().unwrap().to_path_buf()]).unwrap();
+        assert!(command(r, "feature", &hostile).unwrap_err().contains("inside the repository"));
+        let c = command(r, "feature", &std::env::join_paths([good.parent().unwrap()]).unwrap()).unwrap();
+        assert_eq!(std::path::Path::new(c.get_program()), good);
+        assert!(command(r, "--x", &hostile).is_err());
+    }
 
     const TIP: &str = "0123456789abcdef0123456789abcdef01234567";
 

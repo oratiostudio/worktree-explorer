@@ -31,14 +31,18 @@ These are accepted and documented rather than open bugs. Reports that only resta
 - **Process detection is best effort.** It uses `lsof` (macOS and Linux). Where `lsof` is missing or gives only a partial list, which is always the case on Windows, the
   action says so and requires an explicit acknowledgement in the dialog.
 - **Owner-only permissions apply on Unix.** On Windows the backup folder keeps whatever access list it inherits.
-- **Not exercised everywhere.** The Unix-only parts (`lsof`, file modes) run in CI only, and the feature has had no field use on a real archived repository.
+- **Not exercised everywhere.** The Unix-only parts (`lsof`, the planted `lsof`/`ps` test, file modes) run in CI only, and the feature has had no field use on a real archived repository.
   Try it on a throwaway archived repository before relying on it.
 - **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
+- **`gh` must be `gh.exe`/`gh` in an absolute PATH folder, and not inside the repository or any of its worktrees** (a link that leads into one counts). It still runs in the repository, so it picks the remote itself.
+- **A worktree folder that is a link or reparse point (OneDrive placeholders too) refuses the cleanup**; its parent folders are not checked.
+- **`gh` and `git` run with your PATH as it is.** `gh` starts `git` itself, so a PATH that names a folder inside a repository can still make that repository's own programs run. Keep repository folders off PATH.
+- **`lsof` and `ps` come from system folders, else absolute PATH folders outside the inspected repositories.**
 
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot
-prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged` run inside the repository (30 s limit). It
+prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged`, with `gh` found as for the archived cleanup and run inside the repository (30 s limit). It
 deletes the local branch only when a merged pull request from that branch into the default branch has a head commit equal to the branch's
 current tip, so commits added after the merge are never covered. The evidence is fetched inside the action and cannot be passed in; it
 refuses when `gh` is missing, signed out or returns anything unexpected, and the default, current and checked-out branches are refused

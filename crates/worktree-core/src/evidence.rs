@@ -758,20 +758,6 @@ fn path_key(p: &std::path::Path) -> std::ffi::OsString {
     }
 }
 
-/// The path itself (not its target) is a symlink, a junction or another reparse point.
-fn is_link(p: &std::path::Path) -> bool {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    m.file_type().is_symlink() || reparse
-}
-
 /// Timeouts: every git subprocess is bounded by GIT_TIMEOUT and the output limit. The few direct file-system probes made here
 /// (lstat, canonicalize, exists, reading a gitdir file) are plain std::fs calls with no timeout of their own; on a stalled network
 /// share they block for as long as the operating system lets them.
@@ -782,7 +768,7 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
     // `lstat("link/")` follows the link, so the check must see the name without trailing separators
     let trimmed = path.trim_end_matches(['/', '\\']);
     let given = std::path::Path::new(if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed });
-    if is_link(given) {
+    if git::is_link(given) {
         return Err(format!("refusing {path:?}: it is a symlink or junction, not a worktree folder"));
     }
     let out = git_ok(repo, &["worktree", "list", "--porcelain", "-z"]).map_err(|e| format!("could not list the worktrees of {repo:?}: {e}"))?;
@@ -799,7 +785,7 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
     if w.bare {
         return Err(format!("{path:?} is the bare repository itself, not a worktree"));
     }
-    if is_link(&w.path) {
+    if git::is_link(&w.path) {
         return Err(format!("refusing {path:?}: the registered worktree folder is a symlink or junction"));
     }
     let common = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not read {repo:?}: {e}"))?;
