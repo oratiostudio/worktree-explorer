@@ -1,3 +1,4 @@
+mod claude;
 mod editor;
 
 use serde::Serialize;
@@ -118,6 +119,12 @@ async fn archived_cleanup(repo: String, backup_dir: String, acknowledged: bool, 
     blocking(move || actions::archived_backup_cleanup(&repo, &backup_dir, acknowledged, ack_no_process_check)).await
 }
 
+/// Opens Claude Code in a terminal in the repository, started on the cleanup prompt. Only runs when the user clicks the button.
+#[tauri::command]
+async fn fix_with_claude(repo: String) -> Result<claude::Launch, String> {
+    blocking(move || claude::fix_with_claude(&repo)).await?
+}
+
 #[tauri::command]
 async fn prune_worktrees(repo: String) -> Result<ActionResult, String> {
     blocking(move || actions::prune_worktrees(&repo)).await
@@ -159,6 +166,7 @@ pub fn run() {
             delete_gone_branch,
             check_archived,
             archived_cleanup,
+            fix_with_claude,
             prune_worktrees,
             fetch_repo,
             process_check_available,

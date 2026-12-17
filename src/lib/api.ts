@@ -1,4 +1,4 @@
-import type { ActionResult, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, ClaudeLaunch, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -53,6 +53,7 @@ export const api = {
     inTauri ? invoke<{ archived: boolean; defaultBranch: string | null }>("check_archived", { repo }) : Promise.reject(new Error("Checking GitHub needs the desktop app (npm run tauri dev).")),
   archivedCleanup: (repo: string, backupDir: string, acknowledged: boolean, ackNoProcessCheck = false) =>
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
+  fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
   fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
   homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),

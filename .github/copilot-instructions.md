@@ -20,6 +20,15 @@ or to weaken a check that exists today. Please read `SECURITY.md` and the existi
 
 `gh repo view --json` takes `defaultBranchRef` (not `defaultBranchRefName`); this was verified against the installed `gh`.
 
+## "Fix with Claude…" (`src-tauri/src/claude.rs`)
+
+The desktop app starts the Claude Code CLI in a terminal on the prompt from `docs/ai-cleanup.md`, only when the user clicks the button. It mutates
+no repository, so it is not in `actions.rs`. Its limitations are in `SECURITY.md` under "Starting Claude Code". Do **not** raise a new finding for:
+Claude Code reading the repository's own Claude files or acting under the user's own Claude settings; the macOS and Linux launches being untested
+on a real terminal; a launch script left in the temporary folder; or the one `unsafe` block that calls `CreateProcessW` (std's `Command` would pass
+the app's own console handles to the child). Do raise a finding for any value that reaches a shell or a command line unquoted, a way for a repository
+to choose the program that is started, or an option that skips Claude's permission prompts.
+
 ## Branch and worktree evidence (`crates/worktree-core/src/evidence.rs`)
 
 These functions are read-only advice (`allOnDefault`, `superseded`, ...), exposed as MCP tools. Their documented limitations are in `SECURITY.md` under

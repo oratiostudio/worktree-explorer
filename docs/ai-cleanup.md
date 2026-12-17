@@ -8,7 +8,9 @@ is advice: `unknown` and anything with uncommitted or unique work means keep.
 
 ## Prompt
 
-Paste this into Claude, replacing the repository name:
+Paste this into Claude, replacing the repository name. In the desktop app, **Fix with Claude…** on a repository does it for you: it opens Claude Code
+in a terminal in that repository, started on this prompt with the repository's folder name filled in. The app reads the prompt from this file when it
+is built, so keep the block below as the one copy.
 
 ```text
 Review the old worktrees and branches in my repo "<name>" using the worktree-explorer tools. Do not delete anything yet.

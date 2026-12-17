@@ -12,6 +12,7 @@ import { BranchesTable } from "./BranchesTable";
 import { CleanupTab } from "./CleanupTab";
 import { CompareTab } from "./CompareTab";
 import { MermaidView } from "./MermaidView";
+import { useFixWithClaude } from "./FixWithClaude";
 
 type Tab = "worktrees" | "branches" | "compare" | "cleanup" | "topology" | "history";
 
@@ -29,6 +30,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
     catch (e) { setFetchMsg(String(e)); }
     finally { setFetching(false); }
   };
+  const claude = useFixWithClaude(snap.path, snap.name);
   const [tab, setTab] = useState<Tab>("worktrees");
   const wt = snap.worktrees;
   const attention = wt.filter((w) => ["NEEDS COMMIT", "NEEDS PUSH", "CONFLICTED", "NEEDS MERGE"].includes(w.status)).length;
@@ -54,6 +56,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
       <div className="page-title">
         <RepoIcon size={24} /><h2>{snap.name}</h2><Score value={snap.health.score} />
         <span style={{ flex: 1 }} />
+        {claude.buttons}
         <Button leadingVisual={DownloadIcon} onClick={doFetch} disabled={fetching || !isDesktop} title="git fetch --all --prune">{fetching ? "Fetching…" : "Fetch"}</Button>
         <Button leadingVisual={SyncIcon} onClick={onRefresh} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</Button>
       </div>
@@ -63,6 +66,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
         {" · "}origin last fetched {snap.lastFetchTs ? timeAgo(snap.lastFetchTs, snap.now) : "never"}
       </div>
 
+      {claude.panel}
       {fetchMsg && <div className="flash info" style={{ whiteSpace: "pre-wrap" }}>{fetchMsg}</div>}
       {staleFetch && (
         <div className="flash warn">Remote refs may be out of date (last fetch {snap.lastFetchTs ? timeAgo(snap.lastFetchTs, snap.now) : "never"}). Run <code>git fetch --all --prune</code> in this repo so “merged” and “pushed” results are accurate.</div>

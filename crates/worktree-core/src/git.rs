@@ -485,6 +485,13 @@ pub(crate) fn is_inside(child: &Path, root: &Path) -> bool {
     path_forms(child).into_iter().map(fold).any(|c| roots.iter().any(|r| c == *r || c.starts_with(&format!("{r}/"))))
 }
 
+/// The folder of the repository at `repo` (see `repo_roots`) that `program` is in, by its own path or by where its links lead; `None` when
+/// it is outside all of them. For a front end about to start a program beside a repository: one found inside it could have been planted by
+/// it. An error when `repo` is not a repository git can read.
+pub fn repo_folder_containing(program: &Path, repo: &str) -> Result<Option<PathBuf>, String> {
+    Ok(repo_roots(repo)?.into_iter().find(|r| is_inside(program, r)))
+}
+
 /// Drop `user:password@` from a remote URL before it reaches the UI.
 fn redact_url(u: &str) -> String {
     if let Some(i) = u.find("://") {
