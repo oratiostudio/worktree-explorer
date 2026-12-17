@@ -41,7 +41,7 @@ export function useFixWithClaude(repo: string, name: string) {
       {error && <div className="flash warn">{error}</div>}
       {result?.launched && (
         <div className="flash info">
-          Opened Claude Code in a terminal for <b>{name}</b>. It reviews first and removes nothing until you approve rows there. If Claude says it has no worktree-explorer tools, see <b>First time?</b>
+          Opened Claude Code in a terminal for <b>{name}</b>. The prompt asks it to review first and to remove nothing until you approve rows there. If Claude says it has no worktree-explorer tools, see <b>First time?</b>
         </div>
       )}
       {result && !result.launched && (
@@ -55,7 +55,7 @@ export function useFixWithClaude(repo: string, name: string) {
           <div>The prompt uses the worktree-explorer MCP tools, so Claude Code needs that server added once. Build or download <span className="mono">worktree-explorer-cli</span>, then run this with your own paths:</div>
           <pre className="mono" style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>{MCP_SETUP}</pre>
           <div><Button size="small" onClick={() => copy("setup", MCP_SETUP)}>Copy command</Button>{copyNote("setup")}</div>
-          <div style={{ marginTop: 8 }}>As set up here Claude can only read. To let it remove the rows you approve, add <code>--allow-writes</code> after <code>mcp</code>; every removal is still re-checked and can be refused. This app does not change Claude’s settings.</div>
+          <div style={{ marginTop: 8 }}>As set up here the worktree-explorer tools can only read. To let them remove the rows you approve, add <code>--allow-writes</code> after <code>mcp</code>; every removal through them is still re-checked and can be refused. This app does not change Claude’s settings.</div>
         </div>
       )}
     </>

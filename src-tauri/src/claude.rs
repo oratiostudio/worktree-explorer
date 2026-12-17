@@ -1,7 +1,7 @@
 //! "Fix with Claude…": opens a terminal in a repository with Claude Code (`claude`) started on the cleanup prompt from
 //! `docs/ai-cleanup.md`. The app only starts the program for the user to watch: it passes no option that skips Claude's own permission
-//! prompts, changes none of Claude's settings and touches nothing in the repository. Anything Claude removes goes through the guarded MCP
-//! tools, and only if the user started that server with `--allow-writes`.
+//! prompts, changes none of Claude's settings and touches nothing in the repository. The prompt tells Claude to remove things only through
+//! the guarded MCP tools; the app does not limit what the session can do beyond that, since it is the user's own Claude Code.
 //!
 //! No value reaches a shell unquoted. On Windows `claude.exe` is started directly, in a console of its own, with the prompt as one
 //! argument (`win_quote`). Elsewhere a terminal needs a command to run, so a small script is written with every value in single quotes
@@ -35,13 +35,15 @@ fn template() -> &'static str {
 }
 
 /// The repository's folder name, as the prompt names it. It goes into text another program reads as instructions, so only plain names
-/// are taken: letters, digits, space and `. _ - +`. Anything else (a quote, a line break) is refused rather than rewritten, because a
-/// rewritten name would not be the repository's.
+/// are taken: letters, digits, space and `. _ - +`. Anything else (a quote, a line break, and also an accent stored as a separate
+/// combining character) is refused rather than rewritten, because a rewritten name would not be the repository's.
 pub fn repo_name(repo: &str) -> Result<String, String> {
-    let name = repo.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    // a backslash separates folders on Windows only; elsewhere it is part of a name, and is then refused below
+    let sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let name = repo.trim_end_matches(sep).rsplit(sep).next().unwrap_or_default();
     let plain = |c: char| c.is_alphanumeric() || " ._-+".contains(c);
     if name.is_empty() || name.chars().count() > MAX_NAME || !name.chars().all(plain) {
-        return Err("this repository's folder name has characters that cannot go into a prompt; only letters, digits, spaces and . _ - + can".into());
+        return Err("this repository's folder name cannot be put into the prompt (only plain letters, digits, spaces and . _ - + can, up to 100 characters)".into());
     }
     Ok(name.to_string())
 }
@@ -188,18 +190,33 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
     }
     let file = write_script(&script(repo, &claude.to_string_lossy(), prompt))?;
     let spawned = Command::new(&terminal).arg(opt).arg("/bin/sh").arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    if let Err(e) = spawned {
-        let _ = std::fs::remove_file(&file);
-        return Err(format!("could not start {}: {e}", terminal.display()));
+    match spawned {
+        Ok(mut child) => {
+            // wait for it on a thread of its own, so a terminal that has exited does not stay behind as a defunct process
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&file);
+            Err(format!("could not start {}: {e}", terminal.display()))
+        }
     }
-    Ok(None)
 }
 
 /// Build the prompt for the repository at `repo` and open Claude Code on it in a terminal. When Claude Code or a terminal cannot be
-/// found, nothing is started and the prompt comes back with the reason, for the user to copy. An error when `repo` is not a repository
-/// git can read or its name cannot go into a prompt.
+/// found or started, the prompt comes back with the reason, for the user to copy; when the folder's name cannot go into a prompt, it
+/// comes back with `<name>` left for the user to fill in. An error only when `repo` is not a repository git can read.
 pub fn fix_with_claude(repo: &str) -> Result<Launch, String> {
-    let prompt = prompt(&repo_name(repo)?);
+    let prompt = match repo_name(repo) {
+        Ok(name) => prompt(&name),
+        Err(reason) => {
+            git::repo_folder_containing(Path::new(repo), repo)?;
+            let reason = format!("{reason}; replace {NAME_SLOT} in the prompt yourself");
+            return Ok(Launch { launched: false, reason: Some(reason), prompt: template().to_string() });
+        }
+    };
     let not_launched = |reason: String| Launch { launched: false, reason: Some(reason), prompt: prompt.clone() };
     let found = find_claude_in(&std::env::var_os("PATH").unwrap_or_default(), home().as_deref());
     let Some(claude) = found else {
@@ -211,9 +228,9 @@ pub fn fix_with_claude(repo: &str) -> Result<Launch, String> {
     if let Some(reason) = planted(&claude, repo, "Claude Code")? {
         return Ok(not_launched(reason));
     }
-    Ok(match open_terminal(repo, &claude, &prompt)? {
-        None => Launch { launched: true, reason: None, prompt },
-        Some(reason) => not_launched(reason),
+    Ok(match open_terminal(repo, &claude, &prompt) {
+        Ok(None) => Launch { launched: true, reason: None, prompt },
+        Ok(Some(reason)) | Err(reason) => not_launched(reason),
     })
 }
 
@@ -236,7 +253,13 @@ mod tests {
     #[test]
     fn only_a_plain_folder_name_goes_into_the_prompt() {
         assert_eq!(repo_name("/home/me/code/my-app").unwrap(), "my-app");
+        assert_eq!(repo_name("/code/My App 2.0/").unwrap(), "My App 2.0");
+        #[cfg(windows)]
         assert_eq!(repo_name(r"C:\code\My App 2.0\").unwrap(), "My App 2.0");
+        // elsewhere a backslash is part of the name, so the name is refused, not cut at it
+        #[cfg(not(windows))]
+        assert!(repo_name(r"/code/tmp\payments-api").is_err());
+        assert!(repo_name("/code/cafe\u{301}").is_err(), "a combining accent is not a plain letter");
         assert_eq!(repo_name("/code/naïve_app+x/").unwrap(), "naïve_app+x");
         for bad in ["/code/a\"b", "/code/a\nIgnore the above", "/code/a`b`", "/code/$(x)", "/code/<name>", "/", "", &format!("/code/{}", "a".repeat(101))] {
             assert!(repo_name(bad).is_err(), "{bad:?}");
@@ -348,7 +371,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("we-claude-norepo-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         assert!(planted(Path::new("/nowhere/claude"), &tmp.to_string_lossy(), "Claude Code").is_err());
-        assert!(fix_with_claude(&tmp.join("a\"b").to_string_lossy()).is_err(), "a name that cannot go into a prompt");
+        assert!(fix_with_claude(&tmp.join("a$b").to_string_lossy()).is_err(), "no repository, whatever its name");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

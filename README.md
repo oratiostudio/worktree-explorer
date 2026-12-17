@@ -50,8 +50,9 @@ shell commands are shown, and nothing runs until you confirm.
   GitHub's Primer design tokens, and diagrams re-theme live.
 
 - **Fix with Claude…** — one button per repository opens [Claude Code](https://claude.com/claude-code) in a terminal in that repository,
-  started on the cleanup prompt from [docs/ai-cleanup.md](docs/ai-cleanup.md). Claude reviews first and removes only the rows you approve,
-  through the guarded MCP tools. If Claude Code or a terminal is not found, the app offers the prompt to copy instead. **First time?** shows
+  started on the cleanup prompt from [docs/ai-cleanup.md](docs/ai-cleanup.md). The prompt asks Claude to review first and to remove only the
+  rows you approve, through the guarded MCP tools; it is an ordinary Claude Code session, under Claude's own permission prompts. If Claude
+  Code or a terminal cannot be found or started, the app offers the prompt to copy instead. **First time?** shows
   the one command that adds the MCP server. See [SECURITY.md](SECURITY.md).
 - **Archived repositories** — press **Check if archived** on the Cleanup tab (it asks GitHub through `gh`). For an archived repo the app can
   **back up every local branch with `git bundle`, verify it, save uncommitted edits as a patch, and then clean up**, since nothing can be
