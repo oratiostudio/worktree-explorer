@@ -256,7 +256,7 @@ impl Server<'_> {
                 only_args(args, &["repo", "branch"])?;
                 let repo = self.repo(args)?;
                 let branch = arg_req(args, "branch")?;
-                evidence_text(&evidence::branch_evidence(&repo, &branch)?, &["/commits", "/files"])
+                evidence_text(&evidence::branch_evidence(&repo, &branch)?, &[("/commits", "/commitsTruncated"), ("/files", "/filesTruncated")])
             }
             "worktree_evidence" => {
                 only_args(args, &["repo", "path"])?;
@@ -264,7 +264,12 @@ impl Server<'_> {
                 let path = arg_req(args, "path")?;
                 evidence_text(
                     &evidence::worktree_evidence(&repo, &path)?,
-                    &["/branchEvidence/commits", "/branchEvidence/files", "/changes/tracked", "/changes/untracked"],
+                    &[
+                        ("/branchEvidence/commits", "/branchEvidence/commitsTruncated"),
+                        ("/branchEvidence/files", "/branchEvidence/filesTruncated"),
+                        ("/changes/tracked", "/changes/truncated"),
+                        ("/changes/untracked", "/changes/truncated"),
+                    ],
                 )
             }
             "remove_worktree" => {
@@ -407,16 +412,19 @@ impl serde::Serialize for Ordered<'_> {
     }
 }
 
+/// Longest a reason may be when the evidence has to be withheld (a reason can quote git's error output, which nothing else bounds).
+const MAX_REASON_CHARS: usize = 2000;
+
 /// Evidence as `{verdict, reasons, responseTruncated, [truncation], evidence}`, with the verdict and reasons lifted out of the core
-/// object so they come first and survive any cut. Past `MAX_RESULT_BYTES`, the lists named by `lists` (JSON pointers into the evidence)
-/// are cut to their first entries, halving until the result fits, and `truncation` says what was removed; the JSON stays valid. The
-/// verdict was computed by core over everything, so a cut list never changes it.
-fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[&str]) -> Result<(String, bool), String> {
+/// object so they come first and survive any cut. Past `MAX_RESULT_BYTES`, every list named in `lists` (pairs of JSON pointers into the
+/// evidence: the list, and core's own "truncated" flag for it) is cut to the same largest length that fits, its flag is set, and
+/// `truncation` says what was removed; the JSON stays valid. The verdict was computed by core over everything, so a cut never changes it.
+fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[(&str, &str)]) -> Result<(String, bool), String> {
     let mut full = serde_json::to_value(ev).map_err(|e| e.to_string())?;
     let obj = full.as_object_mut().ok_or("unexpected evidence shape")?;
     let verdict = obj.remove("verdict").ok_or("evidence without a verdict")?;
     let reasons = obj.remove("reasons").unwrap_or_else(|| json!([]));
-    let render = |evidence: Value, truncation: Option<Value>| -> Result<String, String> {
+    let render = |reasons: &Value, evidence: Value, truncation: Option<Value>| -> Result<String, String> {
         let mut fields = vec![("verdict", verdict.clone()), ("reasons", reasons.clone()), ("responseTruncated", json!(truncation.is_some()))];
         if let Some(t) = truncation {
             fields.push(("truncation", t));
@@ -424,39 +432,60 @@ fn evidence_text<T: serde::Serialize>(ev: &T, lists: &[&str]) -> Result<(String,
         fields.push(("evidence", evidence));
         serde_json::to_string_pretty(&Ordered(&fields)).map_err(|e| e.to_string())
     };
-    let s = render(full.clone(), None)?;
+    let s = render(&reasons, full.clone(), None)?;
     if s.len() <= MAX_RESULT_BYTES {
         return Ok((s, false));
     }
-    let longest = lists.iter().filter_map(|p| full.pointer(p)).filter_map(Value::as_array).map(Vec::len).max().unwrap_or(0);
-    let mut keep = longest / 2;
-    loop {
+    let cut_to = |keep: usize| -> Result<String, String> {
         let mut e = full.clone();
         let mut removed = serde_json::Map::new();
-        for p in lists {
-            if let Some(a) = e.pointer_mut(p).and_then(Value::as_array_mut) {
+        for (list, flag) in lists {
+            if let Some(a) = e.pointer_mut(list).and_then(Value::as_array_mut) {
                 if a.len() > keep {
-                    removed.insert((*p).to_string(), json!(a.len() - keep));
+                    removed.insert((*list).to_string(), json!(a.len() - keep));
                     a.truncate(keep);
+                    if let Some(f) = e.pointer_mut(flag) {
+                        *f = Value::Bool(true);
+                    }
                 }
             }
         }
         let note = json!({
-            "note": format!("the result exceeded {MAX_RESULT_BYTES} bytes, so the lists below were cut to their first {keep} entries; the verdict and reasons are complete and were computed over everything"),
+            "note": format!("the result exceeded {MAX_RESULT_BYTES} bytes, so the lists named here were cut to their first {keep} entries (and their truncated flags set); the verdict and reasons are complete and were computed over everything"),
             "removedEntries": removed,
         });
-        let s = render(e, Some(note))?;
-        if s.len() <= MAX_RESULT_BYTES {
-            return Ok((s, false));
+        render(&reasons, e, Some(note))
+    };
+    // the largest common length that fits; the full length is known not to
+    let longest = lists.iter().filter_map(|(p, _)| full.pointer(p)).filter_map(Value::as_array).map(Vec::len).max().unwrap_or(0);
+    if longest > 0 {
+        let first = cut_to(0)?;
+        if first.len() <= MAX_RESULT_BYTES {
+            let (mut lo, mut hi, mut best) = (0, longest - 1, first);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let s = cut_to(mid)?;
+                if s.len() <= MAX_RESULT_BYTES {
+                    (lo, best) = (mid, s);
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return Ok((best, false));
         }
-        if keep == 0 {
-            break;
-        }
-        keep /= 2;
     }
-    // still too large with every list empty (very long strings): withhold the evidence, keep the verdict and reasons
-    let note = json!({"note": format!("the result exceeded {MAX_RESULT_BYTES} bytes even with every list cut, so the evidence object is withheld; the verdict and reasons are complete")});
-    Ok((cap(render(Value::Null, Some(note))?), false))
+    // still too large with every list empty (very long strings): withhold the evidence, keep the verdict and bounded reasons
+    let short: Vec<Value> = reasons
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| match r.as_str() {
+            Some(t) if t.chars().count() > MAX_REASON_CHARS => json!(format!("{}... [cut]", t.chars().take(MAX_REASON_CHARS).collect::<String>())),
+            _ => r.clone(),
+        })
+        .collect();
+    let note = json!({"note": format!("the result exceeded {MAX_RESULT_BYTES} bytes even with every list cut, so the evidence object is withheld and reasons longer than {MAX_REASON_CHARS} characters are cut")});
+    Ok((cap(render(&Value::Array(short), Value::Null, Some(note))?), false))
 }
 
 fn tool_result(text: &str, is_error: bool) -> Value {
@@ -523,7 +552,7 @@ mod tests {
 
     #[test]
     fn evidence_puts_the_verdict_first_and_cuts_lists_to_fit() {
-        let (small, _) = evidence_text(&json!({"files": [1, 2], "verdict": "uniqueWork", "reasons": ["r"]}), &["/files"]).unwrap();
+        let (small, _) = evidence_text(&json!({"files": [1, 2], "verdict": "uniqueWork", "reasons": ["r"]}), &[("/files", "/filesTruncated")]).unwrap();
         assert!(small.trim_start().starts_with("{\n  \"verdict\": \"uniqueWork\",\n  \"reasons\""), "{small}");
         let v: Value = serde_json::from_str(&small).unwrap();
         assert_eq!(v["responseTruncated"], false);
@@ -531,11 +560,11 @@ mod tests {
 
         let long = "x".repeat(200);
         let big = json!({
-            "branchEvidence": {"commits": vec![long.clone(); 3000], "files": vec![long.clone(); 10]},
-            "changes": {"untracked": vec![long; 3000]},
+            "branchEvidence": {"commits": vec![long.clone(); 3000], "commitsTruncated": false, "files": vec![long.clone(); 10], "filesTruncated": false},
+            "changes": {"untracked": vec![long; 3000], "truncated": false},
             "verdict": "unknown", "reasons": ["why"],
         });
-        let (s, is_err) = evidence_text(&big, &["/branchEvidence/commits", "/branchEvidence/files", "/changes/untracked"]).unwrap();
+        let (s, is_err) = evidence_text(&big, &[("/branchEvidence/commits", "/branchEvidence/commitsTruncated"), ("/branchEvidence/files", "/branchEvidence/filesTruncated"), ("/changes/untracked", "/changes/truncated")]).unwrap();
         assert!(!is_err && s.len() <= MAX_RESULT_BYTES, "{}", s.len());
         assert!(s.trim_start().starts_with("{\n  \"verdict\": \"unknown\""));
         let v: Value = serde_json::from_str(&s).expect("still valid JSON");
@@ -545,13 +574,20 @@ mod tests {
         assert!(kept > 0 && kept < 3000);
         assert_eq!(v["truncation"]["removedEntries"]["/branchEvidence/commits"], 3000 - kept);
         assert_eq!(v["evidence"]["branchEvidence"]["files"].as_array().unwrap().len(), 10, "short lists are not cut");
+        assert_eq!(v["evidence"]["branchEvidence"]["filesTruncated"], false);
+        assert_eq!(v["evidence"]["branchEvidence"]["commitsTruncated"], true, "a cut list says so in core's own flag");
+        assert_eq!(v["evidence"]["changes"]["truncated"], true);
+        // the largest cut that fits, not just any: one more entry per list would not fit
+        assert!(kept > 150, "{kept}");
 
         // strings too long even with every list empty: the evidence is withheld, the verdict is kept
-        let huge = json!({"blob": "y".repeat(MAX_RESULT_BYTES * 2), "verdict": "unknown", "reasons": []});
+        let huge = json!({"blob": "y".repeat(MAX_RESULT_BYTES * 2), "verdict": "unknown", "reasons": ["z".repeat(MAX_RESULT_BYTES * 2), "short"]});
         let (s, _) = evidence_text(&huge, &[]).unwrap();
-        let v: Value = serde_json::from_str(&s).unwrap();
+        let v: Value = serde_json::from_str(&s).expect("still valid JSON");
         assert_eq!(v["verdict"], "unknown");
         assert!(v["evidence"].is_null());
+        assert_eq!(v["reasons"][1], "short");
+        assert!(v["reasons"][0].as_str().unwrap().len() < 3000);
     }
 
     #[test]
