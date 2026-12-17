@@ -577,3 +577,23 @@ fn the_bare_repository_itself_is_refused() {
     let e = worktree_evidence(s(&bare), s(&bare)).unwrap_err();
     assert!(e.contains("bare repository"), "{e}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_directory_git_cannot_open_makes_the_verdict_unknown_not_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, wt) = merged("unreadable");
+    let secret = wt.join("hidden");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("work.txt"), "unsaved work").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // as root the directory stays readable and there is nothing to test
+    let readable = std::fs::read_dir(&secret).is_ok();
+    let ev = f.ev(&wt);
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return;
+    }
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "incomplete") || has(&ev, "reported a problem"), "{:?}", ev.reasons);
+}

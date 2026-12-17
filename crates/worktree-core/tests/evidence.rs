@@ -711,3 +711,17 @@ fn a_repository_with_a_promisor_remote_is_not_inspected() {
     assert_eq!(ev.verdict, Verdict::Unknown, "{:?}", ev.reasons);
     assert!(has(&ev, "partial clone"), "{:?}", ev.reasons);
 }
+
+#[test]
+fn an_empty_commit_next_to_squash_applied_changes_is_not_accepted_by_the_content_rule() {
+    let f = fixture("emptyplussquash");
+    g(&f.repo, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    f.write("a.txt", "a\nfeat\n");
+    f.commit("feat");
+    g(&f.repo, &["checkout", "-q", "main"]);
+    f.write("a.txt", "a\nfeat\n");
+    f.commit("squash of feat");
+    let ev = f.ev("feat");
+    assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
+    assert!(has(&ev, "change no file"), "{:?}", ev.reasons);
+}

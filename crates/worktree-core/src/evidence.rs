@@ -7,8 +7,10 @@
 //! only as raw objects, by `git cherry` (patch ids) and `--numstat` (line counts), never through a clean/smudge filter, textconv or
 //! external diff. Missing objects are never fetched: in a partial clone a lazy fetch would be a network call through whatever transport
 //! (and `core.sshCommand`) the repository configures, so `GIT_NO_LAZY_FETCH` is set and a missing blob fails the call instead. The verdict
-//! fails closed: any git failure, a missing branch or default branch, or unusual history gives `Verdict::Unknown`, never a guess toward
-//! `AllOnDefault`.
+//! fails closed: any git failure, a missing branch or default branch, or a partial clone gives
+//! `Verdict::Unknown`. History that is merely unusual (merge commits, unrelated histories, several merge-bases, empty commits) is not
+//! `Unknown`: the rules that cannot be trusted there are skipped, so the verdict is `PartlyOnDefault` or `UniqueWork` unless another rule
+//! still proves it. Nothing ever guesses toward `AllOnDefault`.
 //!
 //! With the `pr-merge-check` feature, `branch_evidence_with_pr` also asks GitHub, through the same lookup as
 //! `actions::delete_branch_merged_by_pr`, for a merged pull request whose head commit is the branch tip. Without it no network call is made.
@@ -111,6 +113,8 @@ struct Facts {
     failed: bool,
     unique: u64,
     merges: u64,
+    /// Unique non-merge commits that change no file at all. The net file diff cannot account for them, so the content-identical proof is refused.
+    empty_commits: u64,
     cherry_total: u64,
     cherry_applied: u64,
     merge_bases: usize,
@@ -335,6 +339,12 @@ fn gather_commit(repo: &str, oid: &str, label: &str) -> (BranchEvidence, Facts) 
 }
 
 fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result<(), String> {
+    // This comes before any object lookup (`cat-file -t` on a missing commit would already lazy-fetch on a git without GIT_NO_LAZY_FETCH).
+    // A partial clone can fetch a missing object from its promisor remote through a transport the repository chooses. GIT_NO_LAZY_FETCH
+    // stops that only on git 2.44 and later, so on any version a repository that has a promisor remote is simply not inspected.
+    if has_promisor(repo)? {
+        return Err("this is a partial clone (it has a promisor remote), so a missing object could trigger a fetch; no evidence is given".into());
+    }
     if !is_commit(repo, tip)? {
         return Err(format!("the branch tip {tip} is not a commit"));
     }
@@ -358,11 +368,6 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
         // comparing the default branch with itself would always say "all on default", which must never read as safe to delete
         return Err(format!("{} is the default branch; evidence is only given for other branches", ev.branch));
     }
-    // A partial clone can fetch a missing object from its promisor remote through a transport the repository chooses. GIT_NO_LAZY_FETCH
-    // stops that only on git 2.44 and later, so on any version a repository that has a promisor remote is simply not inspected.
-    if has_promisor(repo)? {
-        return Err("this is a partial clone (it has a promisor remote), so a missing object could trigger a fetch; no evidence is given".into());
-    }
     if git_text(repo, &["rev-parse", "--is-shallow-repository"])? == "true" {
         ev.reasons.push("shallow clone: history is incomplete, so fewer commits may be recognised as already on the default branch".into());
     }
@@ -371,6 +376,9 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
     f.unique = git_count(repo, &["rev-list", "--count", &range])?;
     ev.is_ancestor_of_default = f.unique == 0;
     f.merges = git_count(repo, &["rev-list", "--merges", "--count", &range])?;
+    // with a pathspec that matches everything, history simplification drops commits that change no file
+    let touching = git_count(repo, &["rev-list", "--no-merges", "--full-history", "--count", &range, "--", ":(top)"])?;
+    f.empty_commits = f.unique.saturating_sub(f.merges).saturating_sub(touching);
 
     // merge-base exits 1 with no output when the histories share nothing
     let mb = git_out(repo, &["merge-base", "--all", tip, &def])?;
@@ -533,7 +541,13 @@ fn decide(ev: &mut BranchEvidence, f: &Facts, pr_proved: bool) {
                 f.merges
             ));
         }
-        if f.merge_bases == 1 && f.changed_files > 0 && f.identical_files == f.changed_files {
+        if f.empty_commits > 0 {
+            ev.reasons.push(format!(
+                "{} unique commit(s) change no file, so the file comparison cannot show whether they are on the default branch; the content-identical rule is not applied",
+                f.empty_commits
+            ));
+        }
+        if f.merge_bases == 1 && f.changed_files > 0 && f.identical_files == f.changed_files && f.empty_commits == 0 {
             proofs.push(format!("content-identical: every one of the {} file(s) the branch changed is identical in {to} (e.g. squash-merged)", f.changed_files));
         } else if f.merge_bases > 1 {
             ev.reasons.push("the branch and the default branch have more than one merge-base; the content-identical rule is not applied".into());
@@ -801,7 +815,8 @@ fn worktree_evidence_by(repo: &str, path: &str, branch_ev: &dyn Fn(&str) -> Resu
         head: w.head.clone(),
         locked: w.locked.clone(),
         prunable: w.prunable.clone(),
-        missing: !w.path.exists(),
+        // only a confirmed "not found" is missing; a folder that cannot be inspected fails later and gives Unknown for that reason
+        missing: matches!(std::fs::symlink_metadata(&w.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         branch_evidence: None,
         changes: None,
         verdict: WorktreeVerdict::Unknown,
@@ -955,6 +970,12 @@ fn local_changes(dir: &str, gitdir: &std::path::Path) -> Result<Local, String> {
     if !o.ok {
         return Err(format!("git status failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
     }
+    // git status exits 0 when it could not open a directory or read an ignore file, and simply leaves those files out: a warning means the
+    // listing may be incomplete, so it must never end in a "clean" or "superseded" verdict
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    if let Some(l) = stderr.lines().find(|l| ["warning:", "error:", "fatal:"].iter().any(|p| l.trim_start().starts_with(p))) {
+        return Err(format!("git status reported a problem, so its file list may be incomplete: {}", l.trim()));
+    }
     let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
     let mut conflicted = 0usize;
     let mut ignored_count = 0usize;
@@ -1078,6 +1099,7 @@ fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool, in_progress: bool) {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn a_failed_promisor_probe_is_an_error_not_no_promisor() {
@@ -1088,7 +1110,6 @@ mod limit_tests {
         assert!(promisor_answer(&out(false, Some(1), b"", "error: something")).is_err());
         assert!(promisor_answer(&out(false, None, b"", "")).is_err(), "killed by a signal");
     }
-    use std::process::Command;
 
     #[test]
     fn git_output_over_the_limit_is_unknown_not_buffered() {
