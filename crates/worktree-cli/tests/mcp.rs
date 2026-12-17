@@ -434,29 +434,57 @@ fn clean_worktree_is_removed_when_checks_pass() {
 
 // ---- evidence tools (read-only) ----
 
-/// Everything a read-only tool must leave alone: every ref, HEAD, and the index bytes of the main checkout and each linked worktree.
+/// Everything a read-only tool must leave alone: every ref, HEAD, the packed-refs and config files, the index bytes of the main checkout
+/// and each linked worktree, and the main checkout's working-tree status (tracked changes, untracked and ignored files).
 fn repo_state(repo: &Path) -> (String, String, Vec<(PathBuf, Vec<u8>)>) {
     let git_out = |args: &[&str]| {
-        let o = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+        // --no-optional-locks: taking the snapshot must not refresh (rewrite) the index itself
+        let o = Command::new("git").arg("--no-optional-locks").arg("-C").arg(repo).args(args).output().unwrap();
         assert!(o.status.success(), "git {args:?}");
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
-    let refs = git_out(&["for-each-ref", "--format=%(objectname) %(refname) %(symref)"]);
-    let head = std::fs::read_to_string(repo.join(".git/HEAD")).unwrap();
-    let mut indexes = vec![repo.join(".git/index")];
+    let mut files = vec![repo.join(".git/index"), repo.join(".git/packed-refs"), repo.join(".git/config")];
     if let Ok(rd) = std::fs::read_dir(repo.join(".git/worktrees")) {
         let mut wts: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
         wts.sort();
         for w in wts {
-            indexes.push(w.join("index"));
-            indexes.push(w.join("HEAD"));
+            files.push(w.join("index"));
+            files.push(w.join("HEAD"));
+            files.push(w.join("config.worktree"));
         }
     }
-    let bytes = indexes.into_iter().map(|p| {
-        let b = std::fs::read(&p).unwrap_or_default();
-        (p, b)
-    });
-    (refs, head, bytes.collect())
+    let mut bytes: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        .map(|p| {
+            let b = std::fs::read(&p).unwrap_or_default();
+            (p, b)
+        })
+        .collect();
+    let refs = git_out(&["for-each-ref", "--format=%(objectname) %(refname) %(symref)"]);
+    let head = std::fs::read_to_string(repo.join(".git/HEAD")).unwrap();
+    let status = git_out(&["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignored=matching"]);
+    bytes.push((PathBuf::from("<git status>"), status.into_bytes()));
+    (refs, head, bytes)
+}
+
+/// Each guard in `repo_state` catches a change to what it covers (a config write, a packed-refs rewrite, a working-tree edit).
+#[test]
+fn repo_state_notices_config_packed_refs_and_working_tree_changes() {
+    let f = fixture("state");
+    let base = repo_state(&f.repo);
+    g(&f.repo, &["config", "x.y", "z"]);
+    assert_ne!(base, repo_state(&f.repo), "a config write");
+    g(&f.repo, &["config", "--unset", "x.y"]);
+    let base = repo_state(&f.repo);
+    g(&f.repo, &["pack-refs", "--all"]);
+    assert_ne!(base, repo_state(&f.repo), "a packed-refs rewrite");
+    let base = repo_state(&f.repo);
+    std::fs::write(f.repo.join("a.txt"), "changed").unwrap();
+    assert_ne!(base, repo_state(&f.repo), "a tracked-file edit");
+    std::fs::write(f.repo.join("a.txt"), "a").unwrap();
+    let base = repo_state(&f.repo);
+    std::fs::write(f.repo.join(".env"), "SECRET=1").unwrap();
+    assert_ne!(base, repo_state(&f.repo), "a new ignored file");
 }
 
 /// Parses an evidence result and checks the top-level shape: verdict and reasons first, evidence nested.
@@ -539,6 +567,58 @@ fn worktree_evidence_gives_verdicts_and_changes_nothing() {
     assert_eq!(before, repo_state(&f.repo), "the repository changed");
     assert!(dirty.join("scratch.txt").exists() && clean.exists());
     assert_eq!(dirty_files_before, std::fs::read_dir(&dirty).unwrap().count());
+}
+
+/// Through the real binary, an oversized result is cut at the lists the call site names: core's own flags for those lists are set, the
+/// verdict stays first, and the text is valid JSON within the 200000-byte cap.
+#[test]
+fn oversized_evidence_is_cut_through_the_real_call_sites() {
+    const CAP: usize = 200_000;
+    const N: usize = 2000; // exactly core's MAX_FILES, so core itself cuts nothing and every truncated flag below was set by the front end
+    let f = fixture("ev-big");
+    let wt = add_worktree(&f, "wt-big");
+    let names: Vec<String> = (0..N).map(|i| format!("{i:04}-{}.txt", "x".repeat(80))).collect();
+    for n in &names {
+        std::fs::write(wt.join(n), "1").unwrap();
+    }
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "many files"]);
+    let mut c = Client::start(&f.root, false);
+    let repo = s(&f.repo);
+
+    let parse_cut = |t: &str| -> Value {
+        assert!(t.len() <= CAP, "{} bytes", t.len());
+        assert!(t.trim_start().starts_with("{\n  \"verdict\": "), "verdict first: {}", &t[..200.min(t.len())]);
+        let v: Value = serde_json::from_str(t).expect("valid JSON");
+        assert_eq!(v["responseTruncated"], true);
+        assert!(v["verdict"].is_string() && v["reasons"].is_array());
+        v
+    };
+
+    let (e, t) = c.call("branch_evidence", json!({"repo": repo, "branch": "feat/wt-big"}));
+    assert!(!e, "{t}");
+    let v = parse_cut(&t);
+    assert_eq!(v["verdict"], "uniqueWork");
+    let kept = v["evidence"]["files"].as_array().unwrap().len();
+    assert!(kept < N);
+    assert_eq!(v["evidence"]["filesTruncated"], true);
+    assert_eq!(v["truncation"]["removedEntries"]["/files"], N - kept);
+
+    // now dirty every committed file: the worktree result carries both the branch's file list and the tracked changes
+    for n in &names {
+        std::fs::write(wt.join(n), "2").unwrap();
+    }
+    let (e, t) = c.call("worktree_evidence", json!({"repo": repo, "path": s(&wt)}));
+    assert!(!e, "{t}");
+    let v = parse_cut(&t);
+    assert_eq!(v["verdict"], "unique-work", "{}", &t[..500.min(t.len())]);
+    let ev = &v["evidence"];
+    let (files, tracked) = (ev["branchEvidence"]["files"].as_array().unwrap().len(), ev["changes"]["tracked"].as_array().unwrap().len());
+    assert!(files < N && tracked < N, "{files} {tracked}");
+    assert_eq!(ev["branchEvidence"]["filesTruncated"], true);
+    assert_eq!(ev["changes"]["truncated"], true);
+    assert_eq!(v["truncation"]["removedEntries"]["/branchEvidence/files"], N - files);
+    assert_eq!(v["truncation"]["removedEntries"]["/changes/tracked"], N - tracked);
 }
 
 #[test]
