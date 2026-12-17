@@ -10,8 +10,14 @@ const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// A fixture git command that ignores the developer's global and system config (an excludesFile, hooksPath or autocrlf there would
 /// otherwise change what the fixtures commit), with the few settings the fixtures need passed explicitly.
+/// Every fixture git command gets its own, later commit and committer time, so two commits with the same parent, tree and message made in
+/// the same second (a commit and its cherry-pick) can never come out with the same id.
+static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
+    let when = format!("{} +0000", 1_600_000_000 + TICK.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    c.env("GIT_AUTHOR_DATE", &when).env("GIT_COMMITTER_DATE", &when);
     c.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG")
@@ -682,4 +688,26 @@ fn a_partial_clone_never_fetches_missing_objects() {
     let ev = branch_evidence(cl, "feat").unwrap();
     assert!(!marker.exists(), "a missing object was fetched from the promisor remote");
     assert_eq!(ev.verdict, Verdict::Unknown, "a missing object must fail closed: {:?}", ev.reasons);
+}
+
+#[test]
+fn the_default_branch_asked_for_in_another_letter_case_is_still_refused() {
+    let f = fixture("casedefault");
+    g(&f.repo, &["checkout", "-q", "main"]);
+    // on a case-sensitive file system "MAIN" is simply no branch (Err or Unknown); on a case-insensitive one it must still never read as AllOnDefault
+    if let Ok(ev) = branch_evidence(f.r(), "MAIN") {
+        assert_eq!(ev.verdict, Verdict::Unknown, "{:?}", ev.reasons);
+    }
+}
+
+#[test]
+fn a_repository_with_a_promisor_remote_is_not_inspected() {
+    let f = fixture("promisor");
+    f.write("a.txt", "a\nfeat\n");
+    f.commit("feat");
+    g(&f.repo, &["config", "remote.origin.url", "file:///nonexistent"]);
+    g(&f.repo, &["config", "remote.origin.promisor", "true"]);
+    let ev = f.ev("feat");
+    assert_eq!(ev.verdict, Verdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "partial clone"), "{:?}", ev.reasons);
 }

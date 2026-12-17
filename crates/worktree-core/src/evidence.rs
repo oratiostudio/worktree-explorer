@@ -319,9 +319,16 @@ fn fill(repo: &str, full: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Resul
         return Err(format!("{compared_with} does not point at a commit"));
     }
     ev.compared_with = compared_with.clone();
-    if ev.branch == default {
+    // ref lookup ignores case on Windows and macOS (a loose refs/heads/main answers to "Main"), so the guard must too
+    if ev.branch.eq_ignore_ascii_case(&default) {
         // comparing the default branch with itself would always say "all on default", which must never read as safe to delete
         return Err(format!("{} is the default branch; evidence is only given for other branches", ev.branch));
+    }
+    // A partial clone can fetch a missing object from its promisor remote through a transport the repository chooses. GIT_NO_LAZY_FETCH
+    // stops that only on git 2.44 and later, so on any version a repository that has a promisor remote is simply not inspected.
+    let promisor = git_out(repo, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
+    if promisor.ok || !promisor.stdout.is_empty() {
+        return Err("this is a partial clone (it has a promisor remote), so a missing object could trigger a fetch; no evidence is given".into());
     }
     if git_text(repo, &["rev-parse", "--is-shallow-repository"])? == "true" {
         ev.reasons.push("shallow clone: history is incomplete, so fewer commits may be recognised as already on the default branch".into());
