@@ -529,6 +529,11 @@ fn archived_backup_cleanup_with(
             notes.push(format!("kept worktree {}: {m}", w.name));
             continue;
         }
+        // and the folder is looked at once more: the scans above take time, and a removal must never act through a link
+        if let Err(m) = not_a_link(&w.path) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
         let cfg = match git::filter_config(repo) {
             Ok(c) => c,
             Err(e) => {

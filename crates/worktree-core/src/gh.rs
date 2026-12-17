@@ -36,20 +36,6 @@ fn find_gh_in(path_var: &OsStr, roots: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// Every folder that belongs to the repository: the path given, its top level, the common git folder and every worktree. Failing to
-/// list them is an error, because then a `gh` inside one of them could not be recognised.
-fn repo_roots(repo: &str) -> Result<Vec<PathBuf>, String> {
-    let mut roots = vec![PathBuf::from(repo)];
-    if let Ok(t) = git::run(repo, &["rev-parse", "--show-toplevel"]) {
-        roots.push(PathBuf::from(t.trim()));
-    }
-    let common = git::run(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not read the repository: {e}"))?;
-    roots.push(PathBuf::from(common.trim()));
-    let wts = git::worktree_paths(repo).map_err(|e| format!("could not list the worktrees: {e}"))?;
-    roots.extend(wts.into_iter().map(PathBuf::from));
-    Ok(roots)
-}
-
 /// `HOST/OWNER/NAME` from a GitHub remote URL (`https://host/owner/name(.git)`, `ssh://[user@]host[:port]/owner/name(.git)` or
 /// `[user@]host:owner/name(.git)`), or None for anything else. Every part is checked to be plain, so it can never read as an option.
 fn parse_remote(url: &str) -> Option<String> {
@@ -75,7 +61,7 @@ fn parse_remote(url: &str) -> Option<String> {
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
     let plain = |s: &str, extra: &[char]| {
-        !s.is_empty() && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || extra.contains(&c))
+        !s.is_empty() && !s.starts_with('-') && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || extra.contains(&c))
     };
     if !plain(host, &['.']) || !plain(owner, &['_', '.']) || !plain(name, &['_', '.']) {
         return None;
@@ -83,15 +69,57 @@ fn parse_remote(url: &str) -> Option<String> {
     Some(format!("{}/{owner}/{name}", host.to_ascii_lowercase()))
 }
 
-/// The repository `gh` is asked about, as `HOST/OWNER/NAME`, from the `origin` remote.
+/// Which remote names the repository on GitHub, chosen as gh itself chooses when run in the folder: the remote marked by
+/// `gh repo set-default` (`remote.<name>.gh-resolved`), else `upstream`, `github`, `origin` in that order, else the only remote.
+/// Returns the remote's name, its URL and the gh-resolved OWNER/NAME when one other than "base" is set. `remote_v` is `git remote -v`
+/// output, `resolved` is `git config --get-regexp` output.
+fn pick_remote(remote_v: &str, resolved: &str) -> Option<(String, String, Option<String>)> {
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    for l in remote_v.lines() {
+        let Some(rest) = l.strip_suffix(" (fetch)") else { continue };
+        if let Some((name, url)) = rest.split_once('\t') {
+            remotes.push((name.to_string(), url.to_string()));
+        }
+    }
+    let url_of = |n: &str| remotes.iter().find(|(r, _)| r == n).map(|(_, u)| u.clone());
+    for l in resolved.lines() {
+        let Some((key, value)) = l.split_once(' ') else { continue };
+        let Some(name) = key.strip_prefix("remote.").and_then(|k| k.strip_suffix(".gh-resolved")) else { continue };
+        if let Some(url) = url_of(name) {
+            return Some((name.to_string(), url, Some(value.trim().to_string()).filter(|v| v != "base")));
+        }
+    }
+    for name in ["upstream", "github", "origin"] {
+        if let Some(url) = url_of(name) {
+            return Some((name.to_string(), url, None));
+        }
+    }
+    match &remotes[..] {
+        [(name, url)] => Some((name.clone(), url.clone(), None)),
+        _ => None,
+    }
+}
+
+/// The repository `gh` is asked about, as `HOST/OWNER/NAME`, from the repository's remotes (see `pick_remote`).
 fn repo_slug(repo: &str) -> Result<String, String> {
-    let url = git::run(repo, &["remote", "get-url", "origin"]).map_err(|e| format!("the repository has no usable origin remote ({e})"))?;
-    parse_remote(&url).ok_or_else(|| "the origin remote is not a GitHub repository URL that gh can be pointed at".to_string())
+    let remote_v = git::run(repo, &["remote", "-v"]).map_err(|e| format!("could not list the remotes ({e})"))?;
+    // exits 1 when nothing is set, which is not an error here
+    let resolved = git::run(repo, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]).unwrap_or_default();
+    let (name, url, chosen) = pick_remote(&remote_v, &resolved).ok_or("no remote names the GitHub repository (several remotes and none is upstream, github or origin; run `gh repo set-default`)")?;
+    let slug = parse_remote(&url).ok_or_else(|| format!("the `{name}` remote is not a GitHub repository URL that gh can be pointed at"))?;
+    match chosen {
+        // `gh repo set-default OWNER/NAME` on that remote's host
+        Some(v) => {
+            let host = slug.split('/').next().unwrap_or_default();
+            parse_remote(&format!("https://{host}/{v}")).ok_or_else(|| format!("the `gh repo set-default` choice {v:?} is not OWNER/NAME"))
+        }
+        None => Ok(slug),
+    }
 }
 
 fn command_in(repo: &str, path_var: &OsStr) -> Result<(Command, String), String> {
     let slug = repo_slug(repo)?;
-    let gh = find_gh_in(path_var, &repo_roots(repo)?)?;
+    let gh = find_gh_in(path_var, &git::repo_roots(repo)?)?;
     // its own install folder: known to exist, absolute and outside the repository (checked above)
     let cwd = gh.parent().map(Path::to_path_buf).ok_or("the GitHub CLI has no parent folder")?;
     let mut c = Command::new(&gh);
@@ -123,10 +151,24 @@ mod tests {
         assert_eq!(p("file:///srv/o/n.git"), None);
         assert_eq!(p("https://github.com:8443/o/n"), None, "a web port gh cannot be told about");
         assert_eq!(p("https://github.com/o/n/extra"), None);
+        assert_eq!(p("https://github.com/acme/.github.git").as_deref(), Some("github.com/acme/.github"), "a name may start with a dot");
+        assert_eq!(p("https://github.com/o/.."), None);
         assert_eq!(p("https://github.com/-o/n"), None, "nothing that reads as an option");
         assert_eq!(p("https://github.com/o/--repo"), None);
         assert_eq!(p("git@github.com:o/n;rm"), None);
         assert_eq!(p(""), None);
+    }
+
+    #[test]
+    fn the_remote_is_chosen_as_gh_chooses_it() {
+        let v = "origin\thttps://github.com/me/fork.git (fetch)\norigin\thttps://github.com/me/fork.git (push)\nupstream\tgit@github.com:org/proj.git (fetch)\n";
+        let pick = |v: &str, r: &str| pick_remote(v, r).map(|(n, _, c)| (n, c));
+        assert_eq!(pick(v, ""), Some(("upstream".into(), None)), "upstream before origin, as gh does");
+        assert_eq!(pick(v, "remote.origin.gh-resolved base\n"), Some(("origin".into(), None)), "`gh repo set-default` wins");
+        assert_eq!(pick(v, "remote.upstream.gh-resolved org/other\n"), Some(("upstream".into(), Some("org/other".into()))));
+        assert_eq!(pick("mine\thttps://github.com/o/n (fetch)\n", ""), Some(("mine".into(), None)), "the only remote");
+        assert_eq!(pick("a\thttps://github.com/o/n (fetch)\nb\thttps://github.com/o/m (fetch)\n", ""), None, "several, none known: refuse");
+        assert_eq!(pick("", ""), None);
     }
 
     struct Tmp(PathBuf);
@@ -197,7 +239,16 @@ mod tests {
         plant(&repo.join(".git").join("bin"));
         assert!(command_in(r, &std::env::join_paths([repo.join(".git").join("bin")]).unwrap()).is_err());
 
-        // no GitHub origin: refused before gh is even looked for
+        // a fork: the upstream repository is the one asked about, or the one `gh repo set-default` chose
+        g(&["remote", "add", "upstream", "git@github.com:example/upstream-project.git"]);
+        assert_eq!(repo_slug(r).unwrap(), "github.com/example/upstream-project");
+        g(&["config", "remote.upstream.gh-resolved", "example/chosen"]);
+        assert_eq!(repo_slug(r).unwrap(), "github.com/example/chosen");
+        g(&["config", "remote.upstream.gh-resolved", "example/-x"]);
+        assert!(repo_slug(r).is_err(), "a set-default choice that reads as an option is refused");
+        g(&["remote", "remove", "upstream"]);
+
+        // no GitHub remote: refused before gh is even looked for
         g(&["remote", "set-url", "origin", t.0.join("elsewhere.git").to_str().unwrap()]);
         assert!(command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap()).is_err());
     }

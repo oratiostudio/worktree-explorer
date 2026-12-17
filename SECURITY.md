@@ -35,16 +35,19 @@ These are accepted and documented rather than open bugs. Reports that only resta
   Try it on a throwaway archived repository before relying on it.
 - **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
 - **Which `gh`, and which repository.** `gh` is taken from absolute PATH folders only and started by its absolute path, from its own folder, never
-  inside the repository; one that lives inside the repository or any of its worktrees is refused. The repository asked about is the one the `origin`
-  remote names (`HOST/OWNER/NAME`, passed explicitly); without a GitHub `origin`, or with an SSH host alias gh does not know, the cleanup refuses.
-- **A worktree folder that is a symlink or junction refuses the cleanup**, because removal and the backup scans would act on what it points to. Only
-  the folder itself is checked, not the folders above it.
-- **`lsof` and `ps` are run by absolute path**, from the system folders first, then absolute PATH folders outside the worktrees being checked.
+  inside the repository; one that lives inside the repository, its git folder or any of its worktrees is refused, not skipped (so a repository that
+  contains your tool folders, such as a dotfiles repository whose worktree is your home folder, cannot use the GitHub checks). The repository asked
+  about is passed explicitly as `HOST/OWNER/NAME`, from the remote gh itself would pick (`gh repo set-default`, else `upstream`, `github`, `origin`,
+  else the only remote); with no such GitHub remote, or an SSH host alias gh does not know, the cleanup refuses.
+- **A worktree folder that is a symlink, junction or any other reparse point refuses the cleanup**, because removal and the backup scans would act
+  on what a link points to. On Windows this includes cloud-synced (OneDrive Files On-Demand) folders, which also carry a reparse point. Only the
+  folder itself is checked, not the folders above it.
+- **`lsof` and `ps` are run by absolute path**, from the system folders first, then absolute PATH folders outside the repositories being checked.
 
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot
-prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged --repo HOST/OWNER/NAME` for the `origin` remote, with `gh` resolved as for the archived cleanup (30 s limit). It
+prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged --repo HOST/OWNER/NAME`, with `gh` and the repository resolved as for the archived cleanup (30 s limit). It
 deletes the local branch only when a merged pull request from that branch into the default branch has a head commit equal to the branch's
 current tip, so commits added after the merge are never covered. The evidence is fetched inside the action and cannot be passed in; it
 refuses when `gh` is missing, signed out or returns anything unexpected, and the default, current and checked-out branches are refused

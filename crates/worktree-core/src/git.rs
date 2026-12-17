@@ -438,6 +438,20 @@ pub(crate) fn is_link(p: &Path) -> bool {
     m.file_type().is_symlink() || reparse
 }
 
+/// Every folder that belongs to the repository at `repo`: the path given, its top level, the common git folder and every worktree.
+/// An error when git cannot list them.
+pub(crate) fn repo_roots(repo: &str) -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![PathBuf::from(repo)];
+    if let Ok(t) = run(repo, &["rev-parse", "--show-toplevel"]) {
+        roots.push(PathBuf::from(t.trim()));
+    }
+    let common = run(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not read the repository: {e}"))?;
+    roots.push(PathBuf::from(common.trim()));
+    let wts = worktree_paths(repo).map_err(|e| format!("could not list the worktrees: {e}"))?;
+    roots.extend(wts.into_iter().map(PathBuf::from));
+    Ok(roots)
+}
+
 /// Is `child` the folder `root` or somewhere inside it? Both are compared in canonical form (links resolved) when they exist, with letter
 /// case folded on Windows and macOS, whose file systems ignore it by default: folding can only find more paths inside, never fewer.
 pub(crate) fn is_inside(child: &Path, root: &Path) -> bool {
