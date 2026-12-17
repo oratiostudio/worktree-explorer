@@ -458,14 +458,23 @@ pub(crate) fn repo_roots(repo: &str) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
-/// Is `child` the folder `root` or somewhere inside it? Both are compared in canonical form (links resolved) when they exist, with letter
-/// case folded on Windows and macOS, whose file systems ignore it by default: folding can only find more paths inside, never fewer.
+/// The forms a path can be compared in: as given (made absolute lexically, links not followed) and resolved (every link followed). A file
+/// reached through a link in a folder is inside that folder by the first form even when the link leads out of it.
+fn path_forms(p: &Path) -> Vec<String> {
+    let lexical = p.to_string_lossy().replace('\\', "/");
+    let lexical = lexical.strip_prefix("//?/").unwrap_or(&lexical).to_string();
+    let mut v = vec![lexical, norm_path(p)];
+    v.dedup();
+    v
+}
+
+/// Is `child` the folder `root` or somewhere inside it, by its own path or by where its links lead (and likewise for `root`)? Letter case
+/// is folded on Windows and macOS, whose file systems ignore it by default: folding, like checking both forms, can only find more paths
+/// inside, never fewer. A root of `/` (or a drive root) contains everything under it.
 pub(crate) fn is_inside(child: &Path, root: &Path) -> bool {
     let fold = |s: String| if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s };
-    let c = fold(norm_path(child));
-    let r = fold(norm_path(root));
-    let r = r.trim_end_matches('/');
-    c == r || c.starts_with(&format!("{r}/"))
+    let roots: Vec<String> = path_forms(root).into_iter().map(|r| fold(r).trim_end_matches('/').to_string()).collect();
+    path_forms(child).into_iter().map(fold).any(|c| roots.iter().any(|r| c == *r || c.starts_with(&format!("{r}/"))))
 }
 
 /// Drop `user:password@` from a remote URL before it reaches the UI.
@@ -1319,5 +1328,35 @@ mod tests {
         let mut c = Command::new("git");
         c.arg("--version");
         assert_eq!(exec_raw_limited(c, Duration::from_secs(30), full.len()).unwrap().stdout, full, "exactly at the limit is fine");
+    }
+
+    #[test]
+    fn is_inside_counts_the_root_itself_its_children_and_everything_under_a_filesystem_root() {
+        let root = if cfg!(windows) { Path::new("C:/") } else { Path::new("/") };
+        let under = if cfg!(windows) { Path::new("C:/Windows/System32/gh.exe") } else { Path::new("/usr/bin/gh") };
+        assert!(is_inside(under, root), "everything is inside a filesystem root");
+        assert!(is_inside(root, root));
+        let tmp = std::env::temp_dir();
+        assert!(is_inside(&tmp.join("a").join("b"), &tmp));
+        assert!(!is_inside(&tmp.join("ab"), &tmp.join("a")), "a sibling that shares a prefix is not inside");
+    }
+
+    /// A link inside the root is inside it by its own path, even when it leads out; a link outside that leads in is inside by its target.
+    #[cfg(unix)]
+    #[test]
+    fn is_inside_sees_links_in_both_directions() {
+        let t = std::env::temp_dir().join(format!("wc-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (repo, out) = (t.join("repo"), t.join("out"));
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("real"), b"").unwrap();
+        std::fs::write(repo.join("tools").join("planted"), b"").unwrap();
+        std::os::unix::fs::symlink(out.join("real"), repo.join("tools").join("gh")).unwrap();
+        std::os::unix::fs::symlink(repo.join("tools").join("planted"), out.join("elsewhere")).unwrap();
+        assert!(is_inside(&repo.join("tools").join("gh"), &repo), "a link kept in the repository");
+        assert!(is_inside(&out.join("elsewhere"), &repo), "a link that leads into the repository");
+        assert!(!is_inside(&out.join("real"), &repo));
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

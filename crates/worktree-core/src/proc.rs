@@ -120,8 +120,8 @@ fn path_var() -> std::ffi::OsString {
 }
 
 /// Is process detection possible on this system (needs `lsof`)? Only looks for it; nothing is run. Advisory only: it knows no
-/// repository, so it cannot apply the exclusions `active`/`active_strict` apply, and an `lsof` found only inside an inspected repository
-/// counts here while those refuse it. The guards rely on `active_strict`, never on this.
+/// repository, so it cannot apply the exclusions the `active*` functions apply, and an `lsof` found only inside an inspected repository
+/// counts here while those refuse it. The guards rely on `active_guard` and `active_strict`, never on this.
 pub fn available() -> bool {
     resolve_tool("lsof", LSOF_DIRS, &path_var(), &[], &|| Some(Vec::new())).is_some()
 }
