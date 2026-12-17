@@ -505,7 +505,6 @@ fn cherry_all_applied(path: &str, base: &str, tip: &str) -> bool {
 }
 
 /// Just the name of the default branch, for a re-check that must be cheap and repeatable.
-#[cfg(feature = "archive-cleanup")]
 pub(crate) fn default_branch_name(path: &str) -> Result<String, String> {
     detect_default(path).map(|(d, _)| d)
 }

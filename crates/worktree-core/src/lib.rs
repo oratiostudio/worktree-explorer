@@ -6,6 +6,7 @@ pub mod actions;
 #[cfg(feature = "archive-cleanup")]
 pub mod archive;
 pub mod compare;
+pub mod evidence;
 #[cfg(any(feature = "pr-merge-check", feature = "archive-cleanup"))]
 mod gh;
 pub mod git;
