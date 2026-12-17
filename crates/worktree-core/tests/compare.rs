@@ -29,6 +29,10 @@ fn fixture(name: &str) -> Fx {
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("docs")).unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
+    // no background maintenance or gc: git can prune a worktree record a test is still building
+    for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        g(&repo, &["config", k, v]);
+    }
     std::fs::write(repo.join("docs/a.md"), "one\ntwo\n").unwrap();
     std::fs::write(repo.join(".gitignore"), "secret.txt\n").unwrap();
     g(&repo, &["add", "."]);

@@ -85,6 +85,10 @@ fn empty_fixture(name: &str) -> Fx {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
+    // no background maintenance or gc: git can prune a worktree record a test is still building
+    for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        g(&repo, &["config", k, v]);
+    }
     Fx { root, repo }
 }
 

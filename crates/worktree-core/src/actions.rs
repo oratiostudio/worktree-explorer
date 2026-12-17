@@ -1452,6 +1452,10 @@ pub(crate) mod undo_tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         g(&repo, &["init", "-q", "-b", "main"]);
+        // no background maintenance or gc: git can prune a worktree record a test is still building
+        for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+            g(&repo, &["config", k, v]);
+        }
         std::fs::write(repo.join("a.txt"), "1\n").unwrap();
         g(&repo, &["add", "."]);
         g(&repo, &["commit", "-q", "-m", "init"]);
@@ -1570,6 +1574,10 @@ mod pr_merge_tests {
         std::fs::create_dir_all(&repo).unwrap();
         g(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
         g(&repo, &["init", "-q", "-b", "main"]);
+        // no background maintenance or gc: git can prune a worktree record a test is still building
+        for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+            g(&repo, &["config", k, v]);
+        }
         std::fs::write(repo.join("a.txt"), "1\n").unwrap();
         g(&repo, &["add", "."]);
         g(&repo, &["commit", "-q", "-m", "init"]);
@@ -1736,6 +1744,10 @@ mod archive_tests {
         std::fs::create_dir_all(&repo).unwrap();
         g(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
         g(&repo, &["init", "-q", "-b", "main"]);
+        // no background maintenance or gc: git can prune a worktree record a test is still building
+        for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+            g(&repo, &["config", k, v]);
+        }
         commit(&repo, "a.txt", "1\n", "init");
         commit(&repo, "gone.txt", "will be deleted\n", "add gone.txt");
         g(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);

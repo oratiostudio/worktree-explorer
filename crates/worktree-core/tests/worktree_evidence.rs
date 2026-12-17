@@ -81,6 +81,10 @@ fn fixture_with(name: &str, config: &[(&str, &str)]) -> Fx {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
+    // no background maintenance or gc: git can prune a worktree record a test is still building
+    for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        g(&repo, &["config", k, v]);
+    }
     for (key, value) in config {
         g(&repo, &["config", key, value]);
     }
@@ -417,7 +421,7 @@ fn a_path_matching_two_registered_worktrees_is_refused() {
     // automatic maintenance off before the first commit: since git 2.54, `commit` and `merge` start a detached
     // `git maintenance run --auto` whose worktree-prune task deletes admin dirs it finds incomplete or duplicated, which raced
     // the hand-made registration below and made the test flaky
-    let (f, wt) = merged_from(fixture_with("twice", &[("maintenance.auto", "false"), ("gc.auto", "0")]));
+    let (f, wt) = merged_from(fixture("twice"));
     // a second registration of the same folder under another letter case; one admin dir name sorts before `feat` and one after,
     // so the refusal cannot depend on the order git or the directory read lists them
     let admin = f.repo.join(".git/worktrees");

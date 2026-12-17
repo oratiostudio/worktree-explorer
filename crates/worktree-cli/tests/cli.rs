@@ -20,6 +20,10 @@ fn fixture(name: &str) -> (PathBuf, PathBuf) {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     g(&repo, &["init", "-q"]);
+    // no background maintenance or gc: git can prune a worktree record a test is still building
+    for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        g(&repo, &["config", k, v]);
+    }
     std::fs::write(repo.join("a.txt"), "a").unwrap();
     g(&repo, &["add", "."]);
     g(&repo, &["commit", "-q", "-m", "init"]);
