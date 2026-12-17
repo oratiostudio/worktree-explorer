@@ -85,10 +85,13 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          # a build of the core crate on its own, so a feature-gated item used outside its gate is not hidden by feature unification
+          cargo clippy -p worktree-core --all-targets --locked -- -D warnings
           cargo clippy -p worktree-core --all-targets --locked --features pr-merge-check,archive-cleanup -- -D warnings
       - name: Tests
         run: |
           cargo test --workspace --locked
+          cargo test -p worktree-core --locked
           cargo test -p worktree-core --locked --features pr-merge-check,archive-cleanup
 
   audit:
