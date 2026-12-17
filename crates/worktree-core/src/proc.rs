@@ -4,6 +4,7 @@
 
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use crate::git::exec;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -83,9 +84,32 @@ fn under(cwd: &str, path: &str) -> bool {
     cwd == p || cwd.starts_with(&format!("{p}/"))
 }
 
+/// Where `lsof` and `ps` are looked for first, in order: the system folders of macOS and Linux.
+const LSOF_DIRS: &[&str] = &["/usr/sbin/lsof", "/usr/bin/lsof"];
+const PS_DIRS: &[&str] = &["/usr/bin/ps", "/bin/ps"];
+
+/// An absolute path for the tool `name`: the first of `fixed` that is a file, else the first `name` in an absolute folder of `path_var`
+/// that is not inside any of `exclude`. Never a bare name for the OS to search, so a program planted in the current folder or in a
+/// relative PATH entry (`.`, empty), or inside the worktrees being inspected, is never run. None means "not installed".
+fn resolve_tool(name: &str, fixed: &[&str], path_var: &std::ffi::OsStr, exclude: &[String]) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let outside = |p: &Path| !exclude.iter().any(|r| crate::git::is_inside(p, Path::new(r)));
+    fixed
+        .iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(path_var).map(|d| d.join(&file)))
+        .filter(|p| p.is_absolute() && p.is_file())
+        .find(|p| outside(p))
+}
+
+fn tool(name: &str, fixed: &[&str], exclude: &[String]) -> Option<PathBuf> {
+    resolve_tool(name, fixed, &std::env::var_os("PATH").unwrap_or_default(), exclude)
+}
+
 /// Is process detection possible on this system (needs `lsof`)?
 pub fn available() -> bool {
-    let mut cmd = Command::new("lsof");
+    let Some(lsof) = tool("lsof", LSOF_DIRS, &[]) else { return false };
+    let mut cmd = Command::new(lsof);
     crate::git::hide_window(&mut cmd);
     cmd.arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
@@ -116,7 +140,8 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
         }
     }
     let me = std::process::id();
-    let mut cmd = Command::new("lsof");
+    let lsof = tool("lsof", LSOF_DIRS, &roots).ok_or("process detection unavailable: lsof was not found")?;
+    let mut cmd = Command::new(lsof);
     cmd.args(["+c", "0", "-d", "cwd", "-Fpcn"]).stdin(Stdio::null());
     let lsof = exec(cmd, Duration::from_secs(15)).map_err(|e| format!("process detection unavailable: {e}"))?;
     // lsof exits non-zero when it can't inspect some processes but still lists the rest; with
@@ -130,9 +155,12 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
 
     // pid -> full command line (needed to see through `node …/claude`)
     let mut args: HashMap<u32, String> = HashMap::new();
-    let mut ps_cmd = Command::new("ps");
-    ps_cmd.args(["-axo", "pid=,command="]);
-    if let Ok(ps) = exec(ps_cmd, Duration::from_secs(10)) {
+    let ps_out = tool("ps", PS_DIRS, &roots).map(|ps| {
+        let mut ps_cmd = Command::new(ps);
+        ps_cmd.args(["-axo", "pid=,command="]);
+        exec(ps_cmd, Duration::from_secs(10))
+    });
+    if let Some(Ok(ps)) = ps_out {
         for l in ps.stdout.lines() {
             let l = l.trim_start();
             if let Some((pid, rest)) = l.split_once(char::is_whitespace) {
@@ -185,6 +213,38 @@ mod tests {
         assert_eq!(classify("vite", "node vite").0, "other");
         assert_eq!(classify("vim", "vim claude.md").0, "editor", "an argument must not make vim look like an agent");
         assert_eq!(classify("node", "node /usr/bin/codex --foo").0, "agent");
+    }
+
+    #[test]
+    fn tools_resolve_to_absolute_paths_outside_the_inspected_worktrees() {
+        let root = std::env::temp_dir().join(format!("wc-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = format!("lsof{}", std::env::consts::EXE_SUFFIX);
+        let plant = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let f = dir.join(&file);
+            std::fs::write(&f, b"").unwrap();
+            f
+        };
+        let (wt, sys, user) = (root.join("wt"), root.join("sys"), root.join("user"));
+        let planted = plant(&wt.join("bin"));
+        let system = plant(&sys);
+        let good = plant(&user);
+        let exclude = vec![wt.to_string_lossy().into_owned()];
+        let fixed_s = system.to_string_lossy().into_owned();
+        let path = |dirs: &[PathBuf]| std::env::join_paths(dirs).unwrap();
+
+        // a system folder wins over anything on PATH
+        assert_eq!(resolve_tool("lsof", &[&fixed_s], &path(&[user.clone()]), &exclude), Some(system.clone()));
+        // a PATH folder inside the inspected worktree is passed over, a relative one is never used
+        let found = resolve_tool("lsof", &["/nonexistent/lsof"], &path(&[wt.join("bin"), PathBuf::from("."), PathBuf::from("bin"), user.clone()]), &exclude);
+        assert_eq!(found, Some(good.clone()));
+        assert!(found.unwrap().is_absolute());
+        // nothing outside: "not installed", never the planted one
+        assert_eq!(resolve_tool("lsof", &[], &path(&[wt.join("bin")]), &exclude), None);
+        assert_eq!(resolve_tool("lsof", &[planted.to_str().unwrap()], &path(&[]), &exclude), None, "a fixed path inside the worktree is refused too");
+        assert_eq!(resolve_tool("lsof", &[], &path(&[]), &exclude), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

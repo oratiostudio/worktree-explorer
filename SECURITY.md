@@ -34,11 +34,17 @@ These are accepted and documented rather than open bugs. Reports that only resta
 - **Not exercised everywhere.** The Unix-only parts (`lsof`, file modes) run in CI only, and the feature has had no field use on a real archived repository.
   Try it on a throwaway archived repository before relying on it.
 - **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
+- **Which `gh`, and which repository.** `gh` is taken from absolute PATH folders only and started by its absolute path, from its own folder, never
+  inside the repository; one that lives inside the repository or any of its worktrees is refused. The repository asked about is the one the `origin`
+  remote names (`HOST/OWNER/NAME`, passed explicitly); without a GitHub `origin`, or with an SSH host alias gh does not know, the cleanup refuses.
+- **A worktree folder that is a symlink or junction refuses the cleanup**, because removal and the backup scans would act on what it points to. Only
+  the folder itself is checked, not the folders above it.
+- **`lsof` and `ps` are run by absolute path**, from the system folders first, then absolute PATH folders outside the worktrees being checked.
 
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot
-prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged` run inside the repository (30 s limit). It
+prove a squash-merged branch is merged, so this asks GitHub through `gh pr list --state merged --repo HOST/OWNER/NAME` for the `origin` remote, with `gh` resolved as for the archived cleanup (30 s limit). It
 deletes the local branch only when a merged pull request from that branch into the default branch has a head commit equal to the branch's
 current tip, so commits added after the merge are never covered. The evidence is fetched inside the action and cannot be passed in; it
 refuses when `gh` is missing, signed out or returns anything unexpected, and the default, current and checked-out branches are refused
