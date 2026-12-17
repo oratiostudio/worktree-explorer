@@ -1021,11 +1021,8 @@ fn recheck_worktree(repo: &str, w: &git::Worktree, saved_diff: &[u8], ack_no_pro
     Ok(())
 }
 
-/// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
-#[cfg(feature = "archive-cleanup")]
 /// Does this path exist? Only a confirmed "not found" counts as gone; any other failure (permission, I/O) is an error, because a folder
 /// that cannot be inspected must never be treated as a missing one whose record may be pruned.
-#[cfg(feature = "archive-cleanup")]
 fn exists_strict(path: &str) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1034,6 +1031,7 @@ fn exists_strict(path: &str) -> Result<bool, String> {
     }
 }
 
+/// Everything that could make `archived_backup_cleanup` unsafe, collected so the whole operation is refused before anything changes.
 #[cfg(feature = "archive-cleanup")]
 fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, ack_no_process_check: bool) -> Result<ArchivePlan, String> {
     let mut problems: Vec<String> = Vec::new();
