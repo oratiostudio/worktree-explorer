@@ -417,11 +417,21 @@ pub(crate) fn run_bytes_cfg(dir: &str, args: &[&str], timeout: Duration, cfg: &[
     if o.ok { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
-/// Canonical, forward-slash path string (strips Windows' `\\?\` prefix) so paths compare equal to git's output.
+/// Canonical, forward-slash path string (strips Windows' verbatim prefix) so paths compare equal to git's output.
 pub fn norm_path(p: &Path) -> String {
     let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = c.to_string_lossy().into_owned();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+    plain_slashes(&c.to_string_lossy())
+}
+
+/// `s` with forward slashes and without the verbatim prefix Windows' canonicalize adds: `\\?\C:\x` becomes `C:/x`, and
+/// `\\?\UNC\server\share\x` becomes `//server/share/x` (the form git prints for a network path), not `UNC/server/share/x`.
+fn plain_slashes(s: &str) -> String {
+    let s = s.replace('\\', "/");
+    match s.strip_prefix("//?/") {
+        Some(rest) if rest.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("UNC/")) => format!("//{}", &rest[4..]),
+        Some(rest) => rest.to_string(),
+        None => s,
+    }
 }
 
 /// The path itself (not its target) is a symlink, a junction or another reparse point. Lenient: a path that cannot be looked at counts
@@ -461,9 +471,7 @@ pub(crate) fn repo_roots(repo: &str) -> Result<Vec<PathBuf>, String> {
 /// The forms a path can be compared in: as given (made absolute lexically, links not followed) and resolved (every link followed). A file
 /// reached through a link in a folder is inside that folder by the first form even when the link leads out of it.
 fn path_forms(p: &Path) -> Vec<String> {
-    let lexical = p.to_string_lossy().replace('\\', "/");
-    let lexical = lexical.strip_prefix("//?/").unwrap_or(&lexical).to_string();
-    let mut v = vec![lexical, norm_path(p)];
+    let mut v = vec![plain_slashes(&p.to_string_lossy()), norm_path(p)];
     v.dedup();
     v
 }
@@ -1358,5 +1366,17 @@ mod tests {
         assert!(is_inside(&out.join("elsewhere"), &repo), "a link that leads into the repository");
         assert!(!is_inside(&out.join("real"), &repo));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_verbatim_prefix_is_stripped_and_a_network_path_keeps_its_two_slashes() {
+        assert_eq!(plain_slashes(r"\\?\C:\repos\app"), "C:/repos/app");
+        assert_eq!(plain_slashes(r"\\?\UNC\server\share\repos\app"), "//server/share/repos/app");
+        assert_eq!(plain_slashes(r"\\?\unc\server\share"), "//server/share", "the prefix is not case sensitive");
+        assert_eq!(plain_slashes(r"\\server\share\app"), "//server/share/app", "an ordinary UNC path is already right");
+        assert_eq!(plain_slashes("/usr/bin"), "/usr/bin");
+        assert_eq!(plain_slashes(r"\\?\é日本\x"), "é日本/x", "a multi-byte name right after the prefix is no problem");
+        assert_eq!(plain_slashes(r"\\?\UNC"), "UNC", "not a network path without a server");
+        assert!(is_inside(Path::new(r"\\?\UNC\server\share\a\b"), Path::new(r"\\server\share\a")), "both spellings of a network path agree");
     }
 }
