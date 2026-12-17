@@ -761,18 +761,15 @@ fn path_key(p: &std::path::Path) -> std::ffi::OsString {
 /// The path itself (not its target) is a symlink, a junction or another reparse point.
 fn is_link(p: &std::path::Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(p) else { return false };
-    if m.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
-    {
+    let reparse = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    m.file_type().is_symlink() || reparse
 }
 
 /// Timeouts: every git subprocess is bounded by GIT_TIMEOUT and the output limit. The few direct file-system probes made here
