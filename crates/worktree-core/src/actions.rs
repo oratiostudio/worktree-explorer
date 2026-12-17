@@ -77,37 +77,20 @@ fn posix_command(words: &[Word]) -> String {
 
 /// cmd knows no single quotes, so values are double-quoted, which cmd and PowerShell read alike (a `*` or `:` in a refspec needs nothing
 /// more). Backslashes become forward slashes, which git accepts, so a path ending in one cannot escape the closing quote in Windows
-/// PowerShell 5.1. Inside double quotes PowerShell still expands `$` and a backtick and ends the string at a typographic double quote, and
-/// cmd expands `%`; a value with any of those (or a control character) cannot be written for both, so then the whole command uses
-/// PowerShell's literal single quotes instead, the default Windows terminal shell, with every kind of single quote doubled. A value with a
-/// double quote (a branch name may hold one) or a control character has no safe form at all: Windows PowerShell 5.1 passes an embedded `"`
-/// to git unescaped, so git would get another name. Then there is no command (None).
+/// PowerShell 5.1. Inside double quotes PowerShell still expands `$` and a backtick and ends the string at a typographic double quote,
+/// cmd expands `%`, and a double quote or a control character cannot be passed through both shells unchanged (Windows PowerShell 5.1
+/// hands an embedded `"` to git unescaped). A value with any of those has no form that is right in both shells, and a command that is
+/// right in only one would fail or restore the wrong name in the other, so then there is no command (None) and the caller says how to
+/// restore by hand. Typographic single quotes are ordinary characters inside double quotes in both shells.
 fn windows_command(words: &[Word]) -> Option<String> {
-    if words.iter().any(|w| matches!(w, Word::Val(v) if v.chars().any(|c| c == '"' || c.is_control()))) {
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '"' | '%' | '$' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}');
+    if words.iter().any(|w| matches!(w, Word::Val(v) if v.chars().any(unsafe_char))) {
         return None;
     }
-    let vals: Vec<String> = words.iter().map(|w| match w {
+    Some(words.iter().map(|w| match w {
         Word::Lit(s) => s.to_string(),
-        Word::Val(s) => s.replace('\\', "/"),
-    }).collect();
-    let shared = words.iter().zip(&vals).all(|(w, v)| {
-        matches!(w, Word::Lit(_)) || !v.chars().any(|c| matches!(c, '%' | '$' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}'))
-    });
-    words.iter().zip(vals).map(|(w, v)| match w {
-        Word::Lit(_) => v,
-        Word::Val(_) if shared => format!("\"{v}\""),
-        Word::Val(_) => {
-            let mut q = String::from("'");
-            for c in v.chars() {
-                q.push(c);
-                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-                    q.push(c);
-                }
-            }
-            q.push('\'');
-            q
-        }
-    }).collect::<Vec<_>>().join(" ").into()
+        Word::Val(s) => format!("\"{}\"", s.replace('\\', "/")),
+    }).collect::<Vec<_>>().join(" "))
 }
 
 /// Refuse (or require acknowledgement) when programs may be using the worktree.
@@ -1448,13 +1431,13 @@ pub(crate) mod undo_tests {
         let c = windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(r"C:\a b\it's\"), Word::Lit("fetch"), Word::Val("refs/heads/*:refs/heads/restored/*")]).unwrap();
         // forward slashes: git takes them, and a trailing backslash cannot escape the closing quote in Windows PowerShell 5.1
         assert_eq!(c, r#"git -C "C:/a b/it's/" fetch "refs/heads/*:refs/heads/restored/*""#);
-        // `$` or a backtick would be expanded by PowerShell inside double quotes, `%` by cmd: then a PowerShell-only literal form is used
-        for odd in ["C:/a$b", "C:/a`b", "C:/a%b%", "C:/a\u{201C}b"] {
-            let c = windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(odd), Word::Lit("branch"), Word::Val("it's")]).unwrap();
-            assert!(c.starts_with(&format!("git -C '{odd}' branch 'it''s'")), "{c}");
+        // `$` or a backtick would be expanded by PowerShell inside double quotes, `%` by cmd, and a typographic double quote ends the
+        // string in PowerShell: no form is right in both shells, so there is no command (the caller says how to restore by hand)
+        for odd in ["C:/a$b", "C:/a`b", "C:/a%b%", "C:/a\u{201C}b", "C:/a\u{201D}b", "C:/a\u{201E}b"] {
+            assert_eq!(windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(odd), Word::Lit("branch"), Word::Val("it's")]), None, "{odd}");
         }
-        let c = windows_command(&[Word::Val("a\u{2019}b$")]).unwrap();
-        assert_eq!(c, "'a\u{2019}\u{2019}b$'", "PowerShell also ends a single-quoted string at a typographic quote");
+        // typographic single quotes are ordinary characters inside double quotes in both shells
+        assert_eq!(windows_command(&[Word::Val("a\u{2019}b")]).unwrap(), "\"a\u{2019}b\"");
         // a double quote (legal in a branch name) reaches git mangled from Windows PowerShell 5.1 in either form: no command at all
         assert_eq!(windows_command(&[Word::Lit("git"), Word::Lit("branch"), Word::Val("fix\"x")]), None);
         assert_eq!(windows_command(&[Word::Val("a\nb")]), None);
@@ -1493,25 +1476,30 @@ pub(crate) mod undo_tests {
     }
 
     #[test]
-    fn a_path_cmd_cannot_quote_gets_an_undo_that_still_works_in_powershell() {
-        // `$` would be expanded by PowerShell inside double quotes; on Windows the fallback is PowerShell's literal form, which cmd cannot run
+    fn a_path_no_windows_shell_can_quote_gets_no_command_but_the_facts_to_restore_by_hand() {
+        // `$` and a backtick are expanded by PowerShell inside double quotes: on Windows no command is written, on Unix `sh` single quotes are exact
         let (root, repo) = fixture("$HOME `x");
         let tip = g(&repo, &["rev-parse", "done"]);
         let res = delete_branch(repo.to_str().unwrap(), "done");
         assert!(res.ok, "{}", res.message);
-        let undo = res.undo.unwrap();
-        let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
-        let failed = failures_in_host_shells(
-            &undo,
-            &root.join("scratch"),
-            &|| {
-                if exists() {
-                    g(&repo, &["branch", "-D", "done"]);
-                }
-            },
-            &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
-        );
-        assert!(failed.iter().all(|f| f.starts_with("cmd:")), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        if cfg!(windows) {
+            assert!(res.undo.is_none(), "{:?}", res.undo);
+            assert!(res.message.contains("No undo command can be written safely") && res.message.contains(&tip), "{}", res.message);
+        } else {
+            let undo = res.undo.unwrap();
+            let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
+            let failed = failures_in_host_shells(
+                &undo,
+                &root.join("scratch"),
+                &|| {
+                    if exists() {
+                        g(&repo, &["branch", "-D", "done"]);
+                    }
+                },
+                &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
+            );
+            assert!(failed.is_empty(), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }
