@@ -26,7 +26,13 @@ fn find_gh_in(path_var: &OsStr, roots: &[PathBuf]) -> Result<PathBuf, String> {
         .filter(|d| d.is_absolute())
         .map(|d| d.join(name))
         .find(|p| p.is_file())
-        .ok_or_else(|| "could not find the GitHub CLI (gh) in an absolute PATH folder; install it and sign in".to_string())?;
+        .ok_or_else(|| {
+            if cfg!(windows) {
+                "could not find the GitHub CLI (gh.exe) in an absolute PATH folder (a gh.cmd or gh.bat wrapper is not used); install it and sign in".to_string()
+            } else {
+                "could not find the GitHub CLI (gh) in an absolute PATH folder; install it and sign in".to_string()
+            }
+        })?;
     let real = std::fs::canonicalize(&found).map_err(|e| format!("cannot resolve the GitHub CLI at {}: {e}", found.display()))?;
     if let Some(root) = roots.iter().find(|r| git::is_inside(&real, r) || git::is_inside(&found, r)) {
         return Err(format!(
@@ -71,6 +77,47 @@ fn parse_remote(url: &str) -> Option<String> {
     Some(format!("{}/{owner}/{name}", host.to_ascii_lowercase()))
 }
 
+/// An SSH remote (`ssh://`, `git+ssh://` or the `[user@]host:path` form), whose host may be an alias from the SSH config.
+fn is_ssh_url(url: &str) -> bool {
+    match url.trim().split_once("://") {
+        Some((scheme, _)) => matches!(scheme.to_ascii_lowercase().as_str(), "ssh" | "git+ssh"),
+        None => true,
+    }
+}
+
+/// The `HostName` the SSH config text `config` gives the alias `host`, or None. Read, never run (no `ssh -G`): only plain `Host` blocks
+/// that name the alias exactly count; patterns, `Match` blocks, `Include` and `%` tokens are not followed, so an alias they define is
+/// simply not resolved and the remote does not count (fail closed). The first value found wins, as in ssh.
+fn ssh_alias_host(config: &str, host: &str) -> Option<String> {
+    let mut active = false;
+    for l in config.lines() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match l.split_once(|c: char| c.is_whitespace() || c == '=') {
+            Some((k, v)) => (k, v.trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim()),
+            None => (l, ""),
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "host" => active = value.split_whitespace().any(|p| !p.contains(['*', '?', '!']) && p.eq_ignore_ascii_case(host)),
+            "match" => active = false,
+            "hostname" if active => {
+                let v = value.trim_matches('"');
+                return (!v.is_empty() && !v.contains('%')).then(|| v.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The user's SSH config (`~/.ssh/config`), read for `ssh_alias_host`; empty when there is none.
+fn user_ssh_config() -> String {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    home.filter(|h| h.is_absolute()).and_then(|h| std::fs::read_to_string(h.join(".ssh").join("config")).ok()).unwrap_or_default()
+}
+
 /// gh's own preference among remotes when run in a folder: `upstream`, then `github`, then `origin`, then any other.
 fn rank(name: &str) -> u8 {
     match name {
@@ -84,8 +131,9 @@ fn rank(name: &str) -> u8 {
 /// The repository gh would ask about if it ran in the folder, as `HOST/OWNER/NAME`. Like gh, only remotes on a host gh knows (`known`)
 /// count, so a remote URL alone can never make an unknown server speak for GitHub; among them the one marked by `gh repo set-default`
 /// (`remote.<name>.gh-resolved`: `base`, or the OWNER/NAME it chose on that host) wins, then `upstream`, `github`, `origin`, else the
-/// only remote. `remote_v` is `git remote -v` output, `resolved` is `git config --get-regexp` output.
-fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool) -> Result<String, String> {
+/// only remote. `remote_v` is `git remote -v` output, `resolved` is `git config --get-regexp` output. An SSH remote whose host is
+/// not known is first translated through `alias` (the `HostName` of an SSH config `Host` alias, such as `github-work`), as gh does.
+fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool, alias: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let chosen = |name: &str| {
         resolved.lines().find_map(|l| {
             let (key, value) = l.split_once(' ')?;
@@ -96,7 +144,15 @@ fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool) -> 
     for l in remote_v.lines() {
         let Some(rest) = l.strip_suffix(" (fetch)") else { continue };
         let Some((name, url)) = rest.split_once('\t') else { continue };
-        let Some(slug) = parse_remote(url) else { continue };
+        let Some(mut slug) = parse_remote(url) else { continue };
+        let (host, owner_name) = slug.split_once('/').unwrap_or_default();
+        if !known(host) && is_ssh_url(url) {
+            if let Some(real) = alias(host).and_then(|h| parse_remote(&format!("https://{h}/{owner_name}"))) {
+                if known(real.split('/').next().unwrap_or_default()) {
+                    slug = real;
+                }
+            }
+        }
         if known(slug.split('/').next().unwrap_or_default()) {
             remotes.push((name.to_string(), slug));
         } else if chosen(name).is_some() {
@@ -161,8 +217,13 @@ fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>
     let (remote_v, resolved) = read_remotes(repo)?;
     let gh = find_gh_in(path_var, &git::repo_roots(repo)?)?;
     let slug = match known {
-        Some(k) => pick_remote(&remote_v, &resolved, k)?,
-        None => pick_remote(&remote_v, &resolved, &|h| gh_knows(&gh, h))?,
+        // tests: the caller's hosts, and never the SSH config of whoever runs them
+        Some(k) => pick_remote(&remote_v, &resolved, k, &|_| None)?,
+        None => {
+            let ssh_config = std::cell::OnceCell::new();
+            let alias = |h: &str| ssh_alias_host(ssh_config.get_or_init(user_ssh_config), h);
+            pick_remote(&remote_v, &resolved, &|h| gh_knows(&gh, h), &alias)?
+        }
     };
     Ok((base_command(&gh)?, slug))
 }
@@ -202,7 +263,7 @@ mod tests {
     fn the_remote_is_chosen_as_gh_chooses_it() {
         let v = "origin\thttps://github.com/me/fork.git (fetch)\norigin\thttps://github.com/me/fork.git (push)\nupstream\tgit@github.com:org/proj.git (fetch)\n";
         let gh_com = |h: &str| h == "github.com";
-        let pick = |v: &str, r: &str| pick_remote(v, r, &gh_com);
+        let pick = |v: &str, r: &str| pick_remote(v, r, &gh_com, &|_| None);
         assert_eq!(pick(v, "").unwrap(), "github.com/org/proj", "upstream before origin, as gh does");
         assert_eq!(pick(v, "remote.origin.gh-resolved base\n").unwrap(), "github.com/me/fork", "`gh repo set-default` wins");
         assert_eq!(pick(v, "remote.upstream.gh-resolved org/other\n").unwrap(), "github.com/org/other");
@@ -218,7 +279,94 @@ mod tests {
         // but a set-default choice on a host gh does not confirm is never swapped for another remote
         assert!(pick("upstream\tgit@ghe.example.com:org/proj (fetch)\norigin\thttps://github.com/me/proj (fetch)\n", "remote.upstream.gh-resolved base\n").is_err());
         let ghe = |h: &str| h == "github.com" || h == "ghe.example.com";
-        assert_eq!(pick_remote("origin\tgit@ghe.example.com:o/n (fetch)\n", "", &ghe).unwrap(), "ghe.example.com/o/n");
+        assert_eq!(pick_remote("origin\tgit@ghe.example.com:o/n (fetch)\n", "", &ghe, &|_| None).unwrap(), "ghe.example.com/o/n");
+    }
+
+    #[test]
+    fn an_ssh_host_alias_is_translated_as_gh_translates_it() {
+        let cfg = "# work account\nHost github-work\n  HostName github.com\n  IdentityFile ~/.ssh/work\nHost evil-alias\n  HostName evil.example.com\n\
+                   Host *.wild\n  HostName github.com\nHost pct\n  HostName %h.example.com\nMatch host matched\n  HostName github.com\n";
+        assert_eq!(ssh_alias_host(cfg, "github-work").as_deref(), Some("github.com"));
+        assert_eq!(ssh_alias_host("Host=a b\nHostName=GitHub.com\n", "b").as_deref(), Some("github.com"));
+        assert_eq!(ssh_alias_host(cfg, "x.wild"), None, "patterns are not followed");
+        assert_eq!(ssh_alias_host(cfg, "pct"), None, "tokens are not expanded");
+        assert_eq!(ssh_alias_host(cfg, "matched"), None, "Match blocks are not evaluated");
+        assert_eq!(ssh_alias_host(cfg, "unknown"), None);
+
+        let gh_com = |h: &str| h == "github.com";
+        let alias = |h: &str| ssh_alias_host(cfg, h);
+        let pick = |v: &str| pick_remote(v, "", &gh_com, &alias);
+        assert_eq!(pick("origin\tgit@github-work:o/n.git (fetch)\n").unwrap(), "github.com/o/n");
+        assert_eq!(pick("origin\tssh://git@github-work/o/n (fetch)\n").unwrap(), "github.com/o/n");
+        // only SSH remotes are translated, and the translated host must still be one gh knows
+        assert!(pick("origin\thttps://github-work/o/n (fetch)\n").is_err());
+        assert!(pick("origin\tgit@evil-alias:o/n (fetch)\n").is_err());
+        // without the alias the remote does not count, as before
+        assert!(pick_remote("origin\tgit@github-work:o/n (fetch)\n", "", &gh_com, &|_| None).is_err());
+    }
+
+    /// Not a real test: the stand-in `gh` of `a_planted_gh_never_runs_and_the_resolved_one_does`. That test copies this test binary as
+    /// `gh` and starts it with `--ignored --exact` and this name; it then records which program ran, and where, in the marker file.
+    #[test]
+    #[ignore = "run only as the stand-in gh of another test"]
+    fn stand_in_gh() {
+        if let Some(m) = std::env::var_os("WC_STAND_IN_GH_MARKER") {
+            let me = std::env::current_exe().unwrap();
+            let cwd = std::env::current_dir().unwrap();
+            std::fs::write(m, format!("{}\n{}", me.display(), cwd.display())).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_planted_gh_never_runs_and_the_resolved_one_does() {
+        let t = Tmp(std::env::temp_dir().join(format!("wc-ghrun-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let repo = t.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q", "-b", "main"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        g(&["remote", "add", "origin", "https://github.com/example/project.git"]);
+        // real programs that leave a marker when run: one planted in the repository (in a tool folder and at its top level), one outside
+        let exe = std::env::current_exe().unwrap();
+        let name = if cfg!(windows) { "gh.exe" } else { "gh" };
+        let copy = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::copy(&exe, dir.join(name)).unwrap();
+        };
+        copy(&repo.join("tools"));
+        copy(&repo);
+        copy(&t.0.join("bin"));
+        let marker = t.0.join("ran.txt");
+        let gh_com = |h: &str| h == "github.com";
+        let r = repo.to_str().unwrap();
+        let run = |path_var: &OsStr| -> Result<(), String> {
+            let (mut c, _) = command_in(r, path_var, Some(&gh_com))?;
+            let o = c.env("WC_STAND_IN_GH_MARKER", &marker).args(["--ignored", "--exact", "gh::tests::stand_in_gh", "--test-threads=1"]).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            Ok(())
+        };
+
+        // the repository's gh first on PATH, and relative entries that would reach it: refused, and nothing ran
+        let hostile = std::env::join_paths([repo.join("tools"), PathBuf::from("."), PathBuf::from(""), t.0.join("bin")]).unwrap();
+        assert!(run(&hostile).unwrap_err().contains("inside the repository"));
+        assert!(!marker.exists(), "a gh inside the repository was run");
+        // only relative entries, which from the repository would reach its gh: never that one (a gh installed in a fixed system folder,
+        // as on CI runners, may still be found, so it is not started here)
+        if let Ok((c, _)) = command_in(r, &std::env::join_paths([PathBuf::from("."), PathBuf::from("tools")]).unwrap(), Some(&gh_com)) {
+            assert!(!git::is_inside(Path::new(c.get_program()), &repo), "{:?}", c.get_program());
+        }
+        assert!(!marker.exists());
+
+        // positive control: the stand-in outside the repository does run, as itself, outside the repository
+        run(&std::env::join_paths([t.0.join("bin")]).unwrap()).unwrap();
+        let ran = std::fs::read_to_string(&marker).expect("the resolved gh must actually run");
+        let (prog, cwd) = ran.split_once('\n').unwrap();
+        assert!(git::is_inside(Path::new(prog), &t.0.join("bin")), "{prog}");
+        assert!(!git::is_inside(Path::new(cwd), &repo), "gh ran inside the repository: {cwd}");
     }
 
     struct Tmp(PathBuf);
@@ -275,7 +423,7 @@ mod tests {
         let good = plant(&t.0.join("bin"));
         let r = repo.to_str().unwrap();
         let gh_com = |h: &str| h == "github.com";
-        let slug_of = |r: &str| read_remotes(r).and_then(|(v, res)| pick_remote(&v, &res, &gh_com));
+        let slug_of = |r: &str| read_remotes(r).and_then(|(v, res)| pick_remote(&v, &res, &gh_com, &|_| None));
 
         let (c, slug) = command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap(), Some(&gh_com)).unwrap();
         assert_eq!(slug, "github.com/example/project");

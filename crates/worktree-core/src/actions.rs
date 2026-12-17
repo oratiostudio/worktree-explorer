@@ -529,11 +529,6 @@ fn archived_backup_cleanup_with(
             notes.push(format!("kept worktree {}: {m}", w.name));
             continue;
         }
-        // and the folder is looked at once more: the scans above take time, and a removal must never act through a link
-        if let Err(m) = not_a_link(&w.path) {
-            notes.push(format!("kept worktree {}: {m}", w.name));
-            continue;
-        }
         let cfg = match git::filter_config(repo) {
             Ok(c) => c,
             Err(e) => {
@@ -541,6 +536,12 @@ fn archived_backup_cleanup_with(
                 continue;
             }
         };
+        // and the folder is looked at once more, last before the removal: the scans above take time, and a removal must never act
+        // through a link
+        if let Err(m) = not_a_link(&w.path) {
+            notes.push(format!("kept worktree {}: {m}", w.name));
+            continue;
+        }
         match git::run_mut_cfg(repo, &args, Duration::from_secs(60), &cfg) {
             Ok(_) => removed_wt += 1,
             Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
@@ -997,13 +998,22 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
 /// `git worktree remove` and the status, diff and ignored-file scans would otherwise act on whatever the link points to.
 #[cfg(feature = "archive-cleanup")]
 fn not_a_link(path: &str) -> Result<(), String> {
+    not_a_link_by(path, &git::link_status)
+}
+
+/// `not_a_link` with the lstat probe passed in. Fails closed: a folder that cannot be looked at (other than "not there", which the
+/// callers handle as a missing worktree) is refused, never taken for a plain folder.
+#[cfg(feature = "archive-cleanup")]
+fn not_a_link_by(path: &str, probe: &dyn Fn(&Path) -> std::io::Result<bool>) -> Result<(), String> {
     // `lstat("link/")` follows the link, so the check must see the name without trailing separators
     let trimmed = path.trim_end_matches(['/', '\\']);
     let p = if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed };
-    if git::is_link(Path::new(p)) {
-        return Err(format!("its folder {path} is a symlink or junction, which removal and the backup scans would act through; replace it with the real folder or remove the link yourself"));
+    match probe(Path::new(p)) {
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(true) => Err(format!("its folder {path} is a symlink or junction, which removal and the backup scans would act through; replace it with the real folder or remove the link yourself")),
+        Err(e) => Err(format!("could not check whether its folder {path} is a symlink or junction ({e})")),
     }
-    Ok(())
 }
 
 /// The worktree must still be exactly what was backed up: same checks as the plan, same HEAD, same tracked diff byte for byte.
@@ -1813,6 +1823,27 @@ mod archive_tests {
         assert_eq!(std::fs::read_to_string(real.join("a.txt")).unwrap(), "edited in the worktree\n", "the folder behind the link is untouched");
         assert!(fx.branch_exists("local-only") && fx.branch_exists("wt-branch") && fx.bundles().is_empty(), "nothing may change");
         assert!(git::is_link(&fx.wt), "the link itself is left in place");
+    }
+
+    #[test]
+    fn a_worktree_folder_that_cannot_be_looked_at_is_refused_not_taken_for_a_plain_folder() {
+        use std::io::{Error, ErrorKind};
+        let denied = |_: &Path| -> std::io::Result<bool> { Err(Error::new(ErrorKind::PermissionDenied, "denied")) };
+        let err = not_a_link_by("/x/wt", &denied).unwrap_err();
+        assert!(err.contains("could not check"), "{err}");
+        // a folder that is simply not there is left to the missing-worktree handling
+        let gone = |_: &Path| -> std::io::Result<bool> { Err(Error::from(ErrorKind::NotFound)) };
+        assert!(not_a_link_by("/x/wt", &gone).is_ok());
+        assert!(not_a_link_by("/x/wt", &|_: &Path| Ok(false)).is_ok());
+        assert!(not_a_link_by("/x/wt", &|_: &Path| Ok(true)).is_err());
+        // the probe sees the name without a trailing separator, so a link is not followed
+        let seen = std::cell::RefCell::new(PathBuf::new());
+        let spy = |p: &Path| -> std::io::Result<bool> {
+            *seen.borrow_mut() = p.to_path_buf();
+            Ok(false)
+        };
+        not_a_link_by("/x/wt/", &spy).unwrap();
+        assert_eq!(*seen.borrow(), PathBuf::from("/x/wt"));
     }
 
     #[test]

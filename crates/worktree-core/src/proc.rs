@@ -109,7 +109,9 @@ fn path_var() -> std::ffi::OsString {
     std::env::var_os("PATH").unwrap_or_default()
 }
 
-/// Is process detection possible on this system (needs `lsof`)? Only looks for it; nothing is run.
+/// Is process detection possible on this system (needs `lsof`)? Only looks for it; nothing is run. Advisory only: it knows no
+/// repository, so it cannot apply the exclusions `active`/`active_strict` apply, and an `lsof` found only inside an inspected repository
+/// counts here while those refuse it. The guards rely on `active_strict`, never on this.
 pub fn available() -> bool {
     resolve_tool("lsof", LSOF_DIRS, &path_var(), &[], &|| Some(Vec::new())).is_some()
 }
@@ -118,16 +120,17 @@ pub fn available() -> bool {
 /// Returns `Err` when detection is impossible, so callers that *guard* a destructive
 /// action can fail closed instead of mistaking "couldn't look" for "nothing there".
 pub fn active(paths: &[String]) -> Result<Vec<Proc>, String> {
-    active_impl(paths, false)
+    active_impl(paths, false, &path_var())
 }
 
 /// Like `active`, but a non-zero exit from `lsof` (it could not inspect every process, so its list may be partial) is an error too.
 /// For destructive actions that cannot tolerate a program being missed.
 pub fn active_strict(paths: &[String]) -> Result<Vec<Proc>, String> {
-    active_impl(paths, true)
+    active_impl(paths, true, &path_var())
 }
 
-fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
+/// `path_var` is the PATH that `lsof` and `ps` are looked for in (after the system folders).
+fn active_impl(paths: &[String], strict: bool, path_var: &std::ffi::OsStr) -> Result<Vec<Proc>, String> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -154,7 +157,7 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
             })
             .clone()
     };
-    let lsof = resolve_tool("lsof", LSOF_DIRS, &path_var(), &near, &far)
+    let lsof = resolve_tool("lsof", LSOF_DIRS, path_var, &near, &far)
         .ok_or("process detection unavailable: lsof was not found in a system folder or a trusted PATH folder")?;
     let mut cmd = Command::new(lsof);
     cmd.args(["+c", "0", "-d", "cwd", "-Fpcn"]).stdin(Stdio::null());
@@ -170,7 +173,7 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
 
     // pid -> full command line (needed to see through `node …/claude`)
     let mut args: HashMap<u32, String> = HashMap::new();
-    let ps_out = resolve_tool("ps", PS_DIRS, &path_var(), &near, &far).map(|ps| {
+    let ps_out = resolve_tool("ps", PS_DIRS, path_var, &near, &far).map(|ps| {
         let mut ps_cmd = Command::new(ps);
         ps_cmd.args(["-axo", "pid=,command="]);
         exec(ps_cmd, Duration::from_secs(10))
@@ -274,6 +277,35 @@ mod tests {
         };
         resolve_tool("lsof", &[&fixed_s], &path(&[&user]), &near, &spy);
         assert!(!asked.get());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Unix only (CI): `lsof` and `ps` planted in the inspected repository, reachable through PATH (absolute and relative entries), are
+    /// real programs that leave a marker when run; process detection must never start them.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_lsof_or_ps_in_the_inspected_repository_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wc-tools-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        let o = Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).output().unwrap();
+        assert!(o.status.success());
+        let marker = root.join("ran.txt");
+        for tool in ["lsof", "ps"] {
+            for dir in [repo.join("bin"), repo.clone()] {
+                let f = dir.join(tool);
+                std::fs::write(&f, format!("#!/bin/sh\necho {tool} >> '{}'\n", marker.display())).unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path = std::env::join_paths([repo.join("bin"), PathBuf::from("."), PathBuf::from("bin")]).unwrap();
+        let paths = vec![repo.to_string_lossy().into_owned()];
+        // with a system lsof this may answer, without one it cannot check; either way the planted tools never ran
+        let res = active_impl(&paths, true, &path);
+        let _ = active_impl(&paths, false, &path);
+        assert!(!marker.exists(), "a planted tool ran: {}; result {res:?}", std::fs::read_to_string(&marker).unwrap_or_default());
         let _ = std::fs::remove_dir_all(&root);
     }
 

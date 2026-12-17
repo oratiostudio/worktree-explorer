@@ -34,16 +34,9 @@ These are accepted and documented rather than open bugs. Reports that only resta
 - **Not exercised everywhere.** The Unix-only parts (`lsof`, file modes) run in CI only, and the feature has had no field use on a real archived repository.
   Try it on a throwaway archived repository before relying on it.
 - **GitHub is the authority.** If `gh` is missing, signed out, offline or answers in an unexpected shape, the cleanup refuses.
-- **Which `gh`, and which repository.** `gh` is taken from absolute PATH folders only and started by its absolute path, from its own folder, never
-  inside the repository; one that lives inside the repository, its git folder or any of its worktrees is refused, not skipped (so a repository that
-  contains your tool folders, such as a dotfiles repository whose worktree is your home folder, cannot use the GitHub checks). The repository asked
-  about is passed explicitly as `HOST/OWNER/NAME`, from the remote gh itself would pick (`gh repo set-default`, else `upstream`, `github`, `origin`,
-  else the only remote), counting only remotes on github.com or a host gh is signed in to, as gh does; with no such remote the cleanup refuses. An SSH host alias
-  (`git@github-work:o/n`) is not resolved and does not count.
-- **A worktree folder that is a symlink, junction or any other reparse point refuses the cleanup**, because removal and the backup scans would act
-  on what a link points to. On Windows this includes cloud-synced (OneDrive Files On-Demand) folders, which also carry a reparse point. Only the
-  folder itself is checked, not the folders above it.
-- **`lsof` and `ps` are run by absolute path**, from the system folders first, then absolute PATH folders outside the repositories being checked.
+- **`gh` comes from absolute PATH folders only** (on Windows only `gh.exe`, not a `.cmd`/`.bat` wrapper), runs outside the repository and is refused if it lives inside it or a worktree; a remote must resolve to a host gh is signed in to (plain SSH config aliases included).
+- **A worktree folder that is a symlink, junction or other reparse point (including OneDrive placeholders) refuses the cleanup**; only the folder itself is checked, not its parents.
+- **`lsof` and `ps` run by absolute path**, from system folders first, else absolute PATH folders outside the inspected repositories.
 
 ## Opt-in network check: squash-merged branches
 

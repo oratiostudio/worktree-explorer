@@ -424,9 +424,15 @@ pub fn norm_path(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
 }
 
-/// The path itself (not its target) is a symlink, a junction or another reparse point.
+/// The path itself (not its target) is a symlink, a junction or another reparse point. Lenient: a path that cannot be looked at counts
+/// as not a link (for display and evidence); a guard before a destructive step uses `link_status` and refuses on an error.
 pub(crate) fn is_link(p: &Path) -> bool {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    link_status(p).unwrap_or(false)
+}
+
+/// Like `is_link`, but an lstat failure is returned instead of read as "not a link".
+pub(crate) fn link_status(p: &Path) -> std::io::Result<bool> {
+    let m = std::fs::symlink_metadata(p)?;
     #[cfg(windows)]
     let reparse = {
         use std::os::windows::fs::MetadataExt;
@@ -435,7 +441,7 @@ pub(crate) fn is_link(p: &Path) -> bool {
     };
     #[cfg(not(windows))]
     let reparse = false;
-    m.file_type().is_symlink() || reparse
+    Ok(m.file_type().is_symlink() || reparse)
 }
 
 /// Every folder that belongs to the repository at `repo`: the path given, its top level, the common git folder and every worktree.
