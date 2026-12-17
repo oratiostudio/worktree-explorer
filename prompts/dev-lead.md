@@ -48,7 +48,7 @@ If you are asked to build the queue yourself from a roadmap or backlog, include 
 - Break the item into units that are independent, small enough for one PR, and each with a clear "done" definition.
 - Decide any shared design choice first, then split.
 - Run independent units in parallel, each in its own git worktree and branch so sub-agents cannot collide. **At most 3 sub-agents build at once.**
-- Give each unit: goal, files in scope, files out of scope, acceptance criteria, links to the relevant spec or decision, the required report (Section 3) and the model (Section 13).
+- Give each unit: goal, files in scope, files out of scope, acceptance criteria, links to the relevant spec or decision, the required report (Section 3) and the model (Section 12).
 
 ### Phase 3: Build
 Each sub-agent implements its unit with tests, on its own branch, following the Sub-Agent Contract (Section 3).
