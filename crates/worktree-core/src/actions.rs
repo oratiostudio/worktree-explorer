@@ -799,7 +799,8 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
 /// that became stale after planning (never checked against the bundle) could be dropped with it, and no check can be atomic with it. What
 /// prune does for one record is delete its folder under `<git dir>/worktrees/`, so that is done here for the planned records only, each
 /// after re-checking that the folder is still gone, the record is not locked, and its HEAD is still the commit that was planned.
-/// Returns how many were removed and a note for each one left alone.
+/// A record's `gitdir` may hold a relative path (`worktree.useRelativePaths`); it is resolved against the record's own folder, as git does.
+/// Returns how many were removed and a note for each planned record left alone, including one that could not be found or matched.
 #[cfg(feature = "archive-cleanup")]
 fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, Vec<String>), String> {
     let common = git_mut(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not find the git directory ({e})"))?;
@@ -815,16 +816,25 @@ fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Res
         if cfg!(windows) { t.to_lowercase() } else { t }
     };
     let (mut removed, mut notes) = (0usize, Vec::new());
+    // Which planned records were found. One that never is (its gitdir unreadable, or a path that cannot be resolved) is reported below
+    // instead of silently counting as done.
+    let mut matched = vec![false; planned.len()];
     let entries = match std::fs::read_dir(&admin_root) {
-        Ok(e) => e,
-        Err(_) => return Ok((0, notes)), // no records at all
+        Ok(e) => Some(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // no records at all
+        Err(e) => return Err(format!("could not list the worktree records ({e})")),
     };
-    for entry in entries.flatten() {
+    for entry in entries.into_iter().flatten().flatten() {
         let dir = entry.path();
         // the record's own pointer back to its worktree: "<worktree>/.git"
         let Ok(gitdir) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
-        let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']).to_string();
-        let Some((path, head)) = planned.iter().find(|(p, _)| key(p) == key(&wt)) else { continue };
+        let Some(wt) = record_worktree_path(&dir, &gitdir) else { continue };
+        let Some(i) = planned.iter().position(|(p, _)| key(p) == key(&wt)) else { continue };
+        let (path, head) = &planned[i];
+        if std::mem::replace(&mut matched[i], true) {
+            notes.push(format!("more than one worktree record points at {path}, so the second one was kept"));
+            continue;
+        }
         if Path::new(path).exists() {
             notes.push(format!("{path} exists again, so its record was kept"));
             continue;
@@ -849,7 +859,45 @@ fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Res
             Err(e) => notes.push(format!("could not remove the record for {path}: {e}")),
         }
     }
+    for ((path, _), _) in planned.iter().zip(&matched).filter(|(_, m)| !**m) {
+        notes.push(format!(
+            "no worktree record could be matched to {path} (its gitdir file is unreadable or names a path that cannot be resolved), so nothing was removed for it; check `git worktree list`"
+        ));
+    }
     Ok((removed, notes))
+}
+
+/// The worktree folder a record's `gitdir` file names ("<worktree>/.git"). git writes an absolute path, or with
+/// `worktree.useRelativePaths` one relative to the record's own folder (`admin_dir`). A relative path is joined to that folder and its
+/// `.`/`..` parts folded away lexically, as git does. None when it cannot be resolved safely (empty, rooted without a drive on Windows,
+/// or `..` climbing above the root), so that record is never matched.
+#[cfg(feature = "archive-cleanup")]
+fn record_worktree_path(admin_dir: &Path, gitdir: &str) -> Option<String> {
+    use std::path::Component;
+    let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']);
+    if wt.is_empty() {
+        return None;
+    }
+    let p = Path::new(wt);
+    if p.is_absolute() {
+        return Some(wt.to_string());
+    }
+    if p.has_root() || p.components().any(|c| matches!(c, Component::Prefix(_))) {
+        return None; // "/x" or "C:x" on Windows: relative to a drive or folder that is not known here
+    }
+    let mut out = std::path::PathBuf::new();
+    for c in admin_dir.join(p).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) || !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out.to_string_lossy().into_owned())
 }
 
 /// Has a gitlink (mode 160000, a submodule) ever been in the history of any of `revs`? A submodule's commits are not in a bundle, so an
@@ -1865,6 +1913,71 @@ mod archive_tests {
         assert_eq!(removed, 0);
         assert!(notes.iter().any(|n| n.contains("another commit")), "{notes:?}");
         assert!(listed("late-wt"));
+    }
+
+    /// The admin folder of the record git keeps for the worktree whose folder name is `name`.
+    fn admin_dir(fx: &Fx, name: &str) -> PathBuf {
+        let common = g(&fx.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        PathBuf::from(common).join("worktrees").join(name)
+    }
+
+    #[test]
+    fn a_planned_stale_record_whose_gitdir_is_relative_is_removed() {
+        let fx = fixture("relgitdir");
+        let gone = fx.root.join("rel-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        // what `worktree.useRelativePaths` writes, made by hand so the test does not depend on the git version: the path relative to
+        // the record's own folder (<repo>/.git/worktrees/rel-wt -> <root>/rel-wt/.git)
+        std::fs::write(admin_dir(&fx, "rel-wt").join("gitdir"), "../../../../rel-wt/.git\n").unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(gone.to_str().unwrap().replace('\\', "/"), head)]).unwrap();
+        assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
+        assert!(!admin_dir(&fx, "rel-wt").exists(), "the planned record with a relative gitdir is gone");
+    }
+
+    #[test]
+    fn a_record_gitdir_is_resolved_like_git_does_or_not_at_all() {
+        let admin = std::env::temp_dir().join("r").join(".git").join("worktrees").join("w");
+        let root = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let got = |s: &str| record_worktree_path(&admin, s).map(|p| p.replace('\\', "/"));
+        assert_eq!(got("../../../../w2/.git\n"), Some(format!("{}/w2", root.trim_end_matches('/'))));
+        assert_eq!(got("./../../../../w2/.git"), Some(format!("{}/w2", root.trim_end_matches('/'))));
+        let abs = std::env::temp_dir().join("abs-wt").join(".git");
+        assert_eq!(got(abs.to_str().unwrap()), Some(abs.parent().unwrap().to_string_lossy().replace('\\', "/")));
+        assert_eq!(got(""), None);
+        assert_eq!(got(&"../".repeat(64)), None, "climbing above the root is not a path");
+        if cfg!(windows) {
+            assert_eq!(got("/rooted/w/.git"), None, "a path rooted on an unknown drive");
+            assert_eq!(got("C:w/.git"), None, "a path relative to a drive's current folder");
+        }
+    }
+
+    #[test]
+    fn a_planned_stale_record_that_cannot_be_matched_is_kept_and_reported() {
+        let fx = fixture("unmatched");
+        let gone = fx.root.join("odd-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        // its pointer back to the worktree is unreadable, so nothing can say which worktree the record belongs to
+        std::fs::remove_file(admin_dir(&fx, "odd-wt").join("gitdir")).unwrap();
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let path = gone.to_str().unwrap().replace('\\', "/");
+        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(path.clone(), head)]).unwrap();
+        assert_eq!(removed, 0);
+        assert!(notes.iter().any(|n| n.contains(&path)), "the record that was left must be reported: {notes:?}");
+        assert!(admin_dir(&fx, "odd-wt").exists(), "a record that cannot be matched is never removed");
+    }
+
+    #[test]
+    fn a_stale_worktree_made_with_relative_paths_is_pruned_by_the_whole_cleanup() {
+        let fx = fixture("relfull");
+        let gone = fx.root.join("relgone");
+        g(&fx.repo, &["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "relgone-wt", gone.to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!g(&fx.repo, &["worktree", "list"]).contains("relgone"), "stale record pruned: {}", res.message);
     }
 
     #[test]
