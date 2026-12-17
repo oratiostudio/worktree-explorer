@@ -61,8 +61,10 @@ Reading is the default. The only code that changes a repository is `crates/workt
 - never uses `--force` (the one exception is cleanup of a repository GitHub reports as **archived**, which first writes a verified `git bundle` and a patch of uncommitted edits, and uses it only to remove a worktree whose edits are in that patch), never deletes remote branches, never touches the main checkout or default branch;
 - refuses worktrees with uncommitted changes, unpushed or unmerged commits, a lock, or a running process inside;
 - uses `git branch -d` for merged branches, and `-D` only when every commit has a patch-equivalent in the default
-  branch (rebase-merges and cherry-picks);
-- returns an undo command (`git worktree add …` / `git branch <name> <sha>`) for everything it removes.
+  branch (rebase-merges and cherry-picks); the archived-repository cleanup instead deletes each branch with `git update-ref -d`
+  against the exact commit it backed up, so a branch that moved in between is kept;
+- returns an undo command (`git worktree add …` / `git branch <name> <sha>`, or a fetch from the bundle for the archived cleanup); when a name or path holds characters no Windows shell can quote safely (`"`, `$`, a backtick, `%`, a typographic double quote) no command is returned and the message says how to restore by hand
+  for everything it removes.
 
 Squash merges cannot be proven from history alone, so those branches are shown as *Review* rather than *Delete*.
 

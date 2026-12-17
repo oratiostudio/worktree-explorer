@@ -43,6 +43,56 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// One word of an undo command: a fixed word that never needs quoting (`git`, `-C`, a full commit id), or a value (a path, a branch
+/// name, a refspec) that is quoted for the shell.
+enum Word<'a> {
+    Lit(&'a str),
+    Val(&'a str),
+}
+
+/// An undo command the person can paste into the shell they actually use: POSIX `sh` quoting on Unix; on Windows a form that works in
+/// both cmd and PowerShell where one exists (see `windows_command`). None when no form can be written safely.
+fn undo_command(words: &[Word]) -> Option<String> {
+    if cfg!(windows) {
+        windows_command(words)
+    } else {
+        Some(posix_command(words))
+    }
+}
+
+/// A successful result with its undo command, or, when none can be written safely, the plain facts needed to restore by hand.
+fn ok_with_undo(message: String, undo: Option<String>, by_hand: impl FnOnce() -> String) -> ActionResult {
+    match undo {
+        Some(u) => ok(message, Some(u)),
+        None => ok(format!("{message}. No undo command can be written safely for this shell; to restore it, {}", by_hand()), None),
+    }
+}
+
+fn posix_command(words: &[Word]) -> String {
+    words.iter().map(|w| match w {
+        Word::Lit(s) => s.to_string(),
+        Word::Val(s) => sh_quote(s),
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// cmd knows no single quotes, so values are double-quoted, which cmd and PowerShell read alike (a `*` or `:` in a refspec needs nothing
+/// more). Backslashes become forward slashes, which git accepts, so a path ending in one cannot escape the closing quote in Windows
+/// PowerShell 5.1. Inside double quotes PowerShell still expands `$` and a backtick and ends the string at a typographic double quote,
+/// cmd expands `%`, and a double quote or a control character cannot be passed through both shells unchanged (Windows PowerShell 5.1
+/// hands an embedded `"` to git unescaped). A value with any of those has no form that is right in both shells, and a command that is
+/// right in only one would fail or restore the wrong name in the other, so then there is no command (None) and the caller says how to
+/// restore by hand. Typographic single quotes are ordinary characters inside double quotes in both shells.
+fn windows_command(words: &[Word]) -> Option<String> {
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '"' | '%' | '$' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}');
+    if words.iter().any(|w| matches!(w, Word::Val(v) if v.chars().any(unsafe_char))) {
+        return None;
+    }
+    Some(words.iter().map(|w| match w {
+        Word::Lit(s) => s.to_string(),
+        Word::Val(s) => format!("\"{}\"", s.replace('\\', "/")),
+    }).collect::<Vec<_>>().join(" "))
+}
+
 /// Refuse (or require acknowledgement) when programs may be using the worktree.
 fn process_guard(path: &str, ack_no_check: bool) -> Result<(), String> {
     process_guard_with(path, ack_no_check, false)
@@ -110,9 +160,10 @@ pub fn remove_worktree(repo: &str, path: &str, ack_no_process_check: bool) -> Ac
         return refuse(m);
     }
     match git_mut(repo, &["worktree", "remove", "--", &w.path]) {
-        Ok(_) => ok(
+        Ok(_) => ok_with_undo(
             format!("removed worktree {}", w.name),
-            Some(format!("git -C {} worktree add {} {}", sh_quote(repo), sh_quote(&w.path), sh_quote(&restore_ref))),
+            undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("worktree"), Word::Lit("add"), Word::Val(&w.path), Word::Val(&restore_ref)]),
+            || format!("add a worktree at {} for {restore_ref}", w.path),
         ),
         Err(e) => refuse(e),
     }
@@ -174,9 +225,10 @@ pub fn delete_branch(repo: &str, name: &str) -> ActionResult {
     // patch-equivalent in the default branch and that contain no merge commits (re-proved above).
     let flag = if b.merged { "-d" } else { "-D" };
     match git_mut(repo, &["branch", flag, "--", name]) {
-        Ok(_) => ok(
+        Ok(_) => ok_with_undo(
             format!("deleted branch {name}"),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)]),
+            || format!("create branch {name} at {full}"),
         ),
         Err(e) => refuse(e),
     }
@@ -219,12 +271,13 @@ pub fn delete_gone_branch(repo: &str, name: &str, acknowledged: bool) -> ActionR
         return refuse("branch moved since it was checked; refresh and try again");
     }
     match git_mut(repo, &["branch", "-D", "--", name]) {
-        Ok(_) => ok(
+        Ok(_) => ok_with_undo(
             format!(
                 "deleted branch {name}, which had {} commit(s) not in {} (upstream was already gone)",
                 b.ahead_main, snap.base
             ),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)]),
+            || format!("create branch {name} at {full}"),
         ),
         Err(e) => refuse(e),
     }
@@ -288,9 +341,10 @@ fn delete_branch_merged_by_pr_with(
         return refuse("branch moved while checking; refresh and try again");
     }
     match git_mut(repo, &["branch", "-D", "--", name]) {
-        Ok(_) => ok(
+        Ok(_) => ok_with_undo(
             format!("deleted branch {name}, merged by pull request #{} into {}", pr.number, snap.default_branch),
-            Some(format!("git -C {} branch {} {}", sh_quote(repo), sh_quote(name), full)),
+            undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Lit(&full)]),
+            || format!("create branch {name} at {full}"),
         ),
         Err(e) => refuse(e),
     }
@@ -325,7 +379,7 @@ struct ArchivePlan {
 /// 4. each worktree with tracked edits gets a `git diff HEAD --binary` patch next to the bundle, and the patch must be written.
 ///
 /// Only then are worktrees removed (`--force` is used only for a worktree whose edits are saved in a patch) and local branches deleted
-/// with `branch -D`. The default branch, the branch of the main checkout, remote branches and stashes are never touched. The result's
+/// with `update-ref -d` against the exact backed-up commit, so a branch that moved in between is kept. The default branch, the branch of the main checkout, remote branches and stashes are never touched. The result's
 /// `undo` is a command that restores every branch from the bundle under `refs/heads/restored/`.
 #[cfg(feature = "archive-cleanup")]
 pub fn archived_backup_cleanup(repo: &str, backup_dir: &str, acknowledged: bool, ack_no_process_check: bool) -> ActionResult {
@@ -548,12 +602,20 @@ fn archived_backup_cleanup_with(
             Err(e) => notes.push(format!("could not remove worktree {}: {e}", w.name)),
         }
     }
+    let mut stale_summary = None;
     if plan.stale {
         let planned: Vec<(String, String)> = plan.stale_paths.iter().cloned().zip(plan.stale_heads.iter().cloned()).collect();
-        match remove_planned_stale_records(repo, &planned) {
-            Ok((_, more)) => notes.extend(more),
-            Err(e) => notes.push(format!("did not remove the stale worktree records: {e}")),
-        }
+        let outcome = match remove_planned_stale_records(repo, &planned) {
+            Ok((n, gone, more)) => {
+                notes.extend(more);
+                Ok((n, gone))
+            }
+            Err(e) => {
+                notes.push(format!("did not remove the stale worktree records: {e}"));
+                Err(e)
+            }
+        };
+        stale_summary = Some(stale_records_summary(planned.len(), &outcome));
     }
     // The default can change while we work (origin/HEAD moved): it is read again right before EACH deletion, must be a real local branch
     // (a stale origin/HEAD names one that is not, which would protect nothing), and what it names is never deleted.
@@ -604,14 +666,40 @@ fn archived_backup_cleanup_with(
     if !patches.is_empty() {
         message.push_str(&format!(". Uncommitted changes saved as: {}", patches.join(", ")));
     }
-    if plan.stale {
-        message.push_str(". Missing worktree records were pruned; that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)");
+    if let Some(s) = stale_summary {
+        message.push_str(&format!(". {s}"));
     }
     if !notes.is_empty() {
         message.push_str(&format!(". Not everything went through: {}", notes.join("; ")));
     }
-    let undo = format!("git -C {} fetch {} 'refs/heads/*:refs/heads/restored/*'", sh_quote(repo), sh_quote(&bundle));
-    ActionResult { ok: notes.is_empty(), message, undo: Some(undo) }
+    // on Windows a path with `$`, `%`, a backtick or a double quote has no command that is right in both shells: then say how to restore by hand
+    let undo = undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("fetch"), Word::Val(&bundle), Word::Val("refs/heads/*:refs/heads/restored/*")]);
+    if undo.is_none() {
+        message.push_str(&format!(
+            ". No undo command can be written safely for this shell; to restore the branches, run git fetch with the backup bundle above inside {repo}, using the refspec refs/heads/*:refs/heads/restored/*"
+        ));
+    }
+    ActionResult { ok: notes.is_empty(), message, undo }
+}
+
+/// The part of the result message about missing worktree records: `planned` were planned, and `outcome` is how many were removed and how
+/// many git had already removed by itself, or why the removal did not run. It claims only what happened; the reasons for any record left
+/// are in the notes.
+#[cfg(feature = "archive-cleanup")]
+fn stale_records_summary(planned: usize, outcome: &Result<(usize, usize), String>) -> String {
+    const ONLY_BOOKKEEPING: &str = "that removes only git's bookkeeping, never a folder, so if one was on a drive that was merely unmounted its files are still there (`git worktree repair` can relink them)";
+    let (n, gone) = match outcome {
+        Ok(x) => *x,
+        Err(_) => return format!("The {planned} missing worktree record(s) were not removed (see what did not go through)"),
+    };
+    let total = planned.saturating_sub(gone);
+    let already = if gone > 0 { format!(" ({gone} had already been removed by git itself)") } else { String::new() };
+    match n {
+        _ if total == 0 => format!("The {planned} missing worktree record(s) had already been removed by git itself"),
+        _ if n >= total => format!("Removed {n} missing worktree record(s){already}; {ONLY_BOOKKEEPING}"),
+        0 => format!("None of the {total} missing worktree record(s) was removed{already} (see what did not go through)"),
+        _ => format!("Removed {n} of {total} missing worktree record(s), the rest were kept{already} (see what did not go through); {ONLY_BOOKKEEPING}"),
+    }
 }
 
 /// Create `path` exclusively and write `bytes` to it. It never overwrites and never follows a symlink, a dangling one included.
@@ -806,9 +894,11 @@ fn run_unfiltered(dir: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>
 /// that became stale after planning (never checked against the bundle) could be dropped with it, and no check can be atomic with it. What
 /// prune does for one record is delete its folder under `<git dir>/worktrees/`, so that is done here for the planned records only, each
 /// after re-checking that the folder is still gone, the record is not locked, and its HEAD is still the commit that was planned.
-/// Returns how many were removed and a note for each one left alone.
+/// A record's `gitdir` may hold a relative path (`worktree.useRelativePaths`); it is resolved against the record's own folder, as git does.
+/// Returns how many were removed, how many were already gone (git itself no longer lists them, e.g. an auto-gc pruned them meanwhile),
+/// and a note for each planned record left alone, including one that could not be found or matched, or that matched more than one record.
 #[cfg(feature = "archive-cleanup")]
-fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, Vec<String>), String> {
+fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Result<(usize, usize, Vec<String>), String> {
     let common = git_mut(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("could not find the git directory ({e})"))?;
     let admin_root = Path::new(common.trim()).join("worktrees");
     // The folder is gone, so only its parent can be resolved; that settles /var vs /private/var and 8.3 short names, which git's own
@@ -821,17 +911,52 @@ fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Res
         };
         if cfg!(windows) { t.to_lowercase() } else { t }
     };
-    let (mut removed, mut notes) = (0usize, Vec::new());
+    let (mut removed, mut already_gone, mut notes) = (0usize, 0usize, Vec::new());
     let entries = match std::fs::read_dir(&admin_root) {
-        Ok(e) => e,
-        Err(_) => return Ok((0, notes)), // no records at all
+        Ok(e) => Some(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // no records at all
+        Err(e) => return Err(format!("could not list the worktree records ({e})")),
     };
-    for entry in entries.flatten() {
+    // Every record that names a planned path, found before anything is removed, so a path two records claim is never decided by the order
+    // the folder happens to be listed in. A record whose own path cannot be read or resolved could be any of them.
+    let mut found: Vec<Vec<std::path::PathBuf>> = vec![Vec::new(); planned.len()];
+    let mut unreadable = 0usize;
+    for entry in entries.into_iter().flatten() {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         let dir = entry.path();
         // the record's own pointer back to its worktree: "<worktree>/.git"
-        let Ok(gitdir) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
-        let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']).to_string();
-        let Some((path, head)) = planned.iter().find(|(p, _)| key(p) == key(&wt)) else { continue };
+        let Some(wt) = std::fs::read_to_string(dir.join("gitdir")).ok().and_then(|g| record_worktree_path(&dir, &g)) else {
+            unreadable += 1;
+            continue;
+        };
+        if let Some(i) = planned.iter().position(|(p, _)| key(p) == key(&wt)) {
+            found[i].push(dir);
+        }
+    }
+    // What git itself still lists, to tell a record that is already gone from one this code could not match.
+    let listed: Option<Vec<String>> = git_mut(repo, &["worktree", "list", "--porcelain"])
+        .ok()
+        .map(|o| o.lines().filter_map(|l| l.strip_prefix("worktree ")).map(&key).collect());
+    for ((path, head), dirs) in planned.iter().zip(found) {
+        let dir = match dirs.as_slice() {
+            [d] => d,
+            [] => {
+                match &listed {
+                    Some(l) if unreadable == 0 && !l.contains(&key(path)) => already_gone += 1,
+                    _ => notes.push(format!(
+                        "no worktree record could be matched to {path} (a gitdir file is unreadable or names a path that cannot be resolved), so nothing was removed for it; check `git worktree list`"
+                    )),
+                }
+                continue;
+            }
+            _ => {
+                notes.push(format!("more than one worktree record points at {path}, so all of them were kept"));
+                continue;
+            }
+        };
         if Path::new(path).exists() {
             notes.push(format!("{path} exists again, so its record was kept"));
             continue;
@@ -851,12 +976,45 @@ fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Res
             notes.push(format!("the record for {path} points at another commit than the one planned, so it was kept"));
             continue;
         }
-        match std::fs::remove_dir_all(&dir) {
+        match std::fs::remove_dir_all(dir) {
             Ok(()) => removed += 1,
             Err(e) => notes.push(format!("could not remove the record for {path}: {e}")),
         }
     }
-    Ok((removed, notes))
+    Ok((removed, already_gone, notes))
+}
+
+/// The worktree folder a record's `gitdir` file names ("<worktree>/.git"). git writes an absolute path, or with
+/// `worktree.useRelativePaths` one relative to the record's own folder (`admin_dir`). A relative path is joined to that folder and its
+/// `.`/`..` parts folded away lexically, as git does. None when it cannot be resolved safely (empty, rooted without a drive on Windows,
+/// or `..` climbing above the root), so that record is never matched.
+#[cfg(feature = "archive-cleanup")]
+fn record_worktree_path(admin_dir: &Path, gitdir: &str) -> Option<String> {
+    use std::path::Component;
+    let wt = gitdir.trim().trim_end_matches(".git").trim_end_matches(['/', '\\']);
+    if wt.is_empty() {
+        return None;
+    }
+    let p = Path::new(wt);
+    if p.is_absolute() {
+        return Some(wt.to_string());
+    }
+    if p.has_root() || p.components().any(|c| matches!(c, Component::Prefix(_))) {
+        return None; // "/x" or "C:x" on Windows: relative to a drive or folder that is not known here
+    }
+    let mut out = std::path::PathBuf::new();
+    for c in admin_dir.join(p).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) || !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out.to_string_lossy().into_owned())
 }
 
 /// Has a gitlink (mode 160000, a submodule) ever been in the history of any of `revs`? A submodule's commits are not in a bundle, so an
@@ -1230,6 +1388,161 @@ pub fn fetch(repo: &str) -> ActionResult {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod undo_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Runs `cmd` for real through every shell a user of this platform may paste it into (cmd and Windows PowerShell, plus PowerShell 7 if
+    /// installed, on Windows; `sh` elsewhere). `reset` runs before each and `check` after each; returns a line for every shell it failed in.
+    pub(crate) fn failures_in_host_shells(cmd: &str, scratch: &Path, reset: &dyn Fn(), check: &dyn Fn() -> bool) -> Vec<String> {
+        std::fs::create_dir_all(scratch).unwrap();
+        let mut runs: Vec<(&str, Command)> = Vec::new();
+        if cfg!(windows) {
+            let bat = scratch.join("undo.cmd");
+            std::fs::write(&bat, format!("@echo off\r\nchcp 65001 >nul\r\n{cmd}\r\nexit /b %errorlevel%\r\n")).unwrap();
+            let mut c = Command::new("cmd");
+            c.arg("/D").arg("/C").arg(&bat);
+            runs.push(("cmd", c));
+            let ps1 = scratch.join("undo.ps1");
+            // with a byte-order mark, so Windows PowerShell 5.1 reads it as UTF-8
+            std::fs::write(&ps1, [b"\xEF\xBB\xBF".as_slice(), format!("{cmd}\r\nexit $LASTEXITCODE\r\n").as_bytes()].concat()).unwrap();
+            for shell in ["powershell", "pwsh"] {
+                let mut c = Command::new(shell);
+                c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&ps1);
+                if shell == "pwsh" && Command::new("pwsh").args(["-NoProfile", "-Command", "exit 0"]).output().is_err() {
+                    continue; // PowerShell 7 is optional
+                }
+                runs.push((shell, c));
+            }
+        } else {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            runs.push(("sh", c));
+        }
+        let mut failed = Vec::new();
+        for (name, mut c) in runs {
+            reset();
+            match c.current_dir(scratch).output() {
+                Ok(o) if o.status.success() && check() => {}
+                Ok(o) => failed.push(format!("{name}: exit {:?}, {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => failed.push(format!("{name}: could not start ({e})")),
+            }
+        }
+        failed
+    }
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repository under a folder whose name has a space and an apostrophe, with a branch `done` that is merged into main.
+    fn fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("wc undo it's {tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        g(&repo, &["add", "."]);
+        g(&repo, &["commit", "-q", "-m", "init"]);
+        g(&repo, &["branch", "done"]);
+        (root, repo)
+    }
+
+    #[test]
+    fn the_posix_form_quotes_every_value_and_leaves_fixed_words_alone() {
+        let c = posix_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val("/a b/it's"), Word::Lit("fetch"), Word::Val("refs/heads/*:refs/heads/restored/*")]);
+        assert_eq!(c, r#"git -C '/a b/it'\''s' fetch 'refs/heads/*:refs/heads/restored/*'"#);
+    }
+
+    #[test]
+    fn the_windows_form_has_no_single_quotes_when_cmd_and_powershell_can_share_it() {
+        let c = windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(r"C:\a b\it's\"), Word::Lit("fetch"), Word::Val("refs/heads/*:refs/heads/restored/*")]).unwrap();
+        // forward slashes: git takes them, and a trailing backslash cannot escape the closing quote in Windows PowerShell 5.1
+        assert_eq!(c, r#"git -C "C:/a b/it's/" fetch "refs/heads/*:refs/heads/restored/*""#);
+        // `$` or a backtick would be expanded by PowerShell inside double quotes, `%` by cmd, and a typographic double quote ends the
+        // string in PowerShell: no form is right in both shells, so there is no command (the caller says how to restore by hand)
+        for odd in ["C:/a$b", "C:/a`b", "C:/a%b%", "C:/a\u{201C}b", "C:/a\u{201D}b", "C:/a\u{201E}b"] {
+            assert_eq!(windows_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(odd), Word::Lit("branch"), Word::Val("it's")]), None, "{odd}");
+        }
+        // typographic single quotes are ordinary characters inside double quotes in both shells
+        assert_eq!(windows_command(&[Word::Val("a\u{2019}b")]).unwrap(), "\"a\u{2019}b\"");
+        // a double quote (legal in a branch name) reaches git mangled from Windows PowerShell 5.1 in either form: no command at all
+        assert_eq!(windows_command(&[Word::Lit("git"), Word::Lit("branch"), Word::Val("fix\"x")]), None);
+        assert_eq!(windows_command(&[Word::Val("a\nb")]), None);
+    }
+
+    #[test]
+    fn without_a_safe_undo_command_the_result_says_how_to_restore_by_hand() {
+        let r = ok_with_undo("deleted branch x".into(), None, || "create branch x at abc".into());
+        assert!(r.ok && r.undo.is_none() && r.message.contains("create branch x at abc"), "{}", r.message);
+        let r = ok_with_undo("deleted branch x".into(), Some("git branch x abc".into()), || unreachable!());
+        assert_eq!((r.message.as_str(), r.undo.as_deref()), ("deleted branch x", Some("git branch x abc")));
+    }
+
+    #[test]
+    fn the_undo_of_delete_branch_works_in_the_shells_of_this_platform() {
+        let (root, repo) = fixture("branch");
+        let r = repo.to_str().unwrap();
+        let tip = g(&repo, &["rev-parse", "done"]);
+        let res = delete_branch(r, "done");
+        assert!(res.ok, "{}", res.message);
+        let undo = res.undo.unwrap();
+        let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
+        assert!(!exists());
+        let failed = failures_in_host_shells(
+            &undo,
+            &root.join("scratch"),
+            &|| {
+                if exists() {
+                    g(&repo, &["branch", "-D", "done"]);
+                }
+            },
+            &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
+        );
+        assert!(failed.is_empty(), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_no_windows_shell_can_quote_gets_no_command_but_the_facts_to_restore_by_hand() {
+        // `$` and a backtick are expanded by PowerShell inside double quotes: on Windows no command is written, on Unix `sh` single quotes are exact
+        let (root, repo) = fixture("$HOME `x");
+        let tip = g(&repo, &["rev-parse", "done"]);
+        let res = delete_branch(repo.to_str().unwrap(), "done");
+        assert!(res.ok, "{}", res.message);
+        if cfg!(windows) {
+            assert!(res.undo.is_none(), "{:?}", res.undo);
+            assert!(res.message.contains("No undo command can be written safely") && res.message.contains(&tip), "{}", res.message);
+        } else {
+            let undo = res.undo.unwrap();
+            let exists = || !g(&repo, &["branch", "--list", "done"]).is_empty();
+            let failed = failures_in_host_shells(
+                &undo,
+                &root.join("scratch"),
+                &|| {
+                    if exists() {
+                        g(&repo, &["branch", "-D", "done"]);
+                    }
+                },
+                &|| exists() && g(&repo, &["rev-parse", "done"]) == tip,
+            );
+            assert!(failed.is_empty(), "the undo `{undo}` did not restore the branch in: {failed:?}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[cfg(all(test, feature = "pr-merge-check"))]
 mod pr_merge_tests {
     use super::*;
@@ -1469,6 +1782,43 @@ mod archive_tests {
     }
 
     #[test]
+    fn a_path_no_windows_shell_can_quote_still_tells_how_to_restore_the_backup_by_hand() {
+        // `$` in the repository path: on Windows no undo command is written, and the result must still say how to use the bundle
+        let fx = fixture("by$hand");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        if cfg!(windows) {
+            assert!(res.undo.is_none(), "{:?}", res.undo);
+            assert!(res.message.contains("No undo command can be written safely") && res.message.contains("refs/heads/restored/*"), "{}", res.message);
+            assert!(res.message.contains(".bundle"), "the backup path stays in the message: {}", res.message);
+        } else {
+            assert!(res.undo.is_some() && !res.message.contains("No undo command"), "{}", res.message);
+        }
+    }
+
+    #[test]
+    fn the_undo_command_itself_restores_the_branches_in_the_shells_of_this_platform() {
+        // a space and an apostrophe in every path the command names
+        let fx = fixture("undo it's");
+        let tip = g(&fx.repo, &["rev-parse", "local-only"]);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        let undo = res.undo.unwrap();
+        let restored = || g(&fx.repo, &["for-each-ref", "--format=%(objectname)", "refs/heads/restored/local-only"]);
+        let failed = super::undo_tests::failures_in_host_shells(
+            &undo,
+            &fx.root.join("scratch"),
+            &|| {
+                for r in g(&fx.repo, &["for-each-ref", "--format=%(refname)", "refs/heads/restored"]).lines() {
+                    g(&fx.repo, &["update-ref", "-d", r]);
+                }
+            },
+            &|| restored() == tip,
+        );
+        assert!(failed.is_empty(), "the undo `{undo}` did not restore the branches in: {failed:?}");
+    }
+
+    #[test]
     fn refuses_unless_github_says_archived_and_changes_nothing() {
         let cases: Vec<(&str, Result<bool, String>)> =
             vec![("not archived", Ok(false)), ("gh unavailable", Err("gh not found".into())), ("gh not understood", Err("unexpected output from gh".into()))];
@@ -1536,6 +1886,7 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(res.ok, "{}", res.message);
         assert!(!g(&fx.repo, &["worktree", "list"]).contains("gone"), "stale record pruned");
+        assert!(res.message.contains("Removed 1 missing worktree record(s)"), "{}", res.message);
         assert!(!fx.branch_exists("gone-wt"));
     }
 
@@ -1950,15 +2301,157 @@ mod archive_tests {
         std::fs::remove_dir_all(&late).unwrap(); // stale as well, but the plan never knew about it
         let head = g(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
         let listed = |what: &str| g(&fx.repo, &["worktree", "list", "--porcelain"]).contains(what);
-        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(planned.to_str().unwrap().replace('\\', "/"), head.clone())]).unwrap();
+        let (removed, _, notes) = remove_planned_stale_records(fx.r(), &[(planned.to_str().unwrap().replace('\\', "/"), head.clone())]).unwrap();
         assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
         assert!(!listed("planned-wt"), "the planned record is gone");
         assert!(listed("late-wt"), "an unplanned stale record must survive");
         // the right path with another HEAD is a different record
-        let (removed, notes) = remove_planned_stale_records(fx.r(), &[(late.to_str().unwrap().replace('\\', "/"), "0".repeat(40))]).unwrap();
+        let (removed, _, notes) = remove_planned_stale_records(fx.r(), &[(late.to_str().unwrap().replace('\\', "/"), "0".repeat(40))]).unwrap();
         assert_eq!(removed, 0);
         assert!(notes.iter().any(|n| n.contains("another commit")), "{notes:?}");
         assert!(listed("late-wt"));
+    }
+
+    /// The admin folder of the record git keeps for the worktree whose folder name is `name`.
+    fn admin_dir(fx: &Fx, name: &str) -> PathBuf {
+        let common = g(&fx.repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        PathBuf::from(common).join("worktrees").join(name)
+    }
+
+    #[test]
+    fn a_planned_stale_record_whose_gitdir_is_relative_is_removed() {
+        let fx = fixture("relgitdir");
+        let gone = fx.root.join("rel-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        // what `worktree.useRelativePaths` writes, made by hand so the test does not depend on the git version: the path relative to
+        // the record's own folder (<repo>/.git/worktrees/rel-wt -> <root>/rel-wt/.git)
+        std::fs::write(admin_dir(&fx, "rel-wt").join("gitdir"), "../../../../rel-wt/.git\n").unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let (removed, _, notes) = remove_planned_stale_records(fx.r(), &[(gone.to_str().unwrap().replace('\\', "/"), head)]).unwrap();
+        assert_eq!((removed, notes.len()), (1, 0), "{notes:?}");
+        assert!(!admin_dir(&fx, "rel-wt").exists(), "the planned record with a relative gitdir is gone");
+    }
+
+    #[test]
+    fn the_message_says_how_many_stale_records_were_really_removed() {
+        // two stale records; the lookup GitHub is asked through right before the removals locks one of them, so only one can go
+        let fx = fixture("stalecount");
+        for name in ["gone-a", "gone-b"] {
+            g(&fx.repo, &["worktree", "add", "-q", "-b", name, fx.root.join(name).to_str().unwrap(), "main"]);
+            std::fs::remove_dir_all(fx.root.join(name)).unwrap();
+        }
+        let lock_b = admin_dir(&fx, "gone-b").join("locked");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|r| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::write(&lock_b, "locked after planning\n").unwrap();
+            }
+            archived(r)
+        });
+        assert!(!res.ok, "{}", res.message);
+        assert!(res.message.contains("Removed 1 of 2 missing worktree record(s)"), "{}", res.message);
+        assert!(!res.message.contains("were pruned"), "it claims more than happened: {}", res.message);
+        assert!(res.message.contains("was locked after planning"), "{}", res.message);
+
+        // nothing removed: say so, never "pruned"
+        let fx = fixture("stalenone");
+        g(&fx.repo, &["worktree", "add", "-q", "-b", "gone-c", fx.root.join("gone-c").to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(fx.root.join("gone-c")).unwrap();
+        let lock_c = admin_dir(&fx, "gone-c").join("locked");
+        let calls = std::cell::Cell::new(0);
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &|r| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::write(&lock_c, "locked after planning\n").unwrap();
+            }
+            archived(r)
+        });
+        assert!(!res.ok, "{}", res.message);
+        assert!(res.message.contains("None of the 1 missing worktree record(s) was removed"), "{}", res.message);
+        assert!(!res.message.contains("were pruned"), "{}", res.message);
+    }
+
+    #[test]
+    fn the_stale_record_summary_only_claims_what_happened() {
+        assert!(stale_records_summary(2, &Ok((2, 0))).starts_with("Removed 2 missing worktree record(s)"));
+        assert!(stale_records_summary(3, &Ok((1, 0))).starts_with("Removed 1 of 3 missing worktree record(s)"));
+        assert!(stale_records_summary(1, &Ok((0, 0))).starts_with("None of the 1 missing worktree record(s) was removed"));
+        let skipped = stale_records_summary(2, &Err("boom".into()));
+        assert!(skipped.contains("were not removed") && !skipped.contains("Removed 2"), "{skipped}");
+        assert!(stale_records_summary(3, &Ok((2, 1))).starts_with("Removed 2 missing worktree record(s) (1 had already been removed by git itself)"));
+        assert!(stale_records_summary(2, &Ok((0, 2))).starts_with("The 2 missing worktree record(s) had already been removed by git itself"));
+    }
+
+    #[test]
+    fn a_record_git_already_pruned_is_not_a_failure_and_two_records_for_one_path_are_both_kept() {
+        let fx = fixture("gonedup");
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let a = fx.root.join("pruned-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", a.to_str().unwrap()]);
+        std::fs::remove_dir_all(&a).unwrap();
+        g(&fx.repo, &["worktree", "prune"]); // as an auto-gc in another git command could do after planning
+        let (removed, gone, notes) = remove_planned_stale_records(fx.r(), &[(a.to_str().unwrap().replace('\\', "/"), head.clone())]).unwrap();
+        assert_eq!((removed, gone, notes.len()), (0, 1, 0), "{notes:?}");
+
+        // the same worktree claimed by two records: neither the folder listing order nor anything else picks one, both stay
+        let b = fx.root.join("dup-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", b.to_str().unwrap()]);
+        std::fs::remove_dir_all(&b).unwrap();
+        let (src, copy) = (admin_dir(&fx, "dup-wt"), admin_dir(&fx, "dup-wt-copy"));
+        std::fs::create_dir_all(&copy).unwrap();
+        for f in ["gitdir", "HEAD", "commondir"] {
+            std::fs::copy(src.join(f), copy.join(f)).unwrap();
+        }
+        let (removed, _, notes) = remove_planned_stale_records(fx.r(), &[(b.to_str().unwrap().replace('\\', "/"), head)]).unwrap();
+        assert_eq!(removed, 0);
+        assert!(notes.iter().any(|n| n.contains("more than one")), "{notes:?}");
+        assert!(src.exists() && copy.exists());
+    }
+
+    #[test]
+    fn a_record_gitdir_is_resolved_like_git_does_or_not_at_all() {
+        let admin = std::env::temp_dir().join("r").join(".git").join("worktrees").join("w");
+        let root = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let got = |s: &str| record_worktree_path(&admin, s).map(|p| p.replace('\\', "/"));
+        assert_eq!(got("../../../../w2/.git\n"), Some(format!("{}/w2", root.trim_end_matches('/'))));
+        assert_eq!(got("./../../../../w2/.git"), Some(format!("{}/w2", root.trim_end_matches('/'))));
+        let abs = std::env::temp_dir().join("abs-wt").join(".git");
+        assert_eq!(got(abs.to_str().unwrap()), Some(abs.parent().unwrap().to_string_lossy().replace('\\', "/")));
+        assert_eq!(got(""), None);
+        assert_eq!(got(&"../".repeat(64)), None, "climbing above the root is not a path");
+        if cfg!(windows) {
+            assert_eq!(got("/rooted/w/.git"), None, "a path rooted on an unknown drive");
+            assert_eq!(got("C:w/.git"), None, "a path relative to a drive's current folder");
+        }
+    }
+
+    #[test]
+    fn a_planned_stale_record_that_cannot_be_matched_is_kept_and_reported() {
+        let fx = fixture("unmatched");
+        let gone = fx.root.join("odd-wt");
+        g(&fx.repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        // its pointer back to the worktree is unreadable, so nothing can say which worktree the record belongs to
+        std::fs::remove_file(admin_dir(&fx, "odd-wt").join("gitdir")).unwrap();
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let path = gone.to_str().unwrap().replace('\\', "/");
+        let (removed, _, notes) = remove_planned_stale_records(fx.r(), &[(path.clone(), head)]).unwrap();
+        assert_eq!(removed, 0);
+        assert!(notes.iter().any(|n| n.contains(&path)), "the record that was left must be reported: {notes:?}");
+        assert!(admin_dir(&fx, "odd-wt").exists(), "a record that cannot be matched is never removed");
+    }
+
+    #[test]
+    fn a_stale_worktree_made_with_relative_paths_is_pruned_by_the_whole_cleanup() {
+        let fx = fixture("relfull");
+        let gone = fx.root.join("relgone");
+        g(&fx.repo, &["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "relgone-wt", gone.to_str().unwrap(), "main"]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(res.ok, "{}", res.message);
+        assert!(!g(&fx.repo, &["worktree", "list"]).contains("relgone"), "stale record pruned: {}", res.message);
     }
 
     #[test]

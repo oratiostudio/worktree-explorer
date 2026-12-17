@@ -1,8 +1,17 @@
 name: CI
 
+# Docs-only changes (docs/, Markdown, LICENSE, prompts/) skip the builds and tests, as they are not code.
+# Pushes to main skip the whole workflow. Pull requests always start it, so a required check never waits
+# for a run that does not exist: on a docs-only PR the `changes` job says so, the other jobs are skipped,
+# and GitHub reports a skipped job as passing.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "prompts/**"
+      - "**.md"
+      - "LICENSE"
   pull_request:
 
 permissions:
@@ -13,8 +22,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Is there anything to build? Only pull requests can be docs-only here: pushes to main are filtered above.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      # A pull_request run checks out the PR merged into its base, so the merge commit's first parent
+      # is exactly the base it is compared with.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          if [ "$EVENT" = pull_request ]; then
+            code=false
+            while IFS= read -r f; do
+              case "$f" in
+                docs/*|prompts/*|*.md|LICENSE) ;;
+                *) code=true ;;
+              esac
+            done < <(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Code changed: $code"
+
   frontend:
     name: Frontend (typecheck + build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,6 +74,8 @@ jobs:
 
   vscode:
     name: VS Code extension (typecheck + test)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,6 +97,8 @@ jobs:
 
   rust:
     name: Rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -96,6 +142,8 @@ jobs:
 
   audit:
     name: Rust dependency audit
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
