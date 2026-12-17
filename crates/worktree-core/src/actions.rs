@@ -944,7 +944,7 @@ fn remove_planned_stale_records(repo: &str, planned: &[(String, String)]) -> Res
     // What git itself still lists, to tell a record that is already gone from one this code could not match.
     let listed: Option<Vec<String>> = git_mut(repo, &["worktree", "list", "--porcelain"])
         .ok()
-        .map(|o| o.lines().filter_map(|l| l.strip_prefix("worktree ")).map(|p| key(p)).collect());
+        .map(|o| o.lines().filter_map(|l| l.strip_prefix("worktree ")).map(&key).collect());
     for ((path, head), dirs) in planned.iter().zip(found) {
         let dir = match dirs.as_slice() {
             [d] => d,
