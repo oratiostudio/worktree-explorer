@@ -39,7 +39,7 @@ pub fn proves<'a>(prs: &'a [MergedPr], full_tip: &str, default_branch: &str) -> 
 }
 
 /// Ask GitHub, through `gh` (never run inside the repository, see `gh::command`), for the merged pull requests whose head branch is
-/// `branch` in the repository the `origin` remote names. Read-only.
+/// `branch` in the repository gh would pick from the remotes. Read-only.
 pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
     if branch.starts_with('-') {
         return Err("refusing a branch name that looks like an option".into());

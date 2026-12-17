@@ -91,8 +91,9 @@ const PS_DIRS: &[&str] = &["/usr/bin/ps", "/bin/ps"];
 /// An absolute path for the tool `name`, or None for "not installed". Never a bare name for the OS to search, so a program in the current
 /// folder or in a relative PATH entry (`.`, empty) is never run. The system folders in `fixed` come first and must not be inside `near`
 /// (the folders being inspected); only then the absolute PATH folders, which must not be inside anything `far` returns (the whole
-/// repositories of those folders, worked out only when this fallback is needed, because it asks git).
-fn resolve_tool(name: &str, fixed: &[&str], path_var: &std::ffi::OsStr, near: &[PathBuf], far: &dyn Fn() -> Vec<PathBuf>) -> Option<PathBuf> {
+/// repositories of those folders, worked out only when this fallback is needed, because it asks git). When `far` cannot tell (None),
+/// no PATH folder is trusted.
+fn resolve_tool(name: &str, fixed: &[&str], path_var: &std::ffi::OsStr, near: &[PathBuf], far: &dyn Fn() -> Option<Vec<PathBuf>>) -> Option<PathBuf> {
     let outside = |p: &Path, roots: &[PathBuf]| !roots.iter().any(|r| crate::git::is_inside(p, r));
     if let Some(p) = fixed.iter().map(PathBuf::from).find(|p| p.is_absolute() && p.is_file() && outside(p, near)) {
         return Some(p);
@@ -100,7 +101,7 @@ fn resolve_tool(name: &str, fixed: &[&str], path_var: &std::ffi::OsStr, near: &[
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = std::env::split_paths(path_var).filter(|d| d.is_absolute()).map(|d| d.join(&file)).filter(|p| p.is_file()).peekable();
     candidates.peek()?;
-    let far = far();
+    let far = far()?;
     candidates.find(|p| outside(p, near) && outside(p, &far))
 }
 
@@ -110,7 +111,7 @@ fn path_var() -> std::ffi::OsString {
 
 /// Is process detection possible on this system (needs `lsof`)? Only looks for it; nothing is run.
 pub fn available() -> bool {
-    resolve_tool("lsof", LSOF_DIRS, &path_var(), &[], &Vec::new).is_some()
+    resolve_tool("lsof", LSOF_DIRS, &path_var(), &[], &|| Some(Vec::new())).is_some()
 }
 
 /// Processes whose cwd is inside any of `paths`. Excludes this app itself.
@@ -142,7 +143,9 @@ fn active_impl(paths: &[String], strict: bool) -> Result<Vec<Proc>, String> {
     // a tool found on PATH must not come from anywhere in the repositories being inspected: the main checkout, the git folder or a
     // sibling worktree included
     let near: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-    let far = || paths.iter().flat_map(|p| crate::git::repo_roots(p).unwrap_or_default()).collect::<Vec<_>>();
+    // asked once, and only if PATH has to be searched; a folder whose repository git cannot describe makes every PATH folder untrusted
+    let far_cache: std::cell::OnceCell<Option<Vec<PathBuf>>> = std::cell::OnceCell::new();
+    let far = || far_cache.get_or_init(|| paths.iter().map(|p| crate::git::repo_roots(p).ok()).collect::<Option<Vec<_>>>().map(|v| v.concat())).clone();
     let lsof = resolve_tool("lsof", LSOF_DIRS, &path_var(), &near, &far).ok_or("process detection unavailable: lsof was not found")?;
     let mut cmd = Command::new(lsof);
     cmd.args(["+c", "0", "-d", "cwd", "-Fpcn"]).stdin(Stdio::null());
@@ -235,8 +238,9 @@ mod tests {
         let system = plant(&sys);
         let good = plant(&user);
         let near = vec![wt.clone()];
-        let far = || vec![wt.clone(), main.clone()]; // the worktree's repository: its main checkout too
-        let nothing = Vec::new;
+        let far = || Some(vec![wt.clone(), main.clone()]); // the worktree's repository: its main checkout too
+        let nothing = || Some(Vec::new());
+        let unknown = || None;
         let fixed_s = system.to_string_lossy().into_owned();
         let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
 
@@ -250,11 +254,14 @@ mod tests {
         assert_eq!(resolve_tool("lsof", &[], &path(&[&wt.join("bin"), &main.join("bin")]), &near, &far), None);
         assert_eq!(resolve_tool("lsof", &[planted.to_str().unwrap()], &path(&[]), &near, &nothing), None, "a fixed path inside the worktree is refused too");
         assert_eq!(resolve_tool("lsof", &[], &path(&[]), &near, &far), None);
+        // when the repositories cannot be described, no PATH folder is trusted (a system folder still is)
+        assert_eq!(resolve_tool("lsof", &[], &path(&[&user]), &near, &unknown), None);
+        assert_eq!(resolve_tool("lsof", &[&fixed_s], &path(&[&user]), &near, &unknown), Some(system.clone()));
         // the repository is only asked about when PATH has to be searched
         let asked = std::cell::Cell::new(false);
         let spy = || {
             asked.set(true);
-            Vec::new()
+            Some(Vec::new())
         };
         resolve_tool("lsof", &[&fixed_s], &path(&[&user]), &near, &spy);
         assert!(!asked.get());

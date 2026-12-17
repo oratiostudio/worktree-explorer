@@ -4,12 +4,13 @@
 //!   the OS is handed that absolute path, so Windows' "current folder first" search cannot pick another `gh.exe`;
 //! - a `gh` that lives inside the repository being inspected or any of its worktrees (after resolving links) is refused, not skipped;
 //! - it runs in its own install folder, never inside the repository, and is told which repository to ask about explicitly
-//!   (`HOST/OWNER/NAME` from the `origin` remote), so nothing it starts is looked up in, or configured by, the repository's folder.
+//!   (`HOST/OWNER/NAME` of the remote gh itself would pick, see `pick_remote`), so nothing it starts is looked up in, or configured by, the repository's folder.
 
 use crate::git;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Folders a desktop app started from the Dock or Start menu may need, because it may not have the shell's PATH.
 const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
@@ -69,69 +70,112 @@ fn parse_remote(url: &str) -> Option<String> {
     Some(format!("{}/{owner}/{name}", host.to_ascii_lowercase()))
 }
 
-/// Which remote names the repository on GitHub, chosen as gh itself chooses when run in the folder: the remote marked by
-/// `gh repo set-default` (`remote.<name>.gh-resolved`), else `upstream`, `github`, `origin` in that order, else the only remote.
-/// Returns the remote's name, its URL and the gh-resolved OWNER/NAME when one other than "base" is set. `remote_v` is `git remote -v`
-/// output, `resolved` is `git config --get-regexp` output.
-fn pick_remote(remote_v: &str, resolved: &str) -> Option<(String, String, Option<String>)> {
+/// gh's own preference among remotes when run in a folder: `upstream`, then `github`, then `origin`, then any other.
+fn rank(name: &str) -> u8 {
+    match name {
+        "upstream" => 3,
+        "github" => 2,
+        "origin" => 1,
+        _ => 0,
+    }
+}
+
+/// The repository gh would ask about if it ran in the folder, as `HOST/OWNER/NAME`. Like gh, only remotes on a host gh knows (`known`)
+/// count, so a remote URL alone can never make an unknown server speak for GitHub; among them the one marked by `gh repo set-default`
+/// (`remote.<name>.gh-resolved`: `base`, or the OWNER/NAME it chose on that host) wins, then `upstream`, `github`, `origin`, else the
+/// only remote. `remote_v` is `git remote -v` output, `resolved` is `git config --get-regexp` output.
+fn pick_remote(remote_v: &str, resolved: &str, known: &dyn Fn(&str) -> bool) -> Result<String, String> {
     let mut remotes: Vec<(String, String)> = Vec::new();
     for l in remote_v.lines() {
         let Some(rest) = l.strip_suffix(" (fetch)") else { continue };
-        if let Some((name, url)) = rest.split_once('\t') {
-            remotes.push((name.to_string(), url.to_string()));
+        let Some((name, url)) = rest.split_once('\t') else { continue };
+        let Some(slug) = parse_remote(url) else { continue };
+        if known(slug.split('/').next().unwrap_or_default()) {
+            remotes.push((name.to_string(), slug));
         }
     }
-    let url_of = |n: &str| remotes.iter().find(|(r, _)| r == n).map(|(_, u)| u.clone());
-    for l in resolved.lines() {
-        let Some((key, value)) = l.split_once(' ') else { continue };
-        let Some(name) = key.strip_prefix("remote.").and_then(|k| k.strip_suffix(".gh-resolved")) else { continue };
-        if let Some(url) = url_of(name) {
-            return Some((name.to_string(), url, Some(value.trim().to_string()).filter(|v| v != "base")));
-        }
-    }
-    for name in ["upstream", "github", "origin"] {
-        if let Some(url) = url_of(name) {
-            return Some((name.to_string(), url, None));
+    remotes.sort_by_key(|(n, _)| std::cmp::Reverse(rank(n)));
+    let chosen = |name: &str| {
+        resolved.lines().find_map(|l| {
+            let (key, value) = l.split_once(' ')?;
+            (key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")? == name).then(|| value.trim().to_string())
+        })
+    };
+    for (name, slug) in &remotes {
+        match chosen(name).as_deref() {
+            None => {}
+            Some("base") => return Ok(slug.clone()),
+            Some(v) => {
+                let host = slug.split('/').next().unwrap_or_default();
+                return parse_remote(&format!("https://{host}/{v}")).ok_or_else(|| format!("the `gh repo set-default` choice {v:?} is not OWNER/NAME"));
+            }
         }
     }
     match &remotes[..] {
-        [(name, url)] => Some((name.clone(), url.clone(), None)),
-        _ => None,
+        [(n, slug), ..] if rank(n) > 0 => Ok(slug.clone()),
+        [(_, slug)] => Ok(slug.clone()),
+        [] => Err("no remote points at a GitHub repository on a host gh is signed in to".into()),
+        _ => Err("several GitHub remotes and none is upstream, github or origin; run `gh repo set-default`".into()),
     }
 }
 
-/// The repository `gh` is asked about, as `HOST/OWNER/NAME`, from the repository's remotes (see `pick_remote`).
-fn repo_slug(repo: &str) -> Result<String, String> {
+/// The remotes and the `gh repo set-default` marks of `repo`. A failure to read either is an error: a mark that could not be read must
+/// not silently fall back to another remote.
+fn read_remotes(repo: &str) -> Result<(String, String), String> {
     let remote_v = git::run(repo, &["remote", "-v"]).map_err(|e| format!("could not list the remotes ({e})"))?;
-    // exits 1 when nothing is set, which is not an error here
-    let resolved = git::run(repo, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]).unwrap_or_default();
-    let (name, url, chosen) = pick_remote(&remote_v, &resolved).ok_or("no remote names the GitHub repository (several remotes and none is upstream, github or origin; run `gh repo set-default`)")?;
-    let slug = parse_remote(&url).ok_or_else(|| format!("the `{name}` remote is not a GitHub repository URL that gh can be pointed at"))?;
-    match chosen {
-        // `gh repo set-default OWNER/NAME` on that remote's host
-        Some(v) => {
-            let host = slug.split('/').next().unwrap_or_default();
-            parse_remote(&format!("https://{host}/{v}")).ok_or_else(|| format!("the `gh repo set-default` choice {v:?} is not OWNER/NAME"))
-        }
-        None => Ok(slug),
+    let mut c = git::command(repo, true);
+    c.args(["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
+    let o = git::exec_raw(c, Duration::from_secs(30)).map_err(|e| format!("could not read the gh-resolved settings ({e})"))?;
+    let resolved = match o.code {
+        Some(0) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Some(1) if o.stdout.is_empty() => String::new(), // nothing set
+        _ => return Err(format!("could not read the gh-resolved settings: {}", String::from_utf8_lossy(&o.stderr).trim())),
+    };
+    Ok((remote_v, resolved))
+}
+
+/// `\\?\C:\...` (what `canonicalize` gives on Windows) as plain `C:\...`, which every API accepts as a program and a working folder.
+fn without_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
     }
 }
 
-fn command_in(repo: &str, path_var: &OsStr) -> Result<(Command, String), String> {
-    let slug = repo_slug(repo)?;
-    let gh = find_gh_in(path_var, &git::repo_roots(repo)?)?;
-    // its own install folder: known to exist, absolute and outside the repository (checked above)
-    let cwd = gh.parent().map(Path::to_path_buf).ok_or("the GitHub CLI has no parent folder")?;
-    let mut c = Command::new(&gh);
+fn base_command(gh: &Path) -> Result<Command, String> {
+    // its own install folder: known to exist, absolute and outside the repository (checked by the caller)
+    let cwd = gh.parent().ok_or("the GitHub CLI has no parent folder")?;
+    let mut c = Command::new(gh);
     // GH_REPO and GH_HOST could point gh at another repository than the one named on the command line
     c.current_dir(cwd).env_remove("GH_REPO").env_remove("GH_HOST");
-    Ok((c, slug))
+    Ok(c)
+}
+
+/// Is gh signed in to `host`? github.com always counts, as for gh itself. Asked offline (`gh auth token`); the token is dropped unread.
+fn gh_knows(gh: &Path, host: &str) -> bool {
+    if host == "github.com" {
+        return true;
+    }
+    let Ok(mut c) = base_command(gh) else { return false };
+    c.args(["auth", "token", "--hostname", host]);
+    git::exec_raw(c, Duration::from_secs(15)).map(|o| o.ok).unwrap_or(false)
+}
+
+fn command_in(repo: &str, path_var: &OsStr, known: Option<&dyn Fn(&str) -> bool>) -> Result<(Command, String), String> {
+    let (remote_v, resolved) = read_remotes(repo)?;
+    let gh = without_verbatim(find_gh_in(path_var, &git::repo_roots(repo)?)?);
+    let slug = match known {
+        Some(k) => pick_remote(&remote_v, &resolved, k)?,
+        None => pick_remote(&remote_v, &resolved, &|h| gh_knows(&gh, h))?,
+    };
+    Ok((base_command(&gh)?, slug))
 }
 
 /// A `gh` command for asking about `repo`, and the `HOST/OWNER/NAME` to pass it (`--repo`, or the repository argument). The program is
 /// an absolute path outside the repository and the working folder is not inside it. Read-only use only.
 pub(crate) fn command(repo: &str) -> Result<(Command, String), String> {
-    command_in(repo, &std::env::var_os("PATH").unwrap_or_default())
+    command_in(repo, &std::env::var_os("PATH").unwrap_or_default(), None)
 }
 
 #[cfg(test)]
@@ -162,13 +206,29 @@ mod tests {
     #[test]
     fn the_remote_is_chosen_as_gh_chooses_it() {
         let v = "origin\thttps://github.com/me/fork.git (fetch)\norigin\thttps://github.com/me/fork.git (push)\nupstream\tgit@github.com:org/proj.git (fetch)\n";
-        let pick = |v: &str, r: &str| pick_remote(v, r).map(|(n, _, c)| (n, c));
-        assert_eq!(pick(v, ""), Some(("upstream".into(), None)), "upstream before origin, as gh does");
-        assert_eq!(pick(v, "remote.origin.gh-resolved base\n"), Some(("origin".into(), None)), "`gh repo set-default` wins");
-        assert_eq!(pick(v, "remote.upstream.gh-resolved org/other\n"), Some(("upstream".into(), Some("org/other".into()))));
-        assert_eq!(pick("mine\thttps://github.com/o/n (fetch)\n", ""), Some(("mine".into(), None)), "the only remote");
-        assert_eq!(pick("a\thttps://github.com/o/n (fetch)\nb\thttps://github.com/o/m (fetch)\n", ""), None, "several, none known: refuse");
-        assert_eq!(pick("", ""), None);
+        let gh_com = |h: &str| h == "github.com";
+        let pick = |v: &str, r: &str| pick_remote(v, r, &gh_com);
+        assert_eq!(pick(v, "").unwrap(), "github.com/org/proj", "upstream before origin, as gh does");
+        assert_eq!(pick(v, "remote.origin.gh-resolved base\n").unwrap(), "github.com/me/fork", "`gh repo set-default` wins");
+        assert_eq!(pick(v, "remote.upstream.gh-resolved org/other\n").unwrap(), "github.com/org/other");
+        assert!(pick(v, "remote.upstream.gh-resolved -x/y\n").is_err(), "a choice that reads as an option is refused");
+        assert_eq!(pick("mine\thttps://github.com/o/n (fetch)\n", "").unwrap(), "github.com/o/n", "the only remote");
+        assert!(pick("a\thttps://github.com/o/n (fetch)\nb\thttps://github.com/o/m (fetch)\n", "").is_err(), "several, none known: refuse");
+        assert!(pick("", "").is_err());
+        // a host gh is not signed in to never counts: not as the answer, not as a reason to skip origin
+        let hostile = "upstream\thttps://evil.example.com/o/n (fetch)\norigin\thttps://github.com/me/proj (fetch)\n";
+        assert_eq!(pick(hostile, "").unwrap(), "github.com/me/proj");
+        assert_eq!(pick(hostile, "remote.upstream.gh-resolved base\n").unwrap(), "github.com/me/proj");
+        assert!(pick("origin\thttps://evil.example.com/o/n (fetch)\n", "").is_err());
+        let ghe = |h: &str| h == "github.com" || h == "ghe.example.com";
+        assert_eq!(pick_remote("origin\tgit@ghe.example.com:o/n (fetch)\n", "", &ghe).unwrap(), "ghe.example.com/o/n");
+    }
+
+    #[test]
+    fn a_verbatim_windows_path_is_made_plain() {
+        assert_eq!(without_verbatim(PathBuf::from(r"\\?\C:\Program Files\gh.exe")), PathBuf::from(r"C:\Program Files\gh.exe"));
+        assert_eq!(without_verbatim(PathBuf::from(r"\\?\UNC\srv\share\gh.exe")), PathBuf::from(r"\\?\UNC\srv\share\gh.exe"));
+        assert_eq!(without_verbatim(PathBuf::from("/usr/bin/gh")), PathBuf::from("/usr/bin/gh"));
     }
 
     struct Tmp(PathBuf);
@@ -224,32 +284,34 @@ mod tests {
         g(&["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
         let good = plant(&t.0.join("bin"));
         let r = repo.to_str().unwrap();
+        let gh_com = |h: &str| h == "github.com";
+        let slug_of = |r: &str| read_remotes(r).and_then(|(v, res)| pick_remote(&v, &res, &gh_com));
 
-        let (c, slug) = command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap()).unwrap();
+        let (c, slug) = command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap(), Some(&gh_com)).unwrap();
         assert_eq!(slug, "github.com/example/project");
-        assert_eq!(Path::new(c.get_program()), std::fs::canonicalize(&good).unwrap());
+        assert_eq!(Path::new(c.get_program()), without_verbatim(std::fs::canonicalize(&good).unwrap()));
         assert!(Path::new(c.get_program()).is_absolute());
         let cwd = c.get_current_dir().expect("a working folder is always set");
         assert!(!git::is_inside(cwd, &repo) && !git::is_inside(cwd, &wt));
 
         // a gh in a worktree, or in the git folder, is the repository's too
         plant(&wt.join("bin"));
-        let err = command_in(r, &std::env::join_paths([wt.join("bin"), t.0.join("bin")]).unwrap()).unwrap_err();
+        let err = command_in(r, &std::env::join_paths([wt.join("bin"), t.0.join("bin")]).unwrap(), Some(&gh_com)).unwrap_err();
         assert!(err.contains("inside the repository"), "{err}");
         plant(&repo.join(".git").join("bin"));
-        assert!(command_in(r, &std::env::join_paths([repo.join(".git").join("bin")]).unwrap()).is_err());
+        assert!(command_in(r, &std::env::join_paths([repo.join(".git").join("bin")]).unwrap(), Some(&gh_com)).is_err());
 
         // a fork: the upstream repository is the one asked about, or the one `gh repo set-default` chose
         g(&["remote", "add", "upstream", "git@github.com:example/upstream-project.git"]);
-        assert_eq!(repo_slug(r).unwrap(), "github.com/example/upstream-project");
+        assert_eq!(slug_of(r).unwrap(), "github.com/example/upstream-project");
         g(&["config", "remote.upstream.gh-resolved", "example/chosen"]);
-        assert_eq!(repo_slug(r).unwrap(), "github.com/example/chosen");
+        assert_eq!(slug_of(r).unwrap(), "github.com/example/chosen");
         g(&["config", "remote.upstream.gh-resolved", "example/-x"]);
-        assert!(repo_slug(r).is_err(), "a set-default choice that reads as an option is refused");
+        assert!(slug_of(r).is_err(), "a set-default choice that reads as an option is refused");
         g(&["remote", "remove", "upstream"]);
 
         // no GitHub remote: refused before gh is even looked for
         g(&["remote", "set-url", "origin", t.0.join("elsewhere.git").to_str().unwrap()]);
-        assert!(command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap()).is_err());
+        assert!(command_in(r, &std::env::join_paths([t.0.join("bin")]).unwrap(), Some(&gh_com)).is_err());
     }
 }

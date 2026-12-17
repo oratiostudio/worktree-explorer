@@ -42,7 +42,7 @@ pub fn parse(json: &str) -> Result<RepoInfo, String> {
     Ok(RepoInfo { archived, default_branch })
 }
 
-/// Ask GitHub, through `gh`, about the repository its `origin` remote names. Read-only. `gh` never runs inside the repository and must
+/// Ask GitHub, through `gh`, about the repository gh would pick from the remotes (see `gh::command`). Read-only. `gh` never runs inside the repository and must
 /// not live in it (see `gh::command`).
 pub fn lookup(repo: &str) -> Result<RepoInfo, String> {
     let (mut c, slug) = gh::command(repo)?;
