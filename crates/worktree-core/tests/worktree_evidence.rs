@@ -71,11 +71,19 @@ fn commit(dir: &Path, rel: &str, body: &str, msg: &str) {
 
 /// main with a.txt and b.txt.
 fn fixture(name: &str) -> Fx {
+    fixture_with(name, &[])
+}
+
+/// `fixture`, with repository config `(key, value)` pairs set right after `git init`, before any commit.
+fn fixture_with(name: &str, config: &[(&str, &str)]) -> Fx {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("wev-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
+    for (key, value) in config {
+        g(&repo, &["config", key, value]);
+    }
     std::fs::write(repo.join("b.txt"), "b\n").unwrap();
     commit(&repo, "a.txt", "a\n", "init");
     Fx { root, repo }
@@ -83,7 +91,11 @@ fn fixture(name: &str) -> Fx {
 
 /// A worktree `feat` whose one commit is fast-forward merged into main.
 fn merged(name: &str) -> (Fx, PathBuf) {
-    let f = fixture(name);
+    merged_from(fixture(name))
+}
+
+/// `merged`, on a fixture already made.
+fn merged_from(f: Fx) -> (Fx, PathBuf) {
     let wt = f.add("feat", "main");
     commit(&wt, "a.txt", "a\nfeat\n", "feat");
     g(&f.repo, &["merge", "-q", "--ff-only", "feat"]);
@@ -402,19 +414,32 @@ fn status_runs_no_filter_or_fsmonitor_and_writes_nothing() {
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_path_matching_two_registered_worktrees_is_refused() {
-    let (f, wt) = merged("twice");
-    // a second registration of the same folder under another letter case, as a case-sensitive volume could hold
+    // automatic maintenance off before the first commit: since git 2.54, `commit` and `merge` start a detached
+    // `git maintenance run --auto` whose worktree-prune task deletes admin dirs it finds incomplete or duplicated, which raced
+    // the hand-made registration below and made the test flaky
+    let (f, wt) = merged_from(fixture_with("twice", &[("maintenance.auto", "false"), ("gc.auto", "0")]));
+    // a second registration of the same folder under another letter case; one admin dir name sorts before `feat` and one after,
+    // so the refusal cannot depend on the order git or the directory read lists them
     let admin = f.repo.join(".git/worktrees");
-    let src = admin.join("feat");
-    let dup = admin.join("feat-dup");
-    std::fs::create_dir_all(&dup).unwrap();
-    for name in ["HEAD", "commondir"] {
-        std::fs::copy(src.join(name), dup.join(name)).unwrap();
-    }
     let upper = format!("{}/.git\n", s(&wt).replace('\\', "/").to_uppercase());
-    std::fs::write(dup.join("gitdir"), upper).unwrap();
-    let e = worktree_evidence(f.r(), s(&wt)).unwrap_err();
-    assert!(e.contains("more than one registered worktree"), "{e}");
+    for id in ["a-dup", "z-dup"] {
+        // build the admin dir beside the repository and move it in whole, so git never sees a half-written registration
+        let staging = f.root.join(format!("{id}-staging"));
+        std::fs::create_dir_all(&staging).unwrap();
+        for name in ["HEAD", "commondir"] {
+            std::fs::copy(admin.join("feat").join(name), staging.join(name)).unwrap();
+        }
+        std::fs::write(staging.join("gitdir"), &upper).unwrap();
+        let dup = admin.join(id);
+        std::fs::rename(&staging, &dup).unwrap();
+        let listed = g(&f.repo, &["worktree", "list", "--porcelain"]).lines().filter(|l| l.starts_with("worktree ")).count();
+        assert_eq!(listed, 3, "the fixture does not register the folder twice, so the assertion below proves nothing");
+
+        let e = worktree_evidence(f.r(), s(&wt)).unwrap_err();
+        assert!(e.contains("more than one registered worktree"), "{id}: {e}");
+        assert!(dup.join("gitdir").exists(), "{id}: the duplicate registration vanished during the test");
+        std::fs::remove_dir_all(&dup).unwrap();
+    }
 }
 
 #[test]
