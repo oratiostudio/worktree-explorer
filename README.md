@@ -316,6 +316,15 @@ settings and what is still to do.
 
 Ideas that are not built yet, roughly in the order they would be useful:
 
+- **A settings page.** The app has none, so nothing about it can be tuned. A page for the app's own options (for example the folders it scans,
+  how it checks for stale refs, and what it asks before a cleanup).
+- **AI settings: pick the agent.** **Fix with Claude…** only starts Claude Code. The settings page would let you choose the command-line agent
+  it starts (Claude Code, Codex, or any other agent CLI you name) and how its prompt is passed to it. Whatever is chosen would still be launched
+  the way `src-tauri/src/claude.rs` launches Claude Code today: a program found on an absolute path, every value quoted for the platform, and the
+  repository name checked first.
+- **The MCP tools are not enabled when the button starts Claude Code.** The button starts an ordinary Claude Code session, which has the
+  worktree-explorer tools only if you added the MCP server yourself (the **First time?** steps). The AI settings would offer to register the
+  server for the chosen agent, with the read-only tools by default and the write tools (`--allow-writes`) off, and show what it changed.
 - **A prompt for one worktree.** **Fix with Claude…** starts Claude Code on the whole repository. A per-worktree version would build the prompt
   from what the app already knows about that worktree (for example: "this worktree has 514 deleted files and no upstream").
 - **"Is this superseded?" evidence in the app.** The MCP server already has it (`branch_evidence`, `worktree_evidence`); the desktop app does not
