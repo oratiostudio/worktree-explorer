@@ -988,9 +988,23 @@ fn fresh_problems(path: &str, ack_no_process_check: bool) -> Vec<String> {
     v
 }
 
+/// The worktree folder itself (its last path component, looked at without following it) must not be a symlink or junction: a forced
+/// `git worktree remove` and the status, diff and ignored-file scans would otherwise act on whatever the link points to.
+#[cfg(feature = "archive-cleanup")]
+fn not_a_link(path: &str) -> Result<(), String> {
+    // `lstat("link/")` follows the link, so the check must see the name without trailing separators
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let p = if trimmed.is_empty() || trimmed.ends_with(':') { path } else { trimmed };
+    if git::is_link(Path::new(p)) {
+        return Err(format!("its folder {path} is a symlink or junction, which removal and the backup scans would act through; replace it with the real folder or remove the link yourself"));
+    }
+    Ok(())
+}
+
 /// The worktree must still be exactly what was backed up: same checks as the plan, same HEAD, same tracked diff byte for byte.
 #[cfg(feature = "archive-cleanup")]
 fn recheck_worktree(repo: &str, w: &git::Worktree, saved_diff: &[u8], ack_no_process_check: bool) -> Result<(), String> {
+    not_a_link(&w.path)?;
     // The record at this path must still be the one that was planned: another worktree created there meanwhile (same commit, other
     // branch) passes every check below, yet was never backed up as itself.
     match git::worktree_identity(repo, &w.path) {
@@ -1054,6 +1068,10 @@ fn archive_plan(repo: &str, snap: &git::Snapshot, github_default: Option<&str>, 
         // The full HEAD is captured once, first, and every check below (containment, gitlinks) and the later recheck use this same value, so
         // a HEAD that moves during planning cannot slip a commit past checks made on an earlier one.
         let mut w = w.clone();
+        if let Err(m) = not_a_link(&w.path) {
+            problems.push(format!("{}: {m}", w.name));
+            continue;
+        }
         // a prunable record's folder has lost its link to the repository, so HEAD cannot be read there (and it is refused below anyway)
         let on_disk = match exists_strict(&w.path) {
             Ok(e) => e,
@@ -1766,6 +1784,45 @@ mod archive_tests {
         let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
         assert!(res.ok, "{}", res.message);
         assert!(!fx.wt.exists());
+    }
+
+    /// Make `link` a symlink (Unix) or junction (Windows) to the folder `target`; false if it could not be made.
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        let made = Command::new("cmd").args(["/C", "mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()]).output().map(|o| o.status.success()).unwrap_or(false);
+        made
+    }
+
+    #[test]
+    fn a_worktree_folder_that_is_a_symlink_or_junction_refuses_the_whole_operation() {
+        let fx = fixture("wtlink");
+        // the registered worktree path now leads, through a link, to the real folder; git still accepts it as the worktree
+        let real = fx.root.join("wt-real");
+        std::fs::rename(&fx.wt, &real).unwrap();
+        assert!(make_dir_link(&real, &fx.wt), "the test could not create a symlink or junction");
+        assert!(!g(&fx.wt, &["rev-parse", "HEAD"]).is_empty(), "git must still see a worktree through the link");
+        let res = archived_backup_cleanup_with(fx.r(), fx.b(), true, true, &archived);
+        assert!(!res.ok && res.undo.is_none() && res.message.contains("symlink or junction"), "{}", res.message);
+        assert_eq!(std::fs::read_to_string(real.join("a.txt")).unwrap(), "edited in the worktree\n", "the folder behind the link is untouched");
+        assert!(fx.branch_exists("local-only") && fx.branch_exists("wt-branch") && fx.bundles().is_empty(), "nothing may change");
+        assert!(git::is_link(&fx.wt), "the link itself is left in place");
+    }
+
+    #[test]
+    fn a_worktree_replaced_by_a_link_after_planning_is_not_removed() {
+        let fx = fixture("wtlink-late");
+        let w = git::snapshot_unfiltered(fx.r()).unwrap().worktrees.into_iter().find(|w| !w.is_main).unwrap();
+        let mut planned = w.clone();
+        planned.head = g(&fx.wt, &["rev-parse", "HEAD"]);
+        let diff = run_unfiltered(&w.path, &DIFF_ARGS, Duration::from_secs(60)).unwrap();
+        let real = fx.root.join("wt-real");
+        std::fs::rename(&fx.wt, &real).unwrap();
+        assert!(make_dir_link(&real, &fx.wt), "the test could not create a symlink or junction");
+        let err = recheck_worktree(fx.r(), &planned, &diff, true).unwrap_err();
+        assert!(err.contains("symlink or junction"), "{err}");
+        assert!(real.join("a.txt").exists());
     }
 
     #[test]

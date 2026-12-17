@@ -424,6 +424,30 @@ pub fn norm_path(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
 }
 
+/// The path itself (not its target) is a symlink, a junction or another reparse point.
+pub(crate) fn is_link(p: &Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    m.file_type().is_symlink() || reparse
+}
+
+/// Is `child` the folder `root` or somewhere inside it? Both are compared in canonical form (links resolved) when they exist, with letter
+/// case folded on Windows and macOS, whose file systems ignore it by default: folding can only find more paths inside, never fewer.
+pub(crate) fn is_inside(child: &Path, root: &Path) -> bool {
+    let fold = |s: String| if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s };
+    let c = fold(norm_path(child));
+    let r = fold(norm_path(root));
+    let r = r.trim_end_matches('/');
+    c == r || c.starts_with(&format!("{r}/"))
+}
+
 /// Drop `user:password@` from a remote URL before it reaches the UI.
 fn redact_url(u: &str) -> String {
     if let Some(i) = u.find("://") {
