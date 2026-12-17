@@ -21,6 +21,14 @@ pub const MAX_COMMITS: usize = 500;
 pub const MAX_FILES: usize = 2000;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most bytes of standard output read from one git call. The repository can be untrusted, and a huge tree diff would otherwise be held
+/// in memory whole before any cap applies; past this the call fails and the verdict is `Unknown`.
+const MAX_GIT_OUTPUT: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    /// `MAX_GIT_OUTPUT`, lowered by unit tests only, so the limit can be exercised without generating 64 MiB of output.
+    static OUTPUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GIT_OUTPUT) };
+}
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -119,11 +127,11 @@ struct Out {
 }
 
 /// One read-only git call through the crate's hardened command (fsmonitor and hooks off, no prompts, no optional locks), with replace
-/// refs ignored so the commits compared are the real objects.
+/// refs ignored so the commits compared are the real objects. Output past `MAX_GIT_OUTPUT` bytes fails the call.
 fn git_out(repo: &str, args: &[&str]) -> Result<Out, String> {
     let mut c = git::command(repo, true);
     c.env("GIT_NO_REPLACE_OBJECTS", "1").args(args);
-    let o = git::exec_raw(c, GIT_TIMEOUT).map_err(|e| format!("git {} failed: {e}", args.first().copied().unwrap_or("")))?;
+    let o = git::exec_raw_limited(c, GIT_TIMEOUT, OUTPUT_LIMIT.with(|l| l.get())).map_err(|e| format!("git {} failed: {e}", args.first().copied().unwrap_or("")))?;
     Ok(Out { ok: o.ok, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
 }
 
@@ -462,6 +470,17 @@ fn decide(ev: &mut BranchEvidence, f: &Facts, pr_proved: bool) {
         }
         if cherry_usable && f.merges == 0 && f.cherry_total == f.unique && f.cherry_applied == f.cherry_total {
             proofs.push(format!("patch-equivalent: all {} unique commit(s) have a patch-equivalent commit in {to} (rebase-merge or cherry-pick)", f.unique));
+            // patch ids are a known-lossy proof: say so, and say when today's content disagrees with it
+            proofs.push(format!(
+                "caveat for patch-equivalent: patch ids ignore whitespace changes and do not notice a later revert in {to}, so check the files list"
+            ));
+            let differing = f.changed_files.saturating_sub(f.identical_files);
+            if differing > 0 {
+                proofs.push(format!(
+                    "caveat for patch-equivalent: {differing} of {} changed file(s) differ from {to} today (a later change there, a whitespace-only difference or a revert)",
+                    f.changed_files
+                ));
+            }
         }
         if f.merges > 0 {
             ev.reasons.push(format!(
@@ -498,6 +517,50 @@ fn decide(ev: &mut BranchEvidence, f: &Facts, pr_proved: bool) {
     } else {
         ev.verdict = Verdict::UniqueWork;
         ev.reasons.push(format!("{unapplied} commit(s) exist only on this branch"));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn git_output_over_the_limit_is_unknown_not_buffered() {
+        let repo = std::env::temp_dir().join(format!("wte-evidence-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-q", "-m", "init"]);
+        g(&["checkout", "-q", "-b", "feat"]);
+        for i in 0..50 {
+            std::fs::write(repo.join(format!("a-rather-long-file-name-to-make-the-diff-output-big-{i:03}.txt")), "x\n").unwrap();
+        }
+        g(&["add", "."]);
+        g(&["commit", "-q", "-m", "many files"]);
+        let r = repo.to_str().unwrap();
+
+        assert_eq!(branch_evidence(r, "feat").unwrap().verdict, Verdict::UniqueWork, "fine under the normal limit");
+        // big enough for the ref and commit lookups, too small for the tree diffs over 50 long paths
+        OUTPUT_LIMIT.with(|l| l.set(1024));
+        let ev = branch_evidence(r, "feat");
+        OUTPUT_LIMIT.with(|l| l.set(MAX_GIT_OUTPUT));
+        let ev = ev.unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(ev.verdict, Verdict::Unknown, "{:?}", ev.reasons);
+        assert!(ev.reasons.iter().any(|x| x.contains("larger than 1024 bytes")), "{:?}", ev.reasons);
     }
 }
 

@@ -119,6 +119,70 @@ fn rebased_or_cherry_picked_branch_is_all_on_default_via_patch_equivalence() {
     assert!(ev.commits.iter().all(|c| c.applied && !c.is_merge));
     assert_eq!(ev.commits[0].subject, "two", "newest first");
     assert!(has(&ev, "patch-equivalent:"), "{:?}", ev.reasons);
+    assert!(has(&ev, "patch ids ignore whitespace changes and do not notice a later revert"), "{:?}", ev.reasons);
+    assert!(!has(&ev, "differ from main today"), "every file is identical here: {:?}", ev.reasons);
+}
+
+#[test]
+fn patch_equivalence_that_today_s_content_contradicts_says_so() {
+    // patch ids ignore whitespace: main applies the same line at another indentation, which git cherry still calls equivalent
+    let f = fixture("ws");
+    g(&f.repo, &["checkout", "-q", "main"]);
+    f.write("a.txt", "if x:\n    a()\n");
+    f.commit("base");
+    g(&f.repo, &["checkout", "-q", "-B", "feat", "main"]);
+    f.write("a.txt", "if x:\n    a()\n    b()\n");
+    f.commit("b inside");
+    g(&f.repo, &["checkout", "-q", "main"]);
+    f.write("a.txt", "if x:\n    a()\nb()\n");
+    f.commit("b outside");
+    let ev = f.ev("feat");
+    assert!(ev.commits[0].applied, "git cherry calls it equivalent: {:?}", ev.commits);
+    assert!(!ev.files[0].identical_on_default);
+    assert_eq!(ev.verdict, Verdict::AllOnDefault, "the spec's cherry rule still fires: {:?}", ev.reasons);
+    assert!(has(&ev, "1 of 1 changed file(s) differ from main today"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn unrelated_history_is_never_accepted_by_the_cherry_rule() {
+    let f = fixture("orphan");
+    // an orphan commit with exactly main's root content: its patch matches main's root commit, but the histories share nothing
+    g(&f.repo, &["checkout", "-q", "--orphan", "lone"]);
+    f.commit("same as init, unrelated");
+    let ev = f.ev("lone");
+    assert!(ev.merge_base.is_none());
+    assert!(ev.commits.iter().all(|c| c.applied), "git cherry matches it to main's root: {:?}", ev.commits);
+    assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
+    assert!(has(&ev, "shares no history"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn criss_cross_history_is_never_accepted_by_the_content_rule() {
+    let f = fixture("crisscross");
+    f.write("b.txt", "b\nfeat\n");
+    f.commit("feat b");
+    let b1 = g(&f.repo, &["rev-parse", "HEAD"]);
+    g(&f.repo, &["checkout", "-q", "main"]);
+    f.write("a.txt", "a\nmain\n");
+    f.commit("main a");
+    let a1 = g(&f.repo, &["rev-parse", "HEAD"]);
+    g(&f.repo, &["merge", "-q", "--no-ff", "-m", "main takes feat", &b1]);
+    g(&f.repo, &["checkout", "-q", "feat"]);
+    g(&f.repo, &["merge", "-q", "--no-ff", "-m", "feat takes main", &a1]);
+    let ev = f.ev("feat");
+    assert!(ev.files.iter().all(|x| x.identical_on_default), "both tips hold the same content: {:?}", ev.files);
+    assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
+    assert!(has(&ev, "more than one merge-base"), "{:?}", ev.reasons);
+}
+
+#[test]
+fn a_branch_whose_commits_change_nothing_is_not_all_on_default() {
+    let f = fixture("emptycommit");
+    g(&f.repo, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    let ev = f.ev("feat");
+    assert!(ev.files.is_empty());
+    assert_ne!(ev.verdict, Verdict::AllOnDefault, "{:?}", ev.reasons);
+    assert!(has(&ev, "change no file in total"), "{:?}", ev.reasons);
 }
 
 #[test]
@@ -277,7 +341,9 @@ fn odd_file_names_spaces_newlines_and_non_utf8() {
     assert!(ev.files.iter().all(|x| x.change == "A" && x.added == Some(1)));
 }
 
-#[cfg(unix)]
+// Linux only: macOS file systems (APFS, HFS+) refuse non-UTF-8 names with EILSEQ, and Windows names are UTF-16. The fast-import test
+// above covers non-UTF-8 object names on every platform.
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_name_from_the_filesystem() {
     use std::os::unix::ffi::OsStrExt;
@@ -450,17 +516,24 @@ fn it_never_modifies_the_repo_or_runs_repository_configured_programs() {
     g(&f.repo, &["commit", "-q", "-m", "squashed"]);
     g(&f.repo, &["checkout", "-q", "feat"]);
 
-    let marker = f.root.join("marker");
-    let script = f.root.join("evil.sh");
-    std::fs::write(&script, format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.to_str().unwrap().replace('\\', "/"))).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let cmd = format!("sh '{}'", script.to_str().unwrap().replace('\\', "/"));
+    // one script per kind of trap, each with its own marker, so each trap can be shown to be live on its own
+    // `tail` is `cat` for a filter or textconv (pass the content through); empty for fsmonitor, which must not wait for input and whose
+    // empty answer git treats as "no data"
+    let trap = |name: &str, tail: &str| -> (PathBuf, String) {
+        let marker = f.root.join(format!("marker-{name}"));
+        let script = f.root.join(format!("{name}.sh"));
+        std::fs::write(&script, format!("#!/bin/sh\necho ran >> '{}'\n{tail}\n", marker.to_str().unwrap().replace('\\', "/"))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (marker, format!("sh '{}'", script.to_str().unwrap().replace('\\', "/")))
+    };
+    let (marker, cmd) = trap("evil", "cat");
+    let (fs_marker, fs_cmd) = trap("fsmonitor", "");
     for (k, v) in [
-        ("core.fsmonitor", cmd.as_str()),
+        ("core.fsmonitor", fs_cmd.as_str()),
         ("filter.evil.clean", cmd.as_str()),
         ("filter.evil.smudge", cmd.as_str()),
         ("filter.evil.required", "true"),
@@ -477,6 +550,11 @@ fn it_never_modifies_the_repo_or_runs_repository_configured_programs() {
     let _ = git(&f.repo).args(["diff", "--textconv", "--no-ext-diff", "main~1", "main"]).output().unwrap();
     assert!(marker.exists(), "sanity: the configured program must be runnable, or this test proves nothing");
     std::fs::remove_file(&marker).unwrap();
+    // and the fsmonitor trap is live: an index-reading command without the crate's hardening runs it
+    let _ = git(&f.repo).args(["-c", "filter.evil.clean=", "-c", "filter.evil.required=false", "status", "--porcelain"]).output().unwrap();
+    assert!(fs_marker.exists(), "sanity: core.fsmonitor must run for an index-reading command, or this test proves nothing");
+    std::fs::remove_file(&fs_marker).unwrap();
+    let _ = std::fs::remove_file(&marker);
     // let a slow filesystem settle timestamps before the snapshot
     std::thread::sleep(std::time::Duration::from_millis(50));
 
@@ -486,6 +564,7 @@ fn it_never_modifies_the_repo_or_runs_repository_configured_programs() {
     let _ = f.ev("main");
     let _ = f.ev("missing");
     assert!(!marker.exists(), "a repository-configured program ran");
+    assert!(!fs_marker.exists(), "the repository's fsmonitor ran");
     assert_eq!(repo_state(&f.repo), before, "the repository changed");
 }
 
