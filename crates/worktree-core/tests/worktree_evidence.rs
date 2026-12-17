@@ -111,7 +111,7 @@ fn clean_worktree_on_a_merged_branch_is_superseded() {
 #[test]
 fn every_kind_of_uncommitted_change_makes_a_merged_worktree_superseded_but_dirty() {
     type Change = dyn Fn(&Path);
-    let cases: [(&str, &Change, &str); 4] = [
+    let cases: [(&str, &Change, &str); 5] = [
         ("modified", &|wt| std::fs::write(wt.join("a.txt"), "changed\n").unwrap(), " M"),
         ("deleted", &|wt| std::fs::remove_file(wt.join("b.txt")).unwrap(), " D"),
         (
@@ -123,6 +123,13 @@ fn every_kind_of_uncommitted_change_makes_a_merged_worktree_superseded_but_dirty
             "A ",
         ),
         ("untracked", &|wt| std::fs::write(wt.join("u.txt"), "u\n").unwrap(), "??"),
+        (
+            "staged-delete",
+            &|wt| {
+                g(wt, &["rm", "-q", "b.txt"]);
+            },
+            "D ",
+        ),
     ];
     for (name, change, code) in cases {
         let (f, wt) = merged(&format!("dirty-{name}"));
@@ -355,6 +362,13 @@ fn snapshot(f: &Fx, wt: &Path) -> (String, Vec<u8>, String) {
     (refs, index, g(wt, &["rev-parse", "HEAD"]))
 }
 
+/// Push a file's mtime an hour ahead of the index, so git cannot trust the cached stat and must read the file (no sleeping, and it
+/// works on volumes with coarse mtime granularity).
+fn bump_mtime(p: &Path) {
+    let t = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+}
+
 #[test]
 fn status_runs_no_filter_or_fsmonitor_and_writes_nothing() {
     let (f, wt) = merged("readonly");
@@ -366,8 +380,8 @@ fn status_runs_no_filter_or_fsmonitor_and_writes_nothing() {
     g(&f.repo, &["config", "filter.evil.required", "true"]);
     g(&f.repo, &["config", "core.fsmonitor", &format!("touch '{m}.fsmonitor'; false")]);
     // same size, new content and a new mtime: git must read the file to compare it, which runs the clean filter in a plain `git status`
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     std::fs::write(wt.join("a.txt"), "a\nFEAT\n").unwrap();
+    bump_mtime(&wt.join("a.txt"));
     let gitdir = PathBuf::from(g(&wt, &["-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-dir"]));
     let before = std::fs::read(gitdir.join("index")).unwrap();
     let refs = g(&f.repo, &["-c", "core.fsmonitor=false", "for-each-ref", "--format=%(refname) %(objectname)"]);
@@ -379,14 +393,36 @@ fn status_runs_no_filter_or_fsmonitor_and_writes_nothing() {
     assert_eq!(std::fs::read(gitdir.join("index")).unwrap(), before, "the index was rewritten");
     assert!(!gitdir.join("index.lock").exists());
     assert_eq!(g(&f.repo, &["-c", "core.fsmonitor=false", "for-each-ref", "--format=%(refname) %(objectname)"]), refs);
+
+    // positive control: a plain `git status` on the same fixture does run the clean filter, so the check above can see it
+    let _ = git(&wt).args(["-c", "core.fsmonitor=false", "status", "--porcelain"]).output().unwrap();
+    assert!(marker.exists(), "the fixture does not exercise the clean filter, so the assertion above proves nothing");
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_path_matching_two_registered_worktrees_is_refused() {
+    let (f, wt) = merged("twice");
+    // a second registration of the same folder under another letter case, as a case-sensitive volume could hold
+    let admin = f.repo.join(".git/worktrees");
+    let src = admin.join("feat");
+    let dup = admin.join("feat-dup");
+    std::fs::create_dir_all(&dup).unwrap();
+    for name in ["HEAD", "commondir"] {
+        std::fs::copy(src.join(name), dup.join(name)).unwrap();
+    }
+    let upper = format!("{}/.git\n", s(&wt).replace('\\', "/").to_uppercase());
+    std::fs::write(dup.join("gitdir"), upper).unwrap();
+    let e = worktree_evidence(f.r(), s(&wt)).unwrap_err();
+    assert!(e.contains("more than one registered worktree"), "{e}");
 }
 
 #[test]
 fn a_clean_run_leaves_refs_head_and_index_untouched() {
     let (f, wt) = merged("untouched");
     // make the index stat-stale (same content, later mtime) so a normal `git status` would refresh and rewrite it
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     std::fs::write(wt.join("a.txt"), "a\nfeat\n").unwrap();
+    bump_mtime(&wt.join("a.txt"));
     let before = snapshot(&f, &wt);
     assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
     assert_eq!(snapshot(&f, &wt), before);
@@ -411,17 +447,41 @@ fn edits_hidden_from_git_status_make_it_unknown() {
     let ev = f.ev(&wt);
     assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
     assert!(has(&ev, "assume-unchanged or skip-worktree"), "{:?}", ev.reasons);
+
+    let (f, wt) = merged("hidden-skip");
+    g(&wt, &["update-index", "--skip-worktree", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "secret edit\n").unwrap();
+    let ev = f.ev(&wt);
+    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
+    assert!(has(&ev, "assume-unchanged or skip-worktree"), "{:?}", ev.reasons);
 }
 
 #[test]
 fn state_only_this_worktree_holds_makes_it_unknown() {
     let (f, wt) = merged("state");
     let gitdir = PathBuf::from(g(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]));
-    std::fs::create_dir_all(gitdir.join("rebase-merge")).unwrap();
-    let ev = f.ev(&wt);
-    assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{:?}", ev.reasons);
-    assert!(has(&ev, "rebase is in progress"), "{:?}", ev.reasons);
-    std::fs::remove_dir_all(gitdir.join("rebase-merge")).unwrap();
+    for (marker, dir, reason) in [
+        ("rebase-merge", true, "a rebase is in progress"),
+        ("rebase-apply", true, "a rebase or git am is in progress"),
+        ("BISECT_LOG", false, "a bisect is in progress"),
+        ("sequencer", true, "a cherry-pick or revert sequence is in progress"),
+    ] {
+        let p = gitdir.join(marker);
+        if dir {
+            std::fs::create_dir_all(&p).unwrap();
+        } else {
+            std::fs::write(&p, "").unwrap();
+        }
+        let ev = f.ev(&wt);
+        assert_eq!(ev.verdict, WorktreeVerdict::Unknown, "{marker}: {:?}", ev.reasons);
+        assert!(has(&ev, reason), "{marker}: {:?}", ev.reasons);
+        if dir {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
 
     let head = g(&wt, &["rev-parse", "HEAD"]);
     g(&wt, &["update-ref", "refs/worktree/keep", &head]);
@@ -448,12 +508,16 @@ fn a_clean_tree_with_a_merge_in_progress_is_superseded_but_dirty() {
     // a merge left with nothing to resolve and no change to the tree: only MERGE_HEAD records it
     let gitdir = PathBuf::from(g(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]));
     let head = g(&wt, &["rev-parse", "HEAD"]);
-    std::fs::write(gitdir.join("MERGE_HEAD"), format!("{head}\n")).unwrap();
-    let ev = f.ev(&wt);
-    let c = ev.changes.as_ref().unwrap();
-    assert!(c.tracked.is_empty() && c.untracked.is_empty() && c.conflicted == 0);
-    assert_eq!(ev.verdict, WorktreeVerdict::SupersededButDirty, "{:?}", ev.reasons);
-    assert!(has(&ev, "a merge is in progress"), "{:?}", ev.reasons);
+    for (marker, reason) in [("MERGE_HEAD", "a merge is in progress"), ("CHERRY_PICK_HEAD", "a cherry-pick is in progress"), ("REVERT_HEAD", "a revert is in progress")] {
+        std::fs::write(gitdir.join(marker), format!("{head}\n")).unwrap();
+        let ev = f.ev(&wt);
+        let c = ev.changes.as_ref().unwrap();
+        assert!(c.tracked.is_empty() && c.untracked.is_empty() && c.conflicted == 0);
+        assert_eq!(ev.verdict, WorktreeVerdict::SupersededButDirty, "{marker}: {:?}", ev.reasons);
+        assert!(has(&ev, reason), "{marker}: {:?}", ev.reasons);
+        std::fs::remove_file(gitdir.join(marker)).unwrap();
+    }
+    assert_eq!(f.ev(&wt).verdict, WorktreeVerdict::Superseded);
 }
 
 #[test]

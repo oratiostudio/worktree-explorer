@@ -125,6 +125,7 @@ struct Facts {
 
 struct Out {
     ok: bool,
+    code: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
 }
@@ -137,7 +138,22 @@ fn git_out(repo: &str, args: &[&str]) -> Result<Out, String> {
     let mut c = git::command(repo, true);
     c.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1").args(args);
     let o = git::exec_raw_limited(c, GIT_TIMEOUT, OUTPUT_LIMIT.with(|l| l.get())).map_err(|e| format!("git {} failed: {e}", args.first().copied().unwrap_or("")))?;
-    Ok(Out { ok: o.ok, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
+    Ok(Out { ok: o.ok, code: o.code, stdout: o.stdout, stderr: String::from_utf8_lossy(&o.stderr).trim().to_string() })
+}
+
+/// Whether the repository has a promisor remote. `git config --get-regexp` exits 1 when nothing matches; any other failure (exit 2 or
+/// more for a config file it cannot parse, a signal) is an error, so the partial-clone guard fails closed.
+fn has_promisor(repo: &str) -> Result<bool, String> {
+    let o = git_out(repo, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
+    promisor_answer(&o)
+}
+
+fn promisor_answer(o: &Out) -> Result<bool, String> {
+    match (o.ok, o.code) {
+        (true, _) => Ok(true),
+        (false, Some(1)) if o.stdout.is_empty() && o.stderr.is_empty() => Ok(false),
+        _ => Err(format!("could not tell whether this is a partial clone: git config failed: {}", o.stderr)),
+    }
 }
 
 fn git_ok(repo: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -319,11 +335,10 @@ fn gather_commit(repo: &str, oid: &str, label: &str) -> (BranchEvidence, Facts) 
 }
 
 fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result<(), String> {
-    let tip = tip.to_string();
-    if !is_commit(repo, &tip)? {
+    if !is_commit(repo, tip)? {
         return Err(format!("the branch tip {tip} is not a commit"));
     }
-    ev.tip = tip.clone();
+    ev.tip = tip.to_string();
 
     let default = git::default_branch_name(repo)?;
     ev.default_branch = default.clone();
@@ -345,8 +360,7 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
     }
     // A partial clone can fetch a missing object from its promisor remote through a transport the repository chooses. GIT_NO_LAZY_FETCH
     // stops that only on git 2.44 and later, so on any version a repository that has a promisor remote is simply not inspected.
-    let promisor = git_out(repo, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
-    if promisor.ok || !promisor.stdout.is_empty() {
+    if has_promisor(repo)? {
         return Err("this is a partial clone (it has a promisor remote), so a missing object could trigger a fetch; no evidence is given".into());
     }
     if git_text(repo, &["rev-parse", "--is-shallow-repository"])? == "true" {
@@ -359,7 +373,7 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
     f.merges = git_count(repo, &["rev-list", "--merges", "--count", &range])?;
 
     // merge-base exits 1 with no output when the histories share nothing
-    let mb = git_out(repo, &["merge-base", "--all", &tip, &def])?;
+    let mb = git_out(repo, &["merge-base", "--all", tip, &def])?;
     let bases: Vec<String> = if mb.ok {
         String::from_utf8_lossy(&mb.stdout).split_whitespace().map(str::to_string).collect()
     } else if mb.stdout.is_empty() && mb.stderr.is_empty() {
@@ -373,7 +387,7 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
     // `git cherry` lists non-merge commits only: `-` has a patch-equivalent upstream, `+` does not
     let mut applied: HashMap<String, bool> = HashMap::new();
     if f.unique > 0 {
-        for line in String::from_utf8_lossy(&git_ok(repo, &["cherry", &def, &tip])?).lines().filter(|l| !l.trim().is_empty()) {
+        for line in String::from_utf8_lossy(&git_ok(repo, &["cherry", &def, tip])?).lines().filter(|l| !l.trim().is_empty()) {
             let (mark, sha) = line.split_once(' ').ok_or_else(|| format!("unexpected output from git cherry: {line:?}"))?;
             let is_applied = match mark {
                 "-" => true,
@@ -406,12 +420,12 @@ fn fill(repo: &str, tip: &str, ev: &mut BranchEvidence, f: &mut Facts) -> Result
     }
 
     match bases.first() {
-        Some(base) => files(repo, base, &tip, &def, ev, f)?,
+        Some(base) => files(repo, base, tip, &def, ev, f)?,
         None => ev.reasons.push(format!("the branch shares no history with {compared_with}; changed files cannot be listed")),
     }
     // with a criss-cross history, look for submodule changes against every merge-base, not only the one the files are listed against
     for base in bases.iter().skip(1) {
-        let raw = git_ok(repo, &["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", base, &tip])?;
+        let raw = git_ok(repo, &["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", base, tip])?;
         f.gitlinks |= nul_fields(&raw).iter().any(|m| is_gitlink_meta(m));
     }
     Ok(())
@@ -893,8 +907,7 @@ fn verify_folder(dir: &std::path::Path, common: &str, is_main: bool) -> Result<(
 fn local_changes(dir: &str, gitdir: &std::path::Path) -> Result<Local, String> {
     let mut l = Local { changes: LocalChanges::default(), blockers: Vec::new(), in_progress: Vec::new(), notes: Vec::new() };
     // as in `fill`: GIT_NO_LAZY_FETCH needs git 2.44, so a partial clone is not inspected at all
-    let promisor = git_out(dir, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])?;
-    if promisor.ok || !promisor.stdout.is_empty() {
+    if has_promisor(dir)? {
         return Err("this is a partial clone (it has a promisor remote), so git status could trigger a fetch".into());
     }
     // "<tag> <mode> <oid> <stage>\t<path>": a lowercase tag is assume-unchanged, `S` skip-worktree; git status does not look at those
@@ -1065,6 +1078,16 @@ fn decide_worktree(ev: &mut WorktreeEvidence, failed: bool, in_progress: bool) {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_promisor_probe_is_an_error_not_no_promisor() {
+        let out = |ok, code, stdout: &[u8], stderr: &str| Out { ok, code, stdout: stdout.to_vec(), stderr: stderr.into() };
+        assert_eq!(promisor_answer(&out(true, Some(0), b"remote.origin.promisor true\n", "")), Ok(true));
+        assert_eq!(promisor_answer(&out(false, Some(1), b"", "")), Ok(false), "exit 1 with no output is \"no match\"");
+        assert!(promisor_answer(&out(false, Some(3), b"", "fatal: bad config line 1")).is_err(), "an unparsable config must fail closed");
+        assert!(promisor_answer(&out(false, Some(1), b"", "error: something")).is_err());
+        assert!(promisor_answer(&out(false, None, b"", "")).is_err(), "killed by a signal");
+    }
     use std::process::Command;
 
     #[test]
