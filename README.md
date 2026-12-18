@@ -318,6 +318,12 @@ Ideas that are not built yet, roughly in the order they would be useful:
 
 - **More settings.** The app's Settings page only registers the MCP server so far (Settings → Register with Claude Code). More options (for example the folders it scans,
   how it checks for stale refs, and what it asks before a cleanup).
+- **Ship the command-line tool with the app.** Settings → Register with Claude Code asks for a path to `worktree-explorer-cli` because the app does not
+  bundle it. Bundling it as a sidecar (`externalBin`) would replace that path field with a check: find the bundled copy (or one on `PATH`), confirm the
+  exact file name, that `--version` runs and matches the app, and show the result; Register stays off until it passes. A path override would stay under
+  an Advanced option for a CLI you built yourself. It needs the release build to produce the CLI for each platform, macOS signing and notarisation to cover
+  the extra binary, `.exe` handling checked on Windows, and a way to re-register when an update moves the app. A bundled copy sits outside every
+  repository, so it passes the existing planted-program checks.
 - **AI settings: pick the agent.** **Fix with Claude…** only starts Claude Code. The settings page would let you choose the command-line agent
   it starts (Claude Code, Codex, or any other agent CLI you name) and how its prompt is passed to it. Whatever is chosen would still be launched
   the way `src-tauri/src/claude.rs` launches Claude Code today: a program found on an absolute path, every value quoted for the platform, and the
