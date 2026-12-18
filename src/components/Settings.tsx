@@ -6,7 +6,7 @@ import { api, isDesktop } from "../lib/api";
 const CLI_KEY = "wte.mcpCli";
 
 /** Settings: connect the worktree-explorer MCP server to Claude Code. Registering runs `claude mcp add` only when clicked. */
-export function Settings({ root, home }: { root: string; home: string }) {
+export function Settings({ root, home, repos }: { root: string; home: string; repos: string[] }) {
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [cliRaw, setCli] = useState(() => localStorage.getItem(CLI_KEY) ?? "");
   const cli = cliRaw.trim();
@@ -28,14 +28,14 @@ export function Settings({ root, home }: { root: string; home: string }) {
     setDone(null);
     if (!cli || !scan) { setPreview(null); setProblem(null); return; }
     let live = true;
-    api.mcpPreview(cli, scan, writes).then((p) => live && (setPreview(p), setProblem(null)), (e) => live && (setPreview(null), setProblem(String(e))));
+    api.mcpPreview(cli, scan, writes, repos).then((p) => live && (setPreview(p), setProblem(null)), (e) => live && (setPreview(null), setProblem(String(e))));
     return () => { live = false; };
-  }, [cli, scan, writes]);
+  }, [cli, scan, writes, repos]);
 
   const register = async () => {
     setBusy(true); setDone(null);
     try {
-      const ran = await api.mcpRegister(cli, scan, writes, !!status?.registered);
+      const ran = await api.mcpRegister(cli, scan, writes, !!status?.registered, repos);
       localStorage.setItem(CLI_KEY, cli);
       setDone(`Registered. Ran: ${ran}`); setProblem(null);
     } catch (e) { setProblem(String(e)); }
