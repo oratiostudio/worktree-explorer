@@ -8,11 +8,10 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "sidecar": "node scripts/prepare-sidecar.mjs",
-    "pretauri": "node scripts/prepare-sidecar.mjs --if-missing",
-    "tauri": "tauri",
+    "tauri": "node scripts/tauri.mjs",
     "lint:types": "tsc --noEmit",
     "test": "npm run test:ui && cargo test --workspace",
-    "tauri:build": "tauri build",
+    "tauri:build": "node scripts/tauri.mjs build",
     "test:ui": "vitest run"
   },
   "dependencies": {

@@ -68,7 +68,8 @@ jobs:
             `worktree-explorer-cli-*` archives hold the command-line tool and MCP server (with `.sha256` checksums).
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          # the bundle config lists the CLI as externalBin so the installer carries it (scripts/prepare-sidecar.mjs builds it)
+          args: ${{ matrix.args }} --config src-tauri/tauri.bundle.conf.json
       # Attest the installers just built, so a download can be traced to this workflow run.
       - name: List installers to attest
         id: installers

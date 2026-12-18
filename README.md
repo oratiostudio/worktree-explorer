@@ -135,11 +135,12 @@ npm run tauri dev       # run the app in development
 npm run tauri build     # production installer for the current OS
 ```
 
-The installer contains the command-line tool (a Tauri sidecar, `externalBin`). `npm run tauri …` builds it first with
-`scripts/prepare-sidecar.mjs`, which puts `src-tauri/binaries/worktree-explorer-cli-<target triple>` in place (the folder is not
-committed). `npm run tauri dev` builds it only when it is missing, so run `npm run sidecar` after changing the CLI. A plain
-`cargo check`, Clippy or `cargo test` needs no extra step: a debug build stages a small stand-in file, which Settings reports as "did not
-run". A release build never does; it stops and tells you to run the script, so an installer cannot ship a stand-in.
+The installer contains the command-line tool (a Tauri sidecar, `externalBin`). `npm run tauri build` adds
+`src-tauri/tauri.bundle.conf.json`, which lists it, and builds it first with `scripts/prepare-sidecar.mjs` into
+`src-tauri/binaries/` (not committed). That list is not in `tauri.conf.json` on purpose: it would make every `cargo check`, Clippy and
+test build need the file, and Tauri would copy it over the real CLI binary in `target/`. `npm run tauri dev` builds the tool with
+`cargo build -p worktree-cli` so it sits next to the app's program, where Settings looks for it. Run the Tauri CLI through `npm run tauri`;
+a bare `tauri build` makes an installer without the tool, and Settings then says it is missing.
 
 Installers land in `target/release/bundle/`:
 

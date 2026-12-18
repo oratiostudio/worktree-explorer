@@ -1,24 +1,21 @@
 // Builds worktree-explorer-cli and stages it where Tauri's `externalBin` expects it:
-// src-tauri/binaries/worktree-explorer-cli-<target triple>[.exe]. Run by `npm run tauri` (host target, only when
-// missing), by `tauri build` (beforeBuildCommand, with --release and the triple Tauri passes in TAURI_ENV_TARGET_TRIPLE),
-// and by hand with `npm run sidecar`.
+// src-tauri/binaries/worktree-explorer-cli-<target triple>[.exe]. Run by `tauri build` (beforeBuildCommand, with --release and
+// the triple Tauri passes in TAURI_ENV_TARGET_TRIPLE) and by hand with `npm run sidecar`.
 //
-//   node scripts/prepare-sidecar.mjs [--release] [--if-missing] [--target <triple>]
+//   node scripts/prepare-sidecar.mjs [--release] [--target <triple>]
 //
 // `universal-apple-darwin` builds both macOS targets and joins them with `lipo`.
 // Nothing here goes through a shell: every command is started with its arguments as a list.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "src-tauri", "binaries");
-const MARKER = "worktree-explorer sidecar placeholder"; // src-tauri/build.rs writes this into a stand-in file
 
 const args = process.argv.slice(2);
 const release = args.includes("--release");
-const ifMissing = args.includes("--if-missing");
 const ti = args.indexOf("--target");
 
 function run(cmd, cmdArgs, opts = {}) {
@@ -37,7 +34,6 @@ if (!/^[A-Za-z0-9_.-]+$/.test(target)) { console.error(`prepare-sidecar: odd tar
 
 const exe = (t) => (t.includes("windows") ? ".exe" : "");
 const staged = (t) => join(outDir, `worktree-explorer-cli-${t}${exe(t)}`);
-const isReal = (p) => existsSync(p) && statSync(p).size > 4096 && !readFileSync(p, "latin1").startsWith(MARKER);
 
 function build(t) {
   const cargoArgs = ["build", "-p", "worktree-cli", "--locked", ...(release ? ["--release"] : []), ...(t === host ? [] : ["--target", t])];
@@ -51,11 +47,9 @@ function build(t) {
 
 if (target === "universal-apple-darwin") {
   const parts = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
-  if (ifMissing && [...parts, target].every((t) => isReal(staged(t)))) process.exit(0);
   const files = parts.map(build);
   run("lipo", ["-create", "-output", staged(target), ...files]);
 } else {
-  if (ifMissing && isReal(staged(target))) process.exit(0);
   build(target);
 }
 console.log(`prepare-sidecar: ${staged(target)}`);

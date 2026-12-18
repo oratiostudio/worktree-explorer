@@ -126,11 +126,11 @@ mod tests {
         let c = check_with(Some(old), &expected(), LIMIT);
         assert!(!c.ok && c.problem.as_deref().unwrap().contains("0.0.1") && c.path.is_some(), "{c:?}");
 
-        // the stand-in `build.rs` writes is text with no interpreter line: it must not count as a working tool
+        // a text file with no interpreter line (a failed or partial copy) must not count as a working tool
         let d = std::env::temp_dir().join(format!("we-bundled-standin-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let standin = d.join(CLI_FILE);
-        std::fs::write(&standin, "worktree-explorer sidecar placeholder: run `npm run sidecar`\n").unwrap();
+        std::fs::write(&standin, "not a program\n").unwrap();
         std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let c = check_with(Some(standin), &expected(), LIMIT);
         assert!(!c.ok && c.problem.is_some(), "{c:?}");
