@@ -103,6 +103,32 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Linux refuses to run a file that some process still holds open for writing ("Text file busy"). With the tests running in
+    /// parallel, a fork in another thread can briefly hold a copy of the descriptor this test just closed, so try again a few times.
+    fn retrying<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let mut r = f();
+        for _ in 0..40 {
+            if !r.as_ref().is_err_and(|e| e.contains("busy")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            r = f();
+        }
+        r
+    }
+
+    /// `check_with`, retried the same way: a busy file shows up as a problem text.
+    fn checking(found: PathBuf) -> Check {
+        for _ in 0..40 {
+            let c = check_with(Some(found.clone()), &expected(), LIMIT);
+            if !c.problem.as_deref().is_some_and(|p| p.contains("busy")) {
+                return c;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        check_with(Some(found), &expected(), LIMIT)
+    }
+
     fn script(tag: &str, body: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("we-bundled-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -115,15 +141,16 @@ mod tests {
     #[test]
     fn a_tool_that_reports_the_apps_version_passes() {
         let f = script("ok", &format!("echo '{}'", expected()));
-        let c = check_with(Some(f.clone()), &expected(), LIMIT);
+        assert_eq!(retrying(|| verify(&f)), Ok(env!("CARGO_PKG_VERSION").to_string()));
+        let c = checking(f.clone());
         assert!(c.ok && c.problem.is_none() && c.version.as_deref() == Some(env!("CARGO_PKG_VERSION")), "{c:?}");
-        assert_eq!(verify(&f), Ok(env!("CARGO_PKG_VERSION").to_string()));
     }
 
     #[test]
     fn a_different_version_a_stand_in_and_a_missing_file_are_reported() {
         let old = script("old", "echo 'worktree-explorer-cli 0.0.1'");
-        let c = check_with(Some(old), &expected(), LIMIT);
+        assert!(retrying(|| verify(&old)).unwrap_err().contains("0.0.1"));
+        let c = checking(old);
         assert!(!c.ok && c.problem.as_deref().unwrap().contains("0.0.1") && c.path.is_some(), "{c:?}");
 
         // a text file with no interpreter line (a failed or partial copy) must not count as a working tool
@@ -132,7 +159,7 @@ mod tests {
         let standin = d.join(CLI_FILE);
         std::fs::write(&standin, "not a program\n").unwrap();
         std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let c = check_with(Some(standin), &expected(), LIMIT);
+        let c = checking(standin);
         assert!(!c.ok && c.problem.is_some(), "{c:?}");
 
         let c = check_with(None, &expected(), LIMIT);
@@ -142,17 +169,17 @@ mod tests {
     #[test]
     fn a_tool_that_fails_or_hangs_is_reported_and_stopped() {
         let bad = script("exit", "exit 3");
-        assert!(verify_with(&bad, &expected(), LIMIT).unwrap_err().contains("did not run"));
+        assert!(retrying(|| verify_with(&bad, &expected(), LIMIT)).unwrap_err().contains("did not run"));
         let slow = script("slow", "sleep 30");
         let t = Instant::now();
-        let err = verify_with(&slow, &expected(), Duration::from_millis(300)).unwrap_err();
+        let err = retrying(|| verify_with(&slow, &expected(), Duration::from_millis(300))).unwrap_err();
         assert!(err.contains("in time") && t.elapsed() < Duration::from_secs(5), "{err}");
     }
 
     #[test]
     fn it_runs_with_no_shell_and_ignores_what_it_prints_after_the_first_line() {
         let f = script("noisy", &format!("echo '{}'; echo 'rm -rf /'", expected()));
-        assert!(verify(&f).is_ok());
+        assert!(retrying(|| verify(&f)).is_ok());
     }
 }
 
