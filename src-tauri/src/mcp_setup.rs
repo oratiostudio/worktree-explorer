@@ -4,11 +4,15 @@
 //! the user clicks Register. It never touches a repository. Nothing goes through a shell: `claude` is started directly with every value
 //! as its own argument, so no quoting is needed to run it; the command shown to the user is quoted for reading and copying only.
 //!
-//! Inputs are checked first: the CLI must be an existing file named exactly `worktree-explorer-cli` (`.exe` on Windows) at an absolute
+//! The CLI is the one that ships inside the app unless the caller names another (`cli` empty means the bundled one). The bundled file is the
+//! app's own, so it is exempt from the planted-program rule below, and it is run once (`--version`) before it is registered.
+//!
+//! Inputs are checked first: a CLI the caller names must be an existing file named exactly `worktree-explorer-cli` (`.exe` on Windows) at an absolute
 //! path outside the scan folder and the repositories the app shows, the scan root an existing absolute folder, and neither may hold a control character. `claude` is
 //! not run from inside them either. The write tools (`--allow-writes`) are added only when asked for.
 //! Whether the server is registered is read from Claude's config file; nothing is started to find out.
 
+use crate::bundled_cli::{self, CLI_FILE};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -16,8 +20,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "worktree-explorer";
-/// The CLI's exact file name: no other extension (a `.sh` or `.py` of that stem is not accepted); `.exe` only on Windows.
-const CLI_FILE: &str = if cfg!(windows) { "worktree-explorer-cli.exe" } else { "worktree-explorer-cli" };
 const LIMIT: Duration = Duration::from_secs(20);
 const MAX_MESSAGE: usize = 300;
 
@@ -58,12 +60,22 @@ pub fn status() -> Status {
     s
 }
 
-/// The CLI file and scan folder, checked.
+/// The CLI file and scan folder, checked. An empty `cli` means the bundled tool.
 fn validate(cli: &str, root: &str, repos: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
+    validate_with(cli, root, repos, bundled_cli::path())
+}
+
+fn validate_with(cli: &str, root: &str, repos: &[PathBuf], bundled: Option<PathBuf>) -> Result<(PathBuf, PathBuf), String> {
     if cli.chars().chain(root.chars()).any(char::is_control) {
         return Err("a path cannot contain a control character or a line break".into());
     }
-    let (cli, root) = (PathBuf::from(cli), PathBuf::from(root));
+    let use_bundled = cli.is_empty();
+    let cli = if use_bundled {
+        bundled.ok_or_else(|| format!("The command-line tool that ships with the app ({CLI_FILE}) is not beside it; reinstall the app or pick one under Advanced"))?
+    } else {
+        PathBuf::from(cli)
+    };
+    let root = PathBuf::from(root);
     if !cli.is_absolute() || !root.is_absolute() {
         return Err("both paths must be absolute".into());
     }
@@ -73,8 +85,8 @@ fn validate(cli: &str, root: &str, repos: &[PathBuf]) -> Result<(PathBuf, PathBu
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
-    // a program inside the scanned folders could have been planted by a repository that was cloned there
-    if could_be_planted(&cli, &root, repos) {
+    // a program inside the scanned folders could have been planted by a repository that was cloned there; the app's own copy is not
+    if !use_bundled && could_be_planted(&cli, &root, repos) {
         return Err(format!("{} is inside the folder to scan or a repository shown in the app, where a clone could have put it; keep the program outside them", cli.display()));
     }
     Ok((cli, root))
@@ -162,7 +174,11 @@ fn run(claude: &Path, args: &[OsString]) -> Result<(), String> {
 }
 
 fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool, repos: &[PathBuf]) -> Result<String, String> {
-    let (cli, root) = validate(cli, root, repos)?;
+    let (cli_path, root) = validate(cli, root, repos)?;
+    if cli.is_empty() {
+        bundled_cli::verify(&cli_path)?;
+    }
+    let cli = cli_path;
     if could_be_planted(claude, &root, repos) {
         return Err(format!("{} is inside the folder to scan or a repository shown in the app, so it was not run", claude.display()));
     }
@@ -289,6 +305,26 @@ mod tests {
         assert!(!could_be_planted(&brew.join("Caskroom/claude-code/1.0/claude"), &root, &known), "claude under it");
         assert!(could_be_planted(&repo.join("tools/claude"), &root, &known), "claude in a known repository");
         assert!(could_be_planted(&root.join("x/claude"), &root, &known), "claude in the scan folder");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_empty_cli_means_the_bundled_tool_which_is_exempt_from_the_planted_rule_but_not_from_the_name_rule() {
+        let d = tmp("bundled");
+        let root = d.join("code");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let r = root.to_string_lossy().to_string();
+        let ship = fake_cli(&repo); // inside the scan folder, as a dev build's sidecar is
+        let ok = validate_with("", &r, &[], Some(ship.clone())).unwrap();
+        assert_eq!(ok.0, ship);
+        assert!(validate_with(&ship.to_string_lossy(), &r, &[], Some(ship.clone())).is_err(), "the same file named by hand is still refused there");
+        let e = validate_with("", &r, &[], None).unwrap_err();
+        assert!(e.contains("ships with the app") && e.contains("not beside"), "{e}");
+        let wrong = d.join("other-tool");
+        std::fs::write(&wrong, "").unwrap();
+        assert!(validate_with("", &r, &[], Some(wrong)).unwrap_err().contains("is not a"), "the bundled file must have the tool's exact name");
+        assert!(validate_with("", "code", &[], Some(ship)).is_err(), "the scan folder is still checked");
         let _ = std::fs::remove_dir_all(&d);
     }
 

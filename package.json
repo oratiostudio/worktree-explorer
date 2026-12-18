@@ -7,10 +7,11 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri",
+    "sidecar": "node scripts/prepare-sidecar.mjs",
+    "tauri": "node scripts/tauri.mjs",
     "lint:types": "tsc --noEmit",
     "test": "npm run test:ui && cargo test --workspace",
-    "tauri:build": "tauri build",
+    "tauri:build": "node scripts/tauri.mjs build",
     "test:ui": "vitest run"
   },
   "dependencies": {

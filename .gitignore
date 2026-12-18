@@ -5,3 +5,4 @@ src-tauri/gen
 .DS_Store
 public/mock
 .claude/
+src-tauri/binaries

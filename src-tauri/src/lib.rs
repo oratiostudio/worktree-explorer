@@ -1,3 +1,4 @@
+mod bundled_cli;
 mod claude;
 mod editor;
 mod mcp_setup;
@@ -136,7 +137,13 @@ async fn mcp_status() -> Result<mcp_setup::Status, String> {
     blocking(mcp_setup::status).await
 }
 
-/// The exact `claude mcp add` command Register would run, so the user sees it first. Runs nothing.
+/// The command-line tool that ships inside the app: whether it is there, runs, and matches the app's version. Starts only that file, with `--version`.
+#[tauri::command]
+async fn mcp_cli_check() -> Result<bundled_cli::Check, String> {
+    blocking(bundled_cli::check).await
+}
+
+/// The exact `claude mcp add` command Register would run, so the user sees it first. Runs nothing. An empty `cli` means the bundled tool.
 #[tauri::command]
 async fn mcp_preview(cli: String, root: String, allow_writes: bool, repos: Vec<String>) -> Result<String, String> {
     blocking(move || mcp_setup::preview(&cli, &root, allow_writes, &paths(repos))).await?
@@ -191,6 +198,7 @@ pub fn run() {
             archived_cleanup,
             fix_with_claude,
             mcp_status,
+            mcp_cli_check,
             mcp_preview,
             mcp_register,
             prune_worktrees,
