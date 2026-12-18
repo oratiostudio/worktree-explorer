@@ -165,8 +165,8 @@ Implementation note: the state table in section 3 is expressed as three fields: 
 
 ## 13. Phasing
 
-1. Core `file_versions` + `list_files`, with limits, validation and tests.
-2. CLI `compare` and MCP `compare_file`.
-3. GUI Compare tab with read-only diff.
-4. Open-in-editor actions.
-5. `similar_files` suggestions.
+1. Done (#26): core `file_versions` + `list_files`, with limits, validation and tests.
+2. Done (#27): CLI `compare` and MCP `compare_file`.
+3. Done (#28): GUI Compare tab with read-only diff.
+4. Done (#29): open-in-editor actions.
+5. Done (#30): `similar_files` suggestions.
