@@ -3,7 +3,7 @@
 // downloaded file is accepted only if it is byte-for-byte the one published for that version.
 // When the CLI is released again: bump CLI_VERSION and replace the hashes from the new release.
 export const REPO = "oratiostudio/worktree-explorer";
-export const CLI_VERSION = "0.3.0";
+export const CLI_VERSION = "0.3.1";
 
 export interface Asset {
   /** Rust target triple, as it appears in the archive name. */
@@ -15,10 +15,10 @@ export interface Asset {
 }
 
 const ASSETS: Record<string, Asset> = {
-  "darwin-arm64": { target: "aarch64-apple-darwin", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "4f7da490dc006755c36f887819274a443e704e32959a7956e1b91c095b50bd1d" },
-  "darwin-x64": { target: "x86_64-apple-darwin", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "8c9d8571c947cf3c4c6fd1f8c0857a35e1e9285fb3c92d67214edb76eabc3f28" },
-  "linux-x64": { target: "x86_64-unknown-linux-gnu", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "10bee23f798880f5b10b64aea9bc950e9f931041f98deda7191949d26fc7653e" },
-  "win32-x64": { target: "x86_64-pc-windows-msvc", ext: "zip", bin: "worktree-explorer-cli.exe", sha256: "6db6eca69ae99ee1c9349841d17c4fb2e99b97056ecde85f53b12f427030e101" },
+  "darwin-arm64": { target: "aarch64-apple-darwin", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "70af823ac1f5d5cebc58e3d1904bb9e44e9e8c9ada2e4747cbfd0fdd5cfb37ae" },
+  "darwin-x64": { target: "x86_64-apple-darwin", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "d67b0ded70e36b29864ce2b9910d4a57ba95c23106e5e610c7ce303e7c83586a" },
+  "linux-x64": { target: "x86_64-unknown-linux-gnu", ext: "tar.gz", bin: "worktree-explorer-cli", sha256: "a4a98a9832dab7b3b052456075a12eaf2271c42830a66575f5c68cd702754e1d" },
+  "win32-x64": { target: "x86_64-pc-windows-msvc", ext: "zip", bin: "worktree-explorer-cli.exe", sha256: "0a856b11a1a71db570233c71aca4554d8702f2be2240b5edc2459c92c8814857" },
 };
 
 export function assetFor(platform: string, arch: string): Asset | undefined {
