@@ -80,7 +80,9 @@ plain `superseded`.
 
 **Settings → Register with Claude Code** runs `claude mcp add --scope user worktree-explorer -- <cli> mcp --root <folder>`, and only when you click
 it. That adds one entry to Claude Code's own user config; it touches no repository. `claude` is found the way **Fix with Claude…** finds it and is
-started directly, with each value as its own argument and no shell. The command is shown before it runs. The CLI must be an existing file named exactly
+started directly, with each value as its own argument and no shell. The command is shown before it runs. By default the CLI is the one that ships inside the app, next to its program (an empty path means this): the app runs
+it once with `--version` (no shell, no input, 5 seconds) and refuses it unless it reports this app's own version, and that copy is not subject to the
+planted-program rule below since it is the app's own file. A CLI you pick under **Advanced** is never run by the check, and it must be an existing file named exactly
 `worktree-explorer-cli` (`.exe` on Windows, no other extension) at an absolute path outside the scan folder and outside every repository the app shows (the manually added ones too), so a program planted by a
 cloned repository is refused; `claude` is not run from inside them either. Not every `.git` on disk counts: Homebrew's own folder is a git
 repository and `claude` can live in it. The folder must be an existing absolute folder, and neither path may contain a control character. The write tools

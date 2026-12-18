@@ -58,4 +58,5 @@ export interface Diff { text: string; truncated: boolean; changedLines: number }
 export interface EditorStatus { open: boolean; diff: boolean }
 export interface SimilarFile { worktree: string; path: string; similarity: number; exact: boolean }
 export interface Similar { matches: SimilarFile[]; capped: boolean }
+export interface CliCheck { ok: boolean; path: string | null; version: string | null; problem: string | null }
 export interface McpStatus { claudeFound: boolean; registered: boolean; command: string | null; root: string | null; allowWrites: boolean }

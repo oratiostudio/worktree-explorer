@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "sidecar": "node scripts/prepare-sidecar.mjs",
+    "pretauri": "node scripts/prepare-sidecar.mjs --if-missing",
     "tauri": "tauri",
     "lint:types": "tsc --noEmit",
     "test": "npm run test:ui && cargo test --workspace",

@@ -78,9 +78,11 @@ Squash merges cannot be proven from history alone, so those branches are shown a
 Download the installer for your OS from the [Releases](../../releases) page (macOS `.dmg`, Windows `.msi`/`.exe`,
 Linux `.deb` / `.rpm` / `.AppImage`), or build it yourself below.
 
-The command-line tool and MCP server ship separately as `worktree-explorer-cli-<version>-<platform>` archives
-(macOS arm64/x86_64, Linux x86_64, Windows x86_64) with `.sha256` checksums. Unzip it, put the binary on your `PATH`,
-and see [Command line](#command-line) and [Use it from an AI app](#use-it-from-an-ai-app-mcp).
+The command-line tool and MCP server are **inside the desktop app** (next to its program, for example
+`Worktree Explorer.app/Contents/MacOS/worktree-explorer-cli`), and **Settings → Register with Claude Code** uses that copy. They also ship
+separately as `worktree-explorer-cli-<version>-<platform>` archives (macOS arm64/x86_64, Linux x86_64, Windows x86_64) with `.sha256`
+checksums, for use without the app. Unzip one, put the binary on your `PATH`, and see [Command line](#command-line) and
+[Use it from an AI app](#use-it-from-an-ai-app-mcp).
 
 > **Builds are not code-signed yet**, so your OS will warn the first time you open one. Verify the download first (see
 > below), then:
@@ -132,6 +134,12 @@ npm install
 npm run tauri dev       # run the app in development
 npm run tauri build     # production installer for the current OS
 ```
+
+The installer contains the command-line tool (a Tauri sidecar, `externalBin`). `npm run tauri …` builds it first with
+`scripts/prepare-sidecar.mjs`, which puts `src-tauri/binaries/worktree-explorer-cli-<target triple>` in place (the folder is not
+committed). `npm run tauri dev` builds it only when it is missing, so run `npm run sidecar` after changing the CLI. A plain
+`cargo check`, Clippy or `cargo test` needs no extra step: a debug build stages a small stand-in file, which Settings reports as "did not
+run". A release build never does; it stops and tells you to run the script, so an installer cannot ship a stand-in.
 
 Installers land in `target/release/bundle/`:
 
@@ -318,12 +326,6 @@ Ideas that are not built yet, roughly in the order they would be useful:
 
 - **More settings.** The app's Settings page only registers the MCP server so far (Settings → Register with Claude Code). More options (for example the folders it scans,
   how it checks for stale refs, and what it asks before a cleanup).
-- **Ship the command-line tool with the app.** Settings → Register with Claude Code asks for a path to `worktree-explorer-cli` because the app does not
-  bundle it. Bundling it as a sidecar (`externalBin`) would replace that path field with a check: find the bundled copy (or one on `PATH`), confirm the
-  exact file name, that `--version` runs and matches the app, and show the result; Register stays off until it passes. A path override would stay under
-  an Advanced option for a CLI you built yourself. It needs the release build to produce the CLI for each platform, macOS signing and notarisation to cover
-  the extra binary, `.exe` handling checked on Windows, and a way to re-register when an update moves the app. A bundled copy sits outside every
-  repository, so it passes the existing planted-program checks.
 - **AI settings: pick the agent.** **Fix with Claude…** only starts Claude Code. The settings page would let you choose the command-line agent
   it starts (Claude Code, Codex, or any other agent CLI you name) and how its prompt is passed to it. Whatever is chosen would still be launched
   the way `src-tauri/src/claude.rs` launches Claude Code today: a program found on an absolute path, every value quoted for the platform, and the

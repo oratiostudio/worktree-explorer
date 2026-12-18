@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button, Checkbox, FormControl, TextInput } from "@primer/react";
-import type { McpStatus } from "../lib/types";
+import type { CliCheck, McpStatus } from "../lib/types";
 import { api, isDesktop } from "../lib/api";
 
-const CLI_KEY = "wte.mcpCli";
+// Only a tool picked by hand is remembered; the key differs from the one older versions used, which always held a path.
+const CLI_KEY = "wte.mcpCliOverride";
 
 /** Settings: connect the worktree-explorer MCP server to Claude Code. Registering runs `claude mcp add` only when clicked. */
 export function Settings({ root, home, repos }: { root: string; home: string; repos: string[] }) {
   const [status, setStatus] = useState<McpStatus | null>(null);
+  const [check, setCheck] = useState<CliCheck | null>(null);
   const [cliRaw, setCli] = useState(() => localStorage.getItem(CLI_KEY) ?? "");
-  const cli = cliRaw.trim();
+  const cli = cliRaw.trim(); // empty: use the command-line tool that ships with the app
   const [scanRaw, setScan] = useState(root);
   // home arrives after the first render: default the folder to ~/code once it is known and nothing is set
   useEffect(() => { if (home && home !== "~") setScan((s) => s || `${home}/code`); }, [home]);
@@ -22,21 +24,23 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
 
   const refresh = useCallback(() => api.mcpStatus().then(setStatus).catch(() => setStatus(null)), []);
   useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { api.mcpCliCheck().then(setCheck).catch((e) => setCheck({ ok: false, path: null, version: null, problem: String(e) })); }, []);
+  const cliReady = !!cli || !!check?.ok;
 
   // the exact command, shown before anything runs
   useEffect(() => {
     setDone(null);
-    if (!cli || !scan) { setPreview(null); setProblem(null); return; }
+    if (!cliReady || !scan) { setPreview(null); setProblem(null); return; }
     let live = true;
     api.mcpPreview(cli, scan, writes, repos).then((p) => live && (setPreview(p), setProblem(null)), (e) => live && (setPreview(null), setProblem(String(e))));
     return () => { live = false; };
-  }, [cli, scan, writes, repos]);
+  }, [cli, cliReady, scan, writes, repos]);
 
   const register = async () => {
     setBusy(true); setDone(null);
     try {
       const ran = await api.mcpRegister(cli, scan, writes, !!status?.registered, repos);
-      localStorage.setItem(CLI_KEY, cli);
+      if (cli) localStorage.setItem(CLI_KEY, cli); else localStorage.removeItem(CLI_KEY);
       setDone(`Registered. Ran: ${ran}`); setProblem(null);
     } catch (e) { setProblem(String(e)); }
     finally { setBusy(false); refresh(); }
@@ -59,14 +63,24 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
         <div className="flash info">Registered{status.allowWrites ? " with the write tools on" : ", read-only"}. <span className="mono">{status.command} mcp --root {status.root}</span></div>
       )}
 
-      <FormControl className="field">
-        <FormControl.Label>Path to worktree-explorer-cli</FormControl.Label>
-        <div style={{ display: "flex", gap: 8 }}>
-          <div style={{ flex: 1 }}><TextInput block value={cliRaw} onChange={(e) => setCli(e.target.value)} placeholder="/absolute/path/to/worktree-explorer-cli" /></div>
-          <Button onClick={() => pick(setCli, "file")} disabled={!isDesktop}>Browse…</Button>
-        </div>
-        <FormControl.Caption>Build or download it separately; it is not bundled with the app.</FormControl.Caption>
-      </FormControl>
+      {!cli && check && (check.ok
+        ? <div className="flash info">Command-line tool: <b>ships with the app</b>, version {check.version}, runs. <span className="mono">{check.path}</span></div>
+        : <div className="flash err">{check.problem}</div>)}
+      {!cli && status?.registered && check?.ok && status.command !== check.path && (
+        <div className="flash warn">The registered command points somewhere else than this app’s own copy (the app may have moved or been updated). Use Replace registration to point it here.</div>
+      )}
+
+      <details className="field" open={!!cli}>
+        <summary>Advanced: use a command-line tool of your own</summary>
+        <FormControl className="field">
+          <FormControl.Label>Path to worktree-explorer-cli</FormControl.Label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ flex: 1 }}><TextInput block value={cliRaw} onChange={(e) => setCli(e.target.value)} placeholder="/absolute/path/to/worktree-explorer-cli" /></div>
+            <Button onClick={() => pick(setCli, "file")} disabled={!isDesktop}>Browse…</Button>
+          </div>
+          <FormControl.Caption>Leave empty to use the one that ships with the app. A tool you pick must sit outside your scanned folders and repositories, and is not run to check it.</FormControl.Caption>
+        </FormControl>
+      </details>
 
       <FormControl className="field">
         <FormControl.Label>Folder to scan for repositories</FormControl.Label>

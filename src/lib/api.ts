@@ -1,4 +1,4 @@
-import type { ActionResult, ClaudeLaunch, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, ClaudeLaunch, CliCheck, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -57,6 +57,7 @@ export const api = {
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
   fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
   mcpStatus: () => (inTauri ? invoke<McpStatus>("mcp_status") : Promise.resolve<McpStatus>({ claudeFound: false, registered: false, command: null, root: null, allowWrites: false })),
+  mcpCliCheck: () => (inTauri ? invoke<CliCheck>("mcp_cli_check") : Promise.resolve<CliCheck>({ ok: false, path: null, version: null, problem: "Checking the command-line tool needs the desktop app." })),
   mcpPreview: (cli: string, root: string, allowWrites: boolean, repos: string[]) => (inTauri ? invoke<string>("mcp_preview", { cli, root, allowWrites, repos }) : needsDesktopSettings<string>()),
   mcpRegister: (cli: string, root: string, allowWrites: boolean, replace: boolean, repos: string[]) =>
     inTauri ? invoke<string>("mcp_register", { cli, root, allowWrites, replace, repos }) : needsDesktopSettings<string>(),
