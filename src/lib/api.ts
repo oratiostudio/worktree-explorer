@@ -57,9 +57,9 @@ export const api = {
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
   fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
   mcpStatus: () => (inTauri ? invoke<McpStatus>("mcp_status") : Promise.resolve<McpStatus>({ claudeFound: false, registered: false, command: null, root: null, allowWrites: false })),
-  mcpPreview: (cli: string, root: string, allowWrites: boolean) => (inTauri ? invoke<string>("mcp_preview", { cli, root, allowWrites }) : needsDesktopSettings<string>()),
-  mcpRegister: (cli: string, root: string, allowWrites: boolean, replace: boolean) =>
-    inTauri ? invoke<string>("mcp_register", { cli, root, allowWrites, replace }) : needsDesktopSettings<string>(),
+  mcpPreview: (cli: string, root: string, allowWrites: boolean, repos: string[]) => (inTauri ? invoke<string>("mcp_preview", { cli, root, allowWrites, repos }) : needsDesktopSettings<string>()),
+  mcpRegister: (cli: string, root: string, allowWrites: boolean, replace: boolean, repos: string[]) =>
+    inTauri ? invoke<string>("mcp_register", { cli, root, allowWrites, replace, repos }) : needsDesktopSettings<string>(),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
   fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
   homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),

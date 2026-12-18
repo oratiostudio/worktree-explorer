@@ -126,6 +126,10 @@ async fn fix_with_claude(repo: String) -> Result<claude::Launch, String> {
     blocking(move || claude::fix_with_claude(&repo)).await?
 }
 
+fn paths(v: Vec<String>) -> Vec<std::path::PathBuf> {
+    v.into_iter().map(std::path::PathBuf::from).collect()
+}
+
 /// Whether the worktree-explorer MCP server is registered with Claude Code (read from its user config file; nothing is started).
 #[tauri::command]
 async fn mcp_status() -> Result<mcp_setup::Status, String> {
@@ -134,14 +138,14 @@ async fn mcp_status() -> Result<mcp_setup::Status, String> {
 
 /// The exact `claude mcp add` command Register would run, so the user sees it first. Runs nothing.
 #[tauri::command]
-async fn mcp_preview(cli: String, root: String, allow_writes: bool) -> Result<String, String> {
-    blocking(move || mcp_setup::preview(&cli, &root, allow_writes)).await?
+async fn mcp_preview(cli: String, root: String, allow_writes: bool, repos: Vec<String>) -> Result<String, String> {
+    blocking(move || mcp_setup::preview(&cli, &root, allow_writes, &paths(repos))).await?
 }
 
 /// Registers the MCP server with Claude Code (`claude mcp add`, user scope). Only runs when the user clicks Register.
 #[tauri::command]
-async fn mcp_register(cli: String, root: String, allow_writes: bool, replace: bool) -> Result<String, String> {
-    blocking(move || mcp_setup::register(&cli, &root, allow_writes, replace)).await?
+async fn mcp_register(cli: String, root: String, allow_writes: bool, replace: bool, repos: Vec<String>) -> Result<String, String> {
+    blocking(move || mcp_setup::register(&cli, &root, allow_writes, replace, &paths(repos))).await?
 }
 
 #[tauri::command]

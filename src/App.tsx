@@ -47,7 +47,7 @@ export default function App() {
             </nav>
             <main className="main">
               {settings ? (
-                <Settings root={r.root} home={r.home} />
+                <Settings root={r.root} home={r.home} repos={r.repos.map((x) => x.path)} />
               ) : selected === null || !r.repos.some((x) => x.path === selected) ? (
                 <Overview repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} manual={r.manual} onChooseRoot={r.chooseRoot} onRemove={r.removeRepo} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
               ) : cur?.data ? (

@@ -5,8 +5,8 @@
 //! as its own argument, so no quoting is needed to run it; the command shown to the user is quoted for reading and copying only.
 //!
 //! Inputs are checked first: the CLI must be an existing file named exactly `worktree-explorer-cli` (`.exe` on Windows) at an absolute
-//! path outside the scan folder, the scan root an existing absolute folder, and neither may hold a control character. `claude` is
-//! not run from inside the scan folder either. The write tools (`--allow-writes`) are added only when asked for.
+//! path outside the scan folder and the repositories the app shows, the scan root an existing absolute folder, and neither may hold a control character. `claude` is
+//! not run from inside them either. The write tools (`--allow-writes`) are added only when asked for.
 //! Whether the server is registered is read from Claude's config file; nothing is started to find out.
 
 use serde::Serialize;
@@ -59,7 +59,7 @@ pub fn status() -> Status {
 }
 
 /// The CLI file and scan folder, checked.
-fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
+fn validate(cli: &str, root: &str, repos: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
     if cli.chars().chain(root.chars()).any(char::is_control) {
         return Err("a path cannot contain a control character or a line break".into());
     }
@@ -74,8 +74,8 @@ fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
         return Err(format!("{} is not a folder", root.display()));
     }
     // a program inside the scanned folders could have been planted by a repository that was cloned there
-    if could_be_planted(&cli, &root) {
-        return Err(format!("{} is inside the folder to scan or a git repository, where a clone could have put it; keep the program outside them", cli.display()));
+    if could_be_planted(&cli, &root, repos) {
+        return Err(format!("{} is inside the folder to scan or a repository shown in the app, where a clone could have put it; keep the program outside them", cli.display()));
     }
     Ok((cli, root))
 }
@@ -86,18 +86,10 @@ fn inside(path: &Path, folder: &Path) -> bool {
     real(path).starts_with(real(folder))
 }
 
-/// Whether `path` lies in a git work tree (a folder with `.git` above it: a clone, a linked worktree or a manual repository), after
-/// resolving links and `..`. A work tree rooted at one of `homes` is not counted, so a dotfiles repository in the home folder does not
-/// block `~/.local/bin`.
-fn in_git_work_tree(path: &Path, homes: &[PathBuf]) -> bool {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let homes: Vec<PathBuf> = homes.iter().map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.clone())).collect();
-    real.ancestors().skip(1).any(|dir| dir.join(".git").exists() && !homes.iter().any(|h| h == dir))
-}
-
-/// A program that a cloned repository could have planted: inside the scan folder or inside any git work tree.
-fn could_be_planted(program: &Path, root: &Path) -> bool {
-    inside(program, root) || in_git_work_tree(program, &crate::claude::homes())
+/// A program that a cloned repository could have planted: inside the scan folder or inside a repository the app knows (`repos`, which
+/// includes the ones added by hand). Not every `.git` on disk counts: Homebrew's own folder is a git repository, and `claude` lives in it.
+fn could_be_planted(program: &Path, root: &Path, repos: &[PathBuf]) -> bool {
+    inside(program, root) || repos.iter().any(|r| inside(program, r))
 }
 
 fn add_args(cli: &Path, root: &Path, allow_writes: bool) -> Vec<OsString> {
@@ -122,8 +114,8 @@ fn display(args: &[OsString]) -> String {
     std::iter::once("claude".to_string()).chain(args.iter().map(|a| word(&a.to_string_lossy()))).collect::<Vec<_>>().join(" ")
 }
 
-pub fn preview(cli: &str, root: &str, allow_writes: bool) -> Result<String, String> {
-    let (cli, root) = validate(cli, root)?;
+pub fn preview(cli: &str, root: &str, allow_writes: bool, repos: &[PathBuf]) -> Result<String, String> {
+    let (cli, root) = validate(cli, root, repos)?;
     Ok(display(&add_args(&cli, &root, allow_writes)))
 }
 
@@ -169,10 +161,10 @@ fn run(claude: &Path, args: &[OsString]) -> Result<(), String> {
     Err(format!("claude mcp failed ({status}){}", if text.is_empty() { String::new() } else { format!(": {text}") }))
 }
 
-fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool) -> Result<String, String> {
-    let (cli, root) = validate(cli, root)?;
-    if could_be_planted(claude, &root) {
-        return Err(format!("{} is inside the folder to scan or a git repository, so it was not run", claude.display()));
+fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool, repos: &[PathBuf]) -> Result<String, String> {
+    let (cli, root) = validate(cli, root, repos)?;
+    if could_be_planted(claude, &root, repos) {
+        return Err(format!("{} is inside the folder to scan or a repository shown in the app, so it was not run", claude.display()));
     }
     if registered && !replace {
         return Err(format!("{NAME} is already registered; choose Replace to register it again"));
@@ -186,9 +178,9 @@ fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replac
 }
 
 /// Register the server. When it is already registered, only with `replace`, which removes the old entry first. Returns the command run.
-pub fn register(cli: &str, root: &str, allow_writes: bool, replace: bool) -> Result<String, String> {
+pub fn register(cli: &str, root: &str, allow_writes: bool, replace: bool, repos: &[PathBuf]) -> Result<String, String> {
     let claude = crate::claude::find_claude().ok_or("Claude Code (claude) was not found on this computer")?;
-    register_via(&claude, cli, root, allow_writes, replace, status().registered)
+    register_via(&claude, cli, root, allow_writes, replace, status().registered, repos)
 }
 
 #[cfg(test)]
@@ -228,31 +220,31 @@ mod tests {
         let root = d.join("code");
         std::fs::create_dir_all(&root).unwrap();
         let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
-        assert!(validate(&c, &r).is_ok());
-        assert!(validate("worktree-explorer-cli", &r).is_err(), "relative CLI path");
-        assert!(validate(&c, "code").is_err(), "relative root");
-        assert!(validate(&c, &format!("{r}\nmcp")).is_err(), "line break");
-        assert!(validate(&format!("{c}\0"), &r).is_err(), "NUL");
-        assert!(validate(&d.join("missing").to_string_lossy(), &r).is_err(), "missing file");
+        assert!(validate(&c, &r, &[]).is_ok());
+        assert!(validate("worktree-explorer-cli", &r, &[]).is_err(), "relative CLI path");
+        assert!(validate(&c, "code", &[]).is_err(), "relative root");
+        assert!(validate(&c, &format!("{r}\nmcp"), &[]).is_err(), "line break");
+        assert!(validate(&format!("{c}\0"), &r, &[]).is_err(), "NUL");
+        assert!(validate(&d.join("missing").to_string_lossy(), &r, &[]).is_err(), "missing file");
         let other = d.join("some-other-tool");
         std::fs::write(&other, "").unwrap();
-        assert!(validate(&other.to_string_lossy(), &r).is_err(), "only the worktree-explorer CLI is registered");
-        assert!(validate(&c, &c).is_err(), "root must be a folder");
+        assert!(validate(&other.to_string_lossy(), &r, &[]).is_err(), "only the worktree-explorer CLI is registered");
+        assert!(validate(&c, &c, &[]).is_err(), "root must be a folder");
         // only the exact file name, not another extension of it
         for name in ["worktree-explorer-cli.sh", "worktree-explorer-cli.py", "worktree-explorer-cli.bak", "worktree-explorer-cli2"] {
             let f = d.join(name);
             std::fs::write(&f, "").unwrap();
-            assert!(validate(&f.to_string_lossy(), &r).is_err(), "{name}");
+            assert!(validate(&f.to_string_lossy(), &r, &[]).is_err(), "{name}");
         }
         // a program inside the scan folder (where a cloned repository could plant one) is refused, also through `..` and a link
         let planted = fake_cli(&{ let p = root.join("repo"); std::fs::create_dir_all(&p).unwrap(); p });
-        assert!(validate(&planted.to_string_lossy(), &r).is_err(), "inside the scan folder");
-        assert!(validate(&root.join("repo/../repo").join(CLI_FILE).to_string_lossy(), &r).is_err(), "through ..");
+        assert!(validate(&planted.to_string_lossy(), &r, &[]).is_err(), "inside the scan folder");
+        assert!(validate(&root.join("repo/../repo").join(CLI_FILE).to_string_lossy(), &r, &[]).is_err(), "through ..");
         #[cfg(unix)]
         {
             let link = d.join("link");
             std::os::unix::fs::symlink(root.join("repo"), &link).unwrap();
-            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r).is_err(), "through a link");
+            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r, &[]).is_err(), "through a link");
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -264,44 +256,39 @@ mod tests {
         let root = d.join("my code's");
         std::fs::create_dir_all(&root).unwrap();
         let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
-        let ro = preview(&c, &r, false).unwrap();
+        let ro = preview(&c, &r, false, &[]).unwrap();
         assert!(ro.starts_with("claude mcp add --scope user worktree-explorer -- ") && !ro.contains("--allow-writes"), "{ro}");
         assert!(ro.contains("my code'\\''s'"), "{ro}");
-        assert!(preview(&c, &r, true).unwrap().ends_with(" --allow-writes"));
+        assert!(preview(&c, &r, true, &[]).unwrap().ends_with(" --allow-writes"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_program_inside_any_git_work_tree_is_refused_even_outside_the_scan_folder() {
-        let d = tmp("worktree");
+    fn a_program_inside_a_known_repository_is_refused_but_a_homebrew_style_git_folder_is_not() {
+        let d = tmp("known");
         let (root, repo) = (d.join("code"), d.join("elsewhere/repo"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("tools")).unwrap();
-        let r = root.to_string_lossy().to_string();
+        let (r, known) = (root.to_string_lossy().to_string(), vec![repo.clone()]);
         let planted = fake_cli(&repo.join("tools"));
-        assert!(validate(&planted.to_string_lossy(), &r).is_err(), "inside a repository outside the scan folder");
-        assert!(validate(&repo.join("tools/../tools").join(CLI_FILE).to_string_lossy(), &r).is_err(), "through ..");
+        assert!(validate(&planted.to_string_lossy(), &r, &known).is_err(), "inside a repository the app knows, outside the scan folder");
+        assert!(validate(&repo.join("tools/../tools").join(CLI_FILE).to_string_lossy(), &r, &known).is_err(), "through ..");
         #[cfg(unix)]
         {
             let link = d.join("link");
             std::os::unix::fs::symlink(repo.join("tools"), &link).unwrap();
-            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r).is_err(), "through a link");
+            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r, &known).is_err(), "through a link");
         }
-        // a linked worktree has a `.git` file, not a folder
-        let linked = d.join("wt");
-        std::fs::create_dir_all(&linked).unwrap();
-        std::fs::write(linked.join(".git"), "gitdir: /x").unwrap();
-        let in_linked = fake_cli(&linked);
-        assert!(validate(&in_linked.to_string_lossy(), &r).is_err(), "inside a linked worktree");
-        // outside every work tree and the scan folder: accepted
-        let bin = d.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        assert!(validate(&fake_cli(&bin).to_string_lossy(), &r).is_ok());
-        // a work tree rooted at the home folder (a dotfiles repository) does not block programs under it
-        std::fs::create_dir_all(d.join(".git")).unwrap();
-        assert!(in_git_work_tree(&bin.join(CLI_FILE), &[]), "counted when it is not the home folder");
-        assert!(!in_git_work_tree(&bin.join(CLI_FILE), std::slice::from_ref(&d)), "not counted when it is the home folder");
+        // a git folder the app does not know (Homebrew's /opt/homebrew is one) does not block its programs
+        let brew = d.join("opt/homebrew");
+        std::fs::create_dir_all(brew.join(".git")).unwrap();
+        std::fs::create_dir_all(brew.join("Caskroom/claude-code/1.0")).unwrap();
+        let in_brew = fake_cli(&brew.join("Caskroom/claude-code/1.0"));
+        assert!(validate(&in_brew.to_string_lossy(), &r, &known).is_ok(), "a CLI under a Homebrew-style prefix");
+        assert!(!could_be_planted(&brew.join("Caskroom/claude-code/1.0/claude"), &root, &known), "claude under it");
+        assert!(could_be_planted(&repo.join("tools/claude"), &root, &known), "claude in a known repository");
+        assert!(could_be_planted(&root.join("x/claude"), &root, &known), "claude in the scan folder");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -325,7 +312,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (claude, out) = fake_claude(&d, false);
         let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
-        register_via(&claude, &c, &r, true, false, false).unwrap();
+        register_via(&claude, &c, &r, true, false, false, &[]).unwrap();
         let lines: Vec<String> = std::fs::read_to_string(&out).unwrap().lines().map(String::from).collect();
         assert_eq!(lines, ["--call", "mcp", "add", "--scope", "user", NAME, "--", &c, "mcp", "--root", &r, "--allow-writes"]);
         assert!(!d.join("pwned").exists() && !root.join("pwned").exists());
@@ -341,9 +328,9 @@ mod tests {
         let root = d.join("code");
         std::fs::create_dir_all(&root).unwrap();
         let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
-        assert!(register_via(&claude, &c, &r, false, false, true).is_err());
+        assert!(register_via(&claude, &c, &r, false, false, true, &[]).is_err());
         assert!(!out.exists(), "refused before running anything");
-        register_via(&claude, &c, &r, false, true, true).unwrap();
+        register_via(&claude, &c, &r, false, true, true, &[]).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         let calls: Vec<&str> = text.split("--call\n").filter(|s| !s.is_empty()).collect();
         assert_eq!(calls.len(), 2);
@@ -360,8 +347,8 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let (claude, out) = fake_claude(&repo, false);
-        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false).unwrap_err();
-        assert!(err.contains("inside the folder to scan or a git repository") && !out.exists(), "{err}");
+        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false, &[]).unwrap_err();
+        assert!(err.contains("inside the folder to scan or a repository shown in the app") && !out.exists(), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -373,7 +360,7 @@ mod tests {
         let (claude, _) = fake_claude(&d, true);
         let root = d.join("code");
         std::fs::create_dir_all(&root).unwrap();
-        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false).unwrap_err();
+        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false, &[]).unwrap_err();
         assert!(err.contains("boom"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -383,7 +370,7 @@ mod tests {
     #[ignore = "edits the user's Claude Code config"]
     fn registers_with_real_claude() {
         let (cli, root) = (std::env::var("CLI").expect("set CLI"), std::env::var("ROOT").expect("set ROOT"));
-        let ran = register(&cli, &root, false, status().registered).unwrap();
+        let ran = register(&cli, &root, false, status().registered, &[]).unwrap();
         println!("{ran}");
         let s = status();
         assert!(s.registered && !s.allow_writes, "{s:?}");
