@@ -4,8 +4,9 @@
 //! the user clicks Register. It never touches a repository. Nothing goes through a shell: `claude` is started directly with every value
 //! as its own argument, so no quoting is needed to run it; the command shown to the user is quoted for reading and copying only.
 //!
-//! Inputs are checked first: the CLI must be an existing file named `worktree-explorer-cli` at an absolute path, the scan root an
-//! existing absolute folder, and neither may hold a control character. The write tools (`--allow-writes`) are added only when asked for.
+//! Inputs are checked first: the CLI must be an existing file named exactly `worktree-explorer-cli` (`.exe` on Windows) at an absolute
+//! path outside the scan folder, the scan root an existing absolute folder, and neither may hold a control character. `claude` is
+//! not run from inside the scan folder either. The write tools (`--allow-writes`) are added only when asked for.
 //! Whether the server is registered is read from Claude's config file; nothing is started to find out.
 
 use serde::Serialize;
@@ -15,7 +16,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "worktree-explorer";
-const CLI_STEM: &str = "worktree-explorer-cli";
+/// The CLI's exact file name: no other extension (a `.sh` or `.py` of that stem is not accepted); `.exe` only on Windows.
+const CLI_FILE: &str = if cfg!(windows) { "worktree-explorer-cli.exe" } else { "worktree-explorer-cli" };
 const LIMIT: Duration = Duration::from_secs(20);
 const MAX_MESSAGE: usize = 300;
 
@@ -65,13 +67,23 @@ fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
     if !cli.is_absolute() || !root.is_absolute() {
         return Err("both paths must be absolute".into());
     }
-    if cli.file_stem().and_then(|s| s.to_str()) != Some(CLI_STEM) || !cli.is_file() {
-        return Err(format!("{} is not a {CLI_STEM} program", cli.display()));
+    if cli.file_name().and_then(|s| s.to_str()) != Some(CLI_FILE) || !cli.is_file() {
+        return Err(format!("{} is not a {CLI_FILE} program", cli.display()));
     }
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
+    // a program inside the scanned folders could have been planted by a repository that was cloned there
+    if inside(&cli, &root) {
+        return Err(format!("{} is inside the folder to scan, where a cloned repository could have put it; keep the program outside it", cli.display()));
+    }
     Ok((cli, root))
+}
+
+/// Whether `path` is within `folder`, after resolving links and `..`.
+fn inside(path: &Path, folder: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(path).starts_with(real(folder))
 }
 
 fn add_args(cli: &Path, root: &Path, allow_writes: bool) -> Vec<OsString> {
@@ -145,6 +157,9 @@ fn run(claude: &Path, args: &[OsString]) -> Result<(), String> {
 
 fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool) -> Result<String, String> {
     let (cli, root) = validate(cli, root)?;
+    if inside(claude, &root) {
+        return Err(format!("{} is inside the folder to scan, so it was not run", claude.display()));
+    }
     if registered && !replace {
         return Err(format!("{NAME} is already registered; choose Replace to register it again"));
     }
@@ -196,7 +211,9 @@ mod tests {
     fn inputs_are_checked_before_anything_runs() {
         let d = tmp("validate");
         let cli = fake_cli(&d);
-        let (c, r) = (cli.to_string_lossy().to_string(), d.to_string_lossy().to_string());
+        let root = d.join("code");
+        std::fs::create_dir_all(&root).unwrap();
+        let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
         assert!(validate(&c, &r).is_ok());
         assert!(validate("worktree-explorer-cli", &r).is_err(), "relative CLI path");
         assert!(validate(&c, "code").is_err(), "relative root");
@@ -207,6 +224,22 @@ mod tests {
         std::fs::write(&other, "").unwrap();
         assert!(validate(&other.to_string_lossy(), &r).is_err(), "only the worktree-explorer CLI is registered");
         assert!(validate(&c, &c).is_err(), "root must be a folder");
+        // only the exact file name, not another extension of it
+        for name in ["worktree-explorer-cli.sh", "worktree-explorer-cli.py", "worktree-explorer-cli.bak", "worktree-explorer-cli2"] {
+            let f = d.join(name);
+            std::fs::write(&f, "").unwrap();
+            assert!(validate(&f.to_string_lossy(), &r).is_err(), "{name}");
+        }
+        // a program inside the scan folder (where a cloned repository could plant one) is refused, also through `..` and a link
+        let planted = fake_cli(&{ let p = root.join("repo"); std::fs::create_dir_all(&p).unwrap(); p });
+        assert!(validate(&planted.to_string_lossy(), &r).is_err(), "inside the scan folder");
+        assert!(validate(&root.join("repo/../repo").join(CLI_FILE).to_string_lossy(), &r).is_err(), "through ..");
+        #[cfg(unix)]
+        {
+            let link = d.join("link");
+            std::os::unix::fs::symlink(root.join("repo"), &link).unwrap();
+            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r).is_err(), "through a link");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -257,7 +290,9 @@ mod tests {
         let d = tmp("replace");
         let cli = fake_cli(&d);
         let (claude, out) = fake_claude(&d, false);
-        let (c, r) = (cli.to_string_lossy().to_string(), d.to_string_lossy().to_string());
+        let root = d.join("code");
+        std::fs::create_dir_all(&root).unwrap();
+        let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
         assert!(register_via(&claude, &c, &r, false, false, true).is_err());
         assert!(!out.exists(), "refused before running anything");
         register_via(&claude, &c, &r, false, true, true).unwrap();
@@ -270,11 +305,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_claude_inside_the_scan_folder_is_not_run() {
+        let d = tmp("plantedclaude");
+        let cli = fake_cli(&d);
+        let root = d.join("code");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (claude, out) = fake_claude(&repo, false);
+        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false).unwrap_err();
+        assert!(err.contains("inside the folder to scan") && !out.exists(), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_failing_claude_is_reported_with_its_message() {
         let d = tmp("fail");
         let cli = fake_cli(&d);
         let (claude, _) = fake_claude(&d, true);
-        let err = register_via(&claude, &cli.to_string_lossy(), &d.to_string_lossy(), false, false, false).unwrap_err();
+        let root = d.join("code");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false).unwrap_err();
         assert!(err.contains("boom"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }

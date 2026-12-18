@@ -80,8 +80,9 @@ plain `superseded`.
 
 **Settings → Register with Claude Code** runs `claude mcp add --scope user worktree-explorer -- <cli> mcp --root <folder>`, and only when you click
 it. That adds one entry to Claude Code's own user config; it touches no repository. `claude` is found the way **Fix with Claude…** finds it and is
-started directly, with each value as its own argument and no shell. The command is shown before it runs. The CLI must be an existing file named
-`worktree-explorer-cli` at an absolute path, the folder an existing absolute folder, and neither may contain a control character. The write tools
+started directly, with each value as its own argument and no shell. The command is shown before it runs. The CLI must be an existing file named exactly
+`worktree-explorer-cli` (`.exe` on Windows, no other extension) at an absolute path outside the scan folder, so a program planted by a cloned
+repository is refused; `claude` is not run from inside the scan folder either. The folder must be an existing absolute folder, and neither path may contain a control character. The write tools
 (`--allow-writes`) are added only if you tick the box. An existing entry is replaced only when you choose to; the app reads Claude's config file to
 tell (it starts nothing). The command runs in your home folder, for at most 20 seconds.
 
