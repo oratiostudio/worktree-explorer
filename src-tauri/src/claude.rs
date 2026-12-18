@@ -54,7 +54,7 @@ pub fn prompt(name: &str) -> String {
 
 /// The first `claude` in the absolute folders of `path_var`, then in the usual install folders under each of `homes`. Only the program itself is
 /// taken on Windows (`claude.exe`): a `.cmd` wrapper would put the prompt through `cmd.exe`'s own parsing.
-fn find_claude_in(path_var: &OsStr, homes: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn find_claude_in(path_var: &OsStr, homes: &[PathBuf]) -> Option<PathBuf> {
     let name = if cfg!(windows) { "claude.exe" } else { "claude" };
     let mut dirs: Vec<PathBuf> = std::env::split_paths(path_var).collect();
     for h in homes {
@@ -64,8 +64,13 @@ fn find_claude_in(path_var: &OsStr, homes: &[PathBuf]) -> Option<PathBuf> {
     dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// The `claude` program on this computer, by the same search `fix_with_claude` uses.
+pub(crate) fn find_claude() -> Option<PathBuf> {
+    find_claude_in(&std::env::var_os("PATH").unwrap_or_default(), &homes())
+}
+
 /// The user's home folders: `HOME` and, where it is set (Windows), `USERPROFILE`, which a shell's own `HOME` can differ from.
-fn homes() -> Vec<PathBuf> {
+pub(crate) fn homes() -> Vec<PathBuf> {
     ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(PathBuf::from).filter(|p| p.is_absolute()).collect()
 }
 

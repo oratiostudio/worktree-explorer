@@ -4211,6 +4211,7 @@ name = "worktree-explorer"
 version = "0.3.1"
 dependencies = [
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

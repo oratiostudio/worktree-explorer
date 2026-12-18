@@ -1,0 +1,94 @@
+import { useCallback, useEffect, useState } from "react";
+import { Button, Checkbox, FormControl, TextInput } from "@primer/react";
+import type { McpStatus } from "../lib/types";
+import { api, isDesktop } from "../lib/api";
+
+const CLI_KEY = "wte.mcpCli";
+
+/** Settings: connect the worktree-explorer MCP server to Claude Code. Registering runs `claude mcp add` only when clicked. */
+export function Settings({ root, home }: { root: string; home: string }) {
+  const [status, setStatus] = useState<McpStatus | null>(null);
+  const [cliRaw, setCli] = useState(() => localStorage.getItem(CLI_KEY) ?? "");
+  const cli = cliRaw.trim();
+  const [scanRaw, setScan] = useState(root);
+  // home arrives after the first render: default the folder to ~/code once it is known and nothing is set
+  useEffect(() => { if (home && home !== "~") setScan((s) => s || `${home}/code`); }, [home]);
+  const scan = scanRaw.trim();
+  const [writes, setWrites] = useState(false);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(() => api.mcpStatus().then(setStatus).catch(() => setStatus(null)), []);
+  useEffect(() => { refresh(); }, [refresh]);
+
+  // the exact command, shown before anything runs
+  useEffect(() => {
+    setDone(null);
+    if (!cli || !scan) { setPreview(null); setProblem(null); return; }
+    let live = true;
+    api.mcpPreview(cli, scan, writes).then((p) => live && (setPreview(p), setProblem(null)), (e) => live && (setPreview(null), setProblem(String(e))));
+    return () => { live = false; };
+  }, [cli, scan, writes]);
+
+  const register = async () => {
+    setBusy(true); setDone(null);
+    try {
+      const ran = await api.mcpRegister(cli, scan, writes, !!status?.registered);
+      localStorage.setItem(CLI_KEY, cli);
+      setDone(`Registered. Ran: ${ran}`); setProblem(null);
+    } catch (e) { setProblem(String(e)); }
+    finally { setBusy(false); refresh(); }
+  };
+
+  const pick = async (set: (v: string) => void, kind: "file" | "folder") => {
+    const p = await (kind === "file" ? api.pickFile() : api.pickFolder());
+    if (p) set(p);
+  };
+
+  return (
+    <div style={{ maxWidth: 760 }}>
+      <h2 style={{ marginTop: 0 }}>Settings</h2>
+      <h3>MCP server for Claude Code</h3>
+      <p className="muted">Lets Claude Code read your repositories through <b>worktree-explorer-cli</b>, which <b>Fix with Claude…</b> relies on. Register adds one entry to Claude Code’s own user settings by running <code>claude mcp add</code>. This app changes nothing else.</p>
+
+      {!isDesktop && <div className="flash warn">Registering needs the desktop app (npm run tauri dev).</div>}
+      {status && !status.claudeFound && <div className="flash warn">Claude Code (<code>claude</code>) was not found on this computer, so it cannot be registered here. <a href="https://claude.com/claude-code">Get Claude Code</a>.</div>}
+      {status?.registered && (
+        <div className="flash info">Registered{status.allowWrites ? " with the write tools on" : ", read-only"}. <span className="mono">{status.command} mcp --root {status.root}</span></div>
+      )}
+
+      <FormControl className="field">
+        <FormControl.Label>Path to worktree-explorer-cli</FormControl.Label>
+        <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ flex: 1 }}><TextInput block value={cliRaw} onChange={(e) => setCli(e.target.value)} placeholder="/absolute/path/to/worktree-explorer-cli" /></div>
+          <Button onClick={() => pick(setCli, "file")} disabled={!isDesktop}>Browse…</Button>
+        </div>
+        <FormControl.Caption>Build or download it separately; it is not bundled with the app.</FormControl.Caption>
+      </FormControl>
+
+      <FormControl className="field">
+        <FormControl.Label>Folder to scan for repositories</FormControl.Label>
+        <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ flex: 1 }}><TextInput block value={scanRaw} onChange={(e) => setScan(e.target.value)} placeholder="/absolute/path/to/your/code" /></div>
+          <Button onClick={() => pick(setScan, "folder")} disabled={!isDesktop}>Browse…</Button>
+        </div>
+      </FormControl>
+
+      <FormControl className="field">
+        <Checkbox checked={writes} onChange={(e) => setWrites(e.target.checked)} />
+        <FormControl.Label>Allow Claude to remove worktrees and branches (<code>--allow-writes</code>)</FormControl.Label>
+        <FormControl.Caption>Off by default: the tools can only read. When on, Claude can remove rows you approve; each removal is still re-checked and can be refused.</FormControl.Caption>
+      </FormControl>
+
+      {preview && <><div className="muted">This will run:</div><pre className="mono" style={{ whiteSpace: "pre-wrap", margin: "4px 0 12px" }}>{preview}</pre></>}
+      {problem && <div className="flash err">{problem}</div>}
+      {done && <div className="flash info">{done}</div>}
+
+      <Button variant="primary" onClick={register} disabled={busy || !isDesktop || !status?.claudeFound || !preview}>
+        {busy ? "Registering…" : status?.registered ? "Replace registration" : "Register with Claude Code"}
+      </Button>
+    </div>
+  );
+}

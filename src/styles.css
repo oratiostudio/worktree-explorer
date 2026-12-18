@@ -137,3 +137,5 @@ tr.cmp-row-on { background: var(--bgColor-accent-muted); }
 .cmp-controls details { width: 100%; }
 .cmp-sim { margin-top: 6px; }
 .cmp-sim-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; }
+.field { margin-bottom: 16px; width: 100%; }
+.field > div { align-self: stretch; }

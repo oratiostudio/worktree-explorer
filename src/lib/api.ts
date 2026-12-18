@@ -1,4 +1,4 @@
-import type { ActionResult, ClaudeLaunch, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, ClaudeLaunch, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -21,6 +21,8 @@ const refuseInBrowser = (): Promise<ActionResult> =>
   Promise.resolve({ ok: false, message: "Cleanup actions need the desktop app (npm run tauri dev).", undo: null });
 
 const needsDesktop = <T>(): Promise<T> => Promise.reject(new Error("The Compare view needs the desktop app (npm run tauri dev)."));
+
+const needsDesktopSettings = <T>(): Promise<T> => Promise.reject(new Error("Registering the MCP server needs the desktop app (npm run tauri dev)."));
 
 export const api = {
   editorStatus: (openTemplate: string | null, diffTemplate: string | null) =>
@@ -54,12 +56,22 @@ export const api = {
   archivedCleanup: (repo: string, backupDir: string, acknowledged: boolean, ackNoProcessCheck = false) =>
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
   fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
+  mcpStatus: () => (inTauri ? invoke<McpStatus>("mcp_status") : Promise.resolve<McpStatus>({ claudeFound: false, registered: false, command: null, root: null, allowWrites: false })),
+  mcpPreview: (cli: string, root: string, allowWrites: boolean) => (inTauri ? invoke<string>("mcp_preview", { cli, root, allowWrites }) : needsDesktopSettings<string>()),
+  mcpRegister: (cli: string, root: string, allowWrites: boolean, replace: boolean) =>
+    inTauri ? invoke<string>("mcp_register", { cli, root, allowWrites, replace }) : needsDesktopSettings<string>(),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
   fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
   homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),
   discover: (root: string) => (inTauri ? invoke<RepoRef[]>("discover_repos", { root }) : mock<RepoRef[]>("repos.json")),
   snapshot: (path: string) =>
     inTauri ? invoke<Snapshot>("repo_snapshot", { path }) : mock<Snapshot>(`${path.split(/[\\/]/).pop()}.json`),
+  pickFile: async (): Promise<string | null> => {
+    if (!inTauri) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ directory: false, multiple: false });
+    return typeof r === "string" ? r : null;
+  },
   pickFolder: async (): Promise<string | null> => {
     if (!inTauri) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");

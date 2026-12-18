@@ -76,10 +76,21 @@ plain `superseded`.
   still act on such a worktree; core only requires a verified, registered worktree of an allowed repository.
 - **Only a Windows machine has run the Windows-specific parts** (junctions), and only CI the Unix-only parts (unreadable directories, non-UTF-8 names).
 
+## Registering the MCP server: Settings
+
+**Settings → Register with Claude Code** runs `claude mcp add --scope user worktree-explorer -- <cli> mcp --root <folder>`, and only when you click
+it. That adds one entry to Claude Code's own user config; it touches no repository. `claude` is found the way **Fix with Claude…** finds it and is
+started directly, with each value as its own argument and no shell. The command is shown before it runs. The CLI must be an existing file named exactly
+`worktree-explorer-cli` (`.exe` on Windows, no other extension) at an absolute path outside the scan folder and outside any git work tree (a clone, a linked worktree or a manually
+added repository), so a program planted by a cloned repository is refused; `claude` is not run from inside either. A work tree rooted at your home
+folder (for example a dotfiles repository) is not counted. The folder must be an existing absolute folder, and neither path may contain a control character. The write tools
+(`--allow-writes`) are added only if you tick the box. An existing entry is replaced only when you choose to; the app reads Claude's config file to
+tell (it starts nothing). The command runs in your home folder, for at most 20 seconds.
+
 ## Starting Claude Code: "Fix with Claude…"
 
 The desktop app's **Fix with Claude…** button starts the Claude Code CLI (`claude`) in a terminal window, in the repository's folder, with the
-prompt from `docs/ai-cleanup.md` as its one argument. It runs only when you click it. The app does not change Claude's settings, passes no
+prompt from `docs/ai-cleanup.md` as its one argument. It runs only when you click it. The app changes Claude's settings only when you click **Register** on the Settings page (see below), passes no
 option that skips Claude's permission prompts, and does nothing to the repository itself. The prompt tells Claude to remove things only
 through the guarded MCP tools, which need `--allow-writes`.
 

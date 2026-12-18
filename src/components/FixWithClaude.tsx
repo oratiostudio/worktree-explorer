@@ -55,7 +55,7 @@ export function useFixWithClaude(repo: string, name: string) {
           <div>The prompt uses the worktree-explorer MCP tools, so Claude Code needs that server added once. Build or download <span className="mono">worktree-explorer-cli</span>, then run this with your own paths:</div>
           <pre className="mono" style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>{MCP_SETUP}</pre>
           <div><Button size="small" onClick={() => copy("setup", MCP_SETUP)}>Copy command</Button>{copyNote("setup")}</div>
-          <div style={{ marginTop: 8 }}>As set up here the worktree-explorer tools can only read. To let them remove the rows you approve, add <code>--allow-writes</code> after <code>mcp</code>; every removal through them is still re-checked and can be refused. This app does not change Claude’s settings.</div>
+          <div style={{ marginTop: 8 }}>As set up here the worktree-explorer tools can only read. To let them remove the rows you approve, add <code>--allow-writes</code> after <code>mcp</code>; every removal through them is still re-checked and can be refused. The <b>Settings</b> page can run this command for you.</div>
         </div>
       )}
     </>
