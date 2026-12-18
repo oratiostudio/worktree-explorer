@@ -2,8 +2,8 @@ name: CI
 
 # Docs-only changes (docs/, Markdown, LICENSE, prompts/) skip the builds and tests, as they are not code.
 # Pushes to main skip the whole workflow. Pull requests always start it, so a required check never waits
-# for a run that does not exist: on a docs-only PR the `changes` job says so, the other jobs are skipped,
-# and GitHub reports a skipped job as passing.
+# for a run that does not exist: on a docs-only PR the `changes` job says so, the other jobs are skipped
+# (GitHub reports a skipped job as passing), except the three `rust` jobs, which run with all their steps skipped, see below.
 on:
   push:
     branches: [main]
@@ -95,10 +95,13 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
+  # One job per OS that always reports under the names main requires, `Rust (ubuntu-22.04)` and the other two. A skipped matrix job is
+  # reported under its unexpanded name, `Rust (${{ matrix.os }})`, so those names would never appear on a docs-only PR and the merge would
+  # stay blocked. On a docs-only PR the job therefore runs, and only its steps are skipped (the runner starts and stops in seconds).
   rust:
     name: Rust (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.result == 'success'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -106,35 +109,43 @@ jobs:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.changes.outputs.code == 'true'
         with:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: needs.changes.outputs.code == 'true'
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.code == 'true'
         with:
           workspaces: .
       # tauri-build needs the frontend output folder to exist
       - run: npm ci
+        if: needs.changes.outputs.code == 'true'
       - run: npm run build
+        if: needs.changes.outputs.code == 'true'
       - name: Clippy
+        if: needs.changes.outputs.code == 'true'
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           # a build of the core crate on its own, so a feature-gated item used outside its gate is not hidden by feature unification
           cargo clippy -p worktree-core --all-targets --locked -- -D warnings
           cargo clippy -p worktree-core --all-targets --locked --features pr-merge-check,archive-cleanup -- -D warnings
       - name: Tests
+        if: needs.changes.outputs.code == 'true'
         run: |
           cargo test --workspace --locked
           cargo test -p worktree-core --locked
