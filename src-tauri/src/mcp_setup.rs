@@ -74,8 +74,8 @@ fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
         return Err(format!("{} is not a folder", root.display()));
     }
     // a program inside the scanned folders could have been planted by a repository that was cloned there
-    if inside(&cli, &root) {
-        return Err(format!("{} is inside the folder to scan, where a cloned repository could have put it; keep the program outside it", cli.display()));
+    if could_be_planted(&cli, &root) {
+        return Err(format!("{} is inside the folder to scan or a git repository, where a clone could have put it; keep the program outside them", cli.display()));
     }
     Ok((cli, root))
 }
@@ -84,6 +84,20 @@ fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
 fn inside(path: &Path, folder: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     real(path).starts_with(real(folder))
+}
+
+/// Whether `path` lies in a git work tree (a folder with `.git` above it: a clone, a linked worktree or a manual repository), after
+/// resolving links and `..`. A work tree rooted at one of `homes` is not counted, so a dotfiles repository in the home folder does not
+/// block `~/.local/bin`.
+fn in_git_work_tree(path: &Path, homes: &[PathBuf]) -> bool {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let homes: Vec<PathBuf> = homes.iter().map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.clone())).collect();
+    real.ancestors().skip(1).any(|dir| dir.join(".git").exists() && !homes.iter().any(|h| h == dir))
+}
+
+/// A program that a cloned repository could have planted: inside the scan folder or inside any git work tree.
+fn could_be_planted(program: &Path, root: &Path) -> bool {
+    inside(program, root) || in_git_work_tree(program, &crate::claude::homes())
 }
 
 fn add_args(cli: &Path, root: &Path, allow_writes: bool) -> Vec<OsString> {
@@ -157,8 +171,8 @@ fn run(claude: &Path, args: &[OsString]) -> Result<(), String> {
 
 fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool) -> Result<String, String> {
     let (cli, root) = validate(cli, root)?;
-    if inside(claude, &root) {
-        return Err(format!("{} is inside the folder to scan, so it was not run", claude.display()));
+    if could_be_planted(claude, &root) {
+        return Err(format!("{} is inside the folder to scan or a git repository, so it was not run", claude.display()));
     }
     if registered && !replace {
         return Err(format!("{NAME} is already registered; choose Replace to register it again"));
@@ -257,6 +271,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn a_program_inside_any_git_work_tree_is_refused_even_outside_the_scan_folder() {
+        let d = tmp("worktree");
+        let (root, repo) = (d.join("code"), d.join("elsewhere/repo"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        let r = root.to_string_lossy().to_string();
+        let planted = fake_cli(&repo.join("tools"));
+        assert!(validate(&planted.to_string_lossy(), &r).is_err(), "inside a repository outside the scan folder");
+        assert!(validate(&repo.join("tools/../tools").join(CLI_FILE).to_string_lossy(), &r).is_err(), "through ..");
+        #[cfg(unix)]
+        {
+            let link = d.join("link");
+            std::os::unix::fs::symlink(repo.join("tools"), &link).unwrap();
+            assert!(validate(&link.join(CLI_FILE).to_string_lossy(), &r).is_err(), "through a link");
+        }
+        // a linked worktree has a `.git` file, not a folder
+        let linked = d.join("wt");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: /x").unwrap();
+        let in_linked = fake_cli(&linked);
+        assert!(validate(&in_linked.to_string_lossy(), &r).is_err(), "inside a linked worktree");
+        // outside every work tree and the scan folder: accepted
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(validate(&fake_cli(&bin).to_string_lossy(), &r).is_ok());
+        // a work tree rooted at the home folder (a dotfiles repository) does not block programs under it
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        assert!(in_git_work_tree(&bin.join(CLI_FILE), &[]), "counted when it is not the home folder");
+        assert!(!in_git_work_tree(&bin.join(CLI_FILE), std::slice::from_ref(&d)), "not counted when it is the home folder");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A stand-in `claude` that records each argument on a line of its own; run by a real process, nothing in a value is executed.
     #[cfg(unix)]
     fn fake_claude(dir: &Path, fail: bool) -> (PathBuf, PathBuf) {
@@ -313,7 +361,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let (claude, out) = fake_claude(&repo, false);
         let err = register_via(&claude, &cli.to_string_lossy(), &root.to_string_lossy(), false, false, false).unwrap_err();
-        assert!(err.contains("inside the folder to scan") && !out.exists(), "{err}");
+        assert!(err.contains("inside the folder to scan or a git repository") && !out.exists(), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
