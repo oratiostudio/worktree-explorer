@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { BaseStyles, SegmentedControl, ThemeProvider } from "@primer/react";
-import { DeviceDesktopIcon, MoonIcon, SunIcon, GitBranchIcon, RepoIcon, HomeIcon } from "@primer/octicons-react";
+import { DeviceDesktopIcon, MoonIcon, SunIcon, GitBranchIcon, RepoIcon, HomeIcon, GearIcon } from "@primer/octicons-react";
 import { useTheme, type ThemeChoice } from "./lib/theme";
 import { useRepos } from "./lib/useRepos";
 import { Overview } from "./components/Overview";
 import { RepoView } from "./components/RepoView";
+import { Settings } from "./components/Settings";
 import { Score, hasAgent } from "./components/ui";
 
 const THEMES: ThemeChoice[] = ["system", "light", "dark", "dimmed"];
@@ -12,7 +13,9 @@ const THEMES: ThemeChoice[] = ["system", "light", "dark", "dimmed"];
 export default function App() {
   const { choice, setChoice, tick } = useTheme();
   const r = useRepos();
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelectedRaw] = useState<string | null>(null);
+  const [settings, setSettings] = useState(false);
+  const setSelected = (p: string | null) => { setSettings(false); setSelectedRaw(p); };
   const cur = selected ? r.states[selected] : undefined;
 
   return (
@@ -22,6 +25,7 @@ export default function App() {
           <header className="header">
             <h1><GitBranchIcon size={20} /> Worktree Explorer</h1>
             <span className="spacer" />
+            <button className="navitem" style={{ width: "auto" }} aria-current={settings} onClick={() => setSettings(true)}><GearIcon size={16} /><span className="name">Settings</span></button>
             <SegmentedControl aria-label="Color theme" onChange={(i) => setChoice(THEMES[i])}>
               <SegmentedControl.Button selected={choice === "system"} leadingVisual={DeviceDesktopIcon}>System</SegmentedControl.Button>
               <SegmentedControl.Button selected={choice === "light"} leadingVisual={SunIcon}>Light</SegmentedControl.Button>
@@ -42,7 +46,9 @@ export default function App() {
               ))}
             </nav>
             <main className="main">
-              {selected === null || !r.repos.some((x) => x.path === selected) ? (
+              {settings ? (
+                <Settings root={r.root} home={r.home} />
+              ) : selected === null || !r.repos.some((x) => x.path === selected) ? (
                 <Overview repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} manual={r.manual} onChooseRoot={r.chooseRoot} onRemove={r.removeRepo} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
               ) : cur?.data ? (
                 <RepoView key={selected} snap={cur.data} home={r.home} themeTick={tick} loading={!!cur.loading} activity={r.activity} onRefresh={() => r.refresh(selected)} />

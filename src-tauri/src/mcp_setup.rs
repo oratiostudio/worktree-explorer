@@ -1,0 +1,293 @@
+//! Settings → "Register with Claude Code": runs `claude mcp add` so Claude Code can use the worktree-explorer MCP server.
+//!
+//! The only change this makes outside the app is that one entry in Claude's own user config, made by Claude's own command, and only when
+//! the user clicks Register. It never touches a repository. Nothing goes through a shell: `claude` is started directly with every value
+//! as its own argument, so no quoting is needed to run it; the command shown to the user is quoted for reading and copying only.
+//!
+//! Inputs are checked first: the CLI must be an existing file named `worktree-explorer-cli` at an absolute path, the scan root an
+//! existing absolute folder, and neither may hold a control character. The write tools (`--allow-writes`) are added only when asked for.
+//! Whether the server is registered is read from Claude's config file; nothing is started to find out.
+
+use serde::Serialize;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const NAME: &str = "worktree-explorer";
+const CLI_STEM: &str = "worktree-explorer-cli";
+const LIMIT: Duration = Duration::from_secs(20);
+const MAX_MESSAGE: usize = 300;
+
+/// What Claude Code's config says about the server. `registered` is for the user scope, which is where Register puts it.
+#[derive(Serialize, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub claude_found: bool,
+    pub registered: bool,
+    pub command: Option<String>,
+    pub root: Option<String>,
+    pub allow_writes: bool,
+}
+
+/// Claude's user config: `$CLAUDE_CONFIG_DIR/.claude.json` when that is an absolute folder, else `~/.claude.json`.
+fn config_file() -> Option<PathBuf> {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
+    dir.or_else(|| crate::claude::homes().into_iter().next()).map(|d| d.join(".claude.json"))
+}
+
+/// The server's entry in a config file's top-level `mcpServers`.
+fn parse_status(json: &str) -> Status {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Status::default() };
+    let Some(entry) = v.get("mcpServers").and_then(|m| m.get(NAME)) else { return Status::default() };
+    let args: Vec<&str> = entry.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    Status {
+        claude_found: false,
+        registered: true,
+        command: entry.get("command").and_then(|c| c.as_str()).map(String::from),
+        root: args.iter().position(|a| *a == "--root").and_then(|i| args.get(i + 1)).map(|s| s.to_string()),
+        allow_writes: args.contains(&"--allow-writes"),
+    }
+}
+
+pub fn status() -> Status {
+    let mut s = config_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse_status(&t)).unwrap_or_default();
+    s.claude_found = crate::claude::find_claude().is_some();
+    s
+}
+
+/// The CLI file and scan folder, checked.
+fn validate(cli: &str, root: &str) -> Result<(PathBuf, PathBuf), String> {
+    if cli.chars().chain(root.chars()).any(char::is_control) {
+        return Err("a path cannot contain a control character or a line break".into());
+    }
+    let (cli, root) = (PathBuf::from(cli), PathBuf::from(root));
+    if !cli.is_absolute() || !root.is_absolute() {
+        return Err("both paths must be absolute".into());
+    }
+    if cli.file_stem().and_then(|s| s.to_str()) != Some(CLI_STEM) || !cli.is_file() {
+        return Err(format!("{} is not a {CLI_STEM} program", cli.display()));
+    }
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    Ok((cli, root))
+}
+
+fn add_args(cli: &Path, root: &Path, allow_writes: bool) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["mcp", "add", "--scope", "user", NAME, "--"].map(OsString::from).into();
+    a.extend([cli.as_os_str().to_owned(), "mcp".into(), "--root".into(), root.as_os_str().to_owned()]);
+    if allow_writes {
+        a.push("--allow-writes".into());
+    }
+    a
+}
+
+fn remove_args() -> Vec<OsString> {
+    ["mcp", "remove", "--scope", "user", NAME].map(OsString::from).into()
+}
+
+/// `args` as a command line for reading, in POSIX shell quoting (a word is left bare only when it holds nothing a shell treats specially).
+/// It is not what runs, and on Windows it is not for pasting into cmd.exe or PowerShell.
+fn display(args: &[OsString]) -> String {
+    let word = |s: &str| {
+        if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "/._-:~+=".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+    };
+    std::iter::once("claude".to_string()).chain(args.iter().map(|a| word(&a.to_string_lossy()))).collect::<Vec<_>>().join(" ")
+}
+
+pub fn preview(cli: &str, root: &str, allow_writes: bool) -> Result<String, String> {
+    let (cli, root) = validate(cli, root)?;
+    Ok(display(&add_args(&cli, &root, allow_writes)))
+}
+
+/// Run `claude` with `args`, with no input, in the home folder (not wherever the app was started), for at most `LIMIT`.
+fn run(claude: &Path, args: &[OsString]) -> Result<(), String> {
+    let cwd = crate::claude::homes().into_iter().next().unwrap_or_else(std::env::temp_dir);
+    let mut child = Command::new(claude)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", claude.display()))?;
+    // read both pipes while the child runs, so a chatty child cannot fill a pipe and block until the time limit
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let (out_t, err_t) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) => break s,
+            None if start.elapsed() > LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Claude Code did not finish in time".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let (out, err) = (out_t.join().unwrap_or_default(), err_t.join().unwrap_or_default());
+    let text = String::from_utf8_lossy(&[err, out].concat()).trim().chars().take(MAX_MESSAGE).collect::<String>();
+    Err(format!("claude mcp failed ({status}){}", if text.is_empty() { String::new() } else { format!(": {text}") }))
+}
+
+fn register_via(claude: &Path, cli: &str, root: &str, allow_writes: bool, replace: bool, registered: bool) -> Result<String, String> {
+    let (cli, root) = validate(cli, root)?;
+    if registered && !replace {
+        return Err(format!("{NAME} is already registered; choose Replace to register it again"));
+    }
+    if registered {
+        run(claude, &remove_args())?;
+    }
+    let args = add_args(&cli, &root, allow_writes);
+    run(claude, &args).map_err(|e| if registered { format!("{e}. The previous {NAME} registration was removed first, so it is not registered now; fix the problem and register again") } else { e })?;
+    Ok(display(&args))
+}
+
+/// Register the server. When it is already registered, only with `replace`, which removes the old entry first. Returns the command run.
+pub fn register(cli: &str, root: &str, allow_writes: bool, replace: bool) -> Result<String, String> {
+    let claude = crate::claude::find_claude().ok_or("Claude Code (claude) was not found on this computer")?;
+    register_via(&claude, cli, root, allow_writes, replace, status().registered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("we-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn fake_cli(dir: &Path) -> PathBuf {
+        let p = dir.join(if cfg!(windows) { "worktree-explorer-cli.exe" } else { "worktree-explorer-cli" });
+        std::fs::write(&p, "").unwrap();
+        p
+    }
+
+    #[test]
+    fn status_reads_the_servers_entry_only() {
+        let json = r#"{"mcpServers":{"other":{"command":"x"},"worktree-explorer":{"command":"/b/worktree-explorer-cli","args":["mcp","--root","/code","--allow-writes"]}}}"#;
+        let s = parse_status(json);
+        assert!(s.registered && s.allow_writes);
+        assert_eq!((s.command.as_deref(), s.root.as_deref()), (Some("/b/worktree-explorer-cli"), Some("/code")));
+        let ro = parse_status(r#"{"mcpServers":{"worktree-explorer":{"command":"c","args":["mcp","--root","/r"]}}}"#);
+        assert!(ro.registered && !ro.allow_writes);
+        for none in ["", "not json", "{}", r#"{"mcpServers":{"other":{}}}"#] {
+            assert_eq!(parse_status(none), Status::default(), "{none:?}");
+        }
+    }
+
+    #[test]
+    fn inputs_are_checked_before_anything_runs() {
+        let d = tmp("validate");
+        let cli = fake_cli(&d);
+        let (c, r) = (cli.to_string_lossy().to_string(), d.to_string_lossy().to_string());
+        assert!(validate(&c, &r).is_ok());
+        assert!(validate("worktree-explorer-cli", &r).is_err(), "relative CLI path");
+        assert!(validate(&c, "code").is_err(), "relative root");
+        assert!(validate(&c, &format!("{r}\nmcp")).is_err(), "line break");
+        assert!(validate(&format!("{c}\0"), &r).is_err(), "NUL");
+        assert!(validate(&d.join("missing").to_string_lossy(), &r).is_err(), "missing file");
+        let other = d.join("some-other-tool");
+        std::fs::write(&other, "").unwrap();
+        assert!(validate(&other.to_string_lossy(), &r).is_err(), "only the worktree-explorer CLI is registered");
+        assert!(validate(&c, &c).is_err(), "root must be a folder");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_command_is_user_scope_read_only_unless_asked_and_quoted_for_reading() {
+        let d = tmp("cmd");
+        let cli = fake_cli(&d);
+        let root = d.join("my code's");
+        std::fs::create_dir_all(&root).unwrap();
+        let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
+        let ro = preview(&c, &r, false).unwrap();
+        assert!(ro.starts_with("claude mcp add --scope user worktree-explorer -- ") && !ro.contains("--allow-writes"), "{ro}");
+        assert!(ro.contains("my code'\\''s'"), "{ro}");
+        assert!(preview(&c, &r, true).unwrap().ends_with(" --allow-writes"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A stand-in `claude` that records each argument on a line of its own; run by a real process, nothing in a value is executed.
+    #[cfg(unix)]
+    fn fake_claude(dir: &Path, fail: bool) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, out) = (dir.join("claude"), dir.join("calls"));
+        let body = format!("#!/bin/sh\necho \"--call\" >> \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n{}", out.display(), out.display(), if fail { "echo boom >&2; exit 3\n" } else { "" });
+        std::fs::write(&bin, body).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, out)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_process_gets_each_value_as_one_argument_and_nothing_is_executed() {
+        let d = tmp("run");
+        let cli = fake_cli(&d);
+        let root = d.join("re'po $(touch pwned) x");
+        std::fs::create_dir_all(&root).unwrap();
+        let (claude, out) = fake_claude(&d, false);
+        let (c, r) = (cli.to_string_lossy().to_string(), root.to_string_lossy().to_string());
+        register_via(&claude, &c, &r, true, false, false).unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&out).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines, ["--call", "mcp", "add", "--scope", "user", NAME, "--", &c, "mcp", "--root", &r, "--allow-writes"]);
+        assert!(!d.join("pwned").exists() && !root.join("pwned").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_entry_is_replaced_only_when_asked_and_removed_first() {
+        let d = tmp("replace");
+        let cli = fake_cli(&d);
+        let (claude, out) = fake_claude(&d, false);
+        let (c, r) = (cli.to_string_lossy().to_string(), d.to_string_lossy().to_string());
+        assert!(register_via(&claude, &c, &r, false, false, true).is_err());
+        assert!(!out.exists(), "refused before running anything");
+        register_via(&claude, &c, &r, false, true, true).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let calls: Vec<&str> = text.split("--call\n").filter(|s| !s.is_empty()).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].starts_with("mcp\nremove\n--scope\nuser\nworktree-explorer\n") && calls[1].starts_with("mcp\nadd\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_claude_is_reported_with_its_message() {
+        let d = tmp("fail");
+        let cli = fake_cli(&d);
+        let (claude, _) = fake_claude(&d, true);
+        let err = register_via(&claude, &cli.to_string_lossy(), &d.to_string_lossy(), false, false, false).unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Registers with the real Claude Code, in the real user config: run by hand with `CLI=<worktree-explorer-cli> ROOT=<folder> cargo test -- --ignored registers_with_real_claude`.
+    #[test]
+    #[ignore = "edits the user's Claude Code config"]
+    fn registers_with_real_claude() {
+        let (cli, root) = (std::env::var("CLI").expect("set CLI"), std::env::var("ROOT").expect("set ROOT"));
+        let ran = register(&cli, &root, false, status().registered).unwrap();
+        println!("{ran}");
+        let s = status();
+        assert!(s.registered && !s.allow_writes, "{s:?}");
+        assert_eq!(s.root.as_deref(), Some(root.as_str()));
+    }
+}
