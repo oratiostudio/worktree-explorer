@@ -25,3 +25,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    groups:
+      # init and analyze must run the same version, so they have to move in one pull request.
+      codeql-action:
+        patterns: ["github/codeql-action/*"]
