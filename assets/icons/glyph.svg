@@ -1,4 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="currentColor">
-  <title>Worktree Explorer glyph</title>
-  <g transform="translate(0 -33)"><g fill="none" stroke="currentColor" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"><path d="M512 790V300"/><path d="M512 690C512 600 320 640 320 540V470"/><path d="M512 560C512 470 704 510 704 410V350"/></g><circle cx="512" cy="790" r="68"/><circle cx="512" cy="300" r="68"/><circle cx="320" cy="450" r="68"/><circle cx="704" cy="330" r="68"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <g stroke="currentColor" stroke-width="60" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 372 286 L 372 744"/>
+    <path d="M 372 528 C 372 444, 422 400, 508 400 L 694 400"/>
+    <path d="M 372 724 C 372 640, 422 596, 508 596 L 694 596"/>
+  </g>
+  <g fill="currentColor">
+    <circle cx="372" cy="286" r="72"/>
+    <circle cx="372" cy="744" r="72"/>
+    <circle cx="694" cy="400" r="72"/>
+    <circle cx="694" cy="596" r="80"/>
+  </g>
 </svg>
