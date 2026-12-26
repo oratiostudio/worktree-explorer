@@ -15,9 +15,9 @@
     "test:ui": "vitest run"
   },
   "dependencies": {
-    "@primer/octicons-react": "^19.43.1",
+    "@primer/octicons-react": "^19.44.0",
     "@primer/primitives": "^11.10.1",
-    "@primer/react": "^38.49.0",
+    "@primer/react": "^38.50.0",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "mermaid": "^12.4.1",
@@ -26,13 +26,13 @@
     "react-is": "^19.3.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.0",
-    "@types/react": "^19.0.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
     "@types/react-is": "^19.0.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
     "vitest": "^5.1.2"
   },
   "overrides": {
