@@ -1,7 +1,8 @@
 # Icons
 
-The Worktree Explorer mark: a trunk (the main checkout) with two branches, drawn as a git graph. The
-green tip is a safe worktree and the amber tip is one that needs attention, matching the status colors in the app.
+The Worktree Explorer mark, "Parallel Worktree Fork": a dark anodized squircle holding a white main trunk that forks
+into two parallel worktree lanes. The lower lane ends in a `#3291FF` blue node, the worktree being inspected. It follows the
+Oratio suite Tactile Hardware style (machined metal tile, inset well, glossy blue indicator).
 
 | File | Use |
 | --- | --- |
