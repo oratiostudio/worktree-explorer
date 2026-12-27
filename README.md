@@ -131,7 +131,7 @@ Then, on the OS you are building for (Tauri does not cross-compile desktop bundl
 
 ```bash
 npm install
-npm run tauri dev       # run the app in development
+npm run dev:app         # run the app in development (checks tools, port 1420 and packages first)
 npm run tauri build     # production installer for the current OS
 ```
 
