@@ -8,7 +8,7 @@ See the README for prerequisites. Then:
 
 ```bash
 npm install
-npm run tauri dev          # run the desktop app
+npm run dev:app            # run the desktop app (checks tools, port 1420 and packages first)
 npm run build              # typecheck + production frontend build
 npm test                   # UI tests + Rust workspace tests
 cargo clippy --workspace --all-targets -- -D warnings

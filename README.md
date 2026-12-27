@@ -117,7 +117,7 @@ only catches a corrupted download. The attestation is the check that ties a file
 
 ## Build from source
 
-You need **Node.js 20+**, **Rust (stable)** via [rustup](https://rustup.rs), `git`, and the platform packages below.
+You need **Node.js 20.19+ or 22.12+**, **Rust (stable)** via [rustup](https://rustup.rs), `git`, and the platform packages below.
 
 | OS | Extra prerequisites |
 |----|---------------------|
@@ -131,7 +131,7 @@ Then, on the OS you are building for (Tauri does not cross-compile desktop bundl
 
 ```bash
 npm install
-npm run tauri dev       # run the app in development
+npm run dev:app         # run the app in development (checks tools, port 1420 and packages first)
 npm run tauri build     # production installer for the current OS
 ```
 

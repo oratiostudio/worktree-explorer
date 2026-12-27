@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:app": "node scripts/dev-app.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "sidecar": "node scripts/prepare-sidecar.mjs",
