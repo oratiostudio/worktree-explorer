@@ -116,7 +116,7 @@ Known limitations:
   through the MCP tools; a `git worktree remove` that Claude runs in its own shell, if you allow it, is not checked by this project.
 - **A plain folder name can still read like a sentence.** The name check stops quotes and line breaks, not words.
 - **The launch script can be left behind** in the temporary folder if the terminal never runs it. It holds the repository's path and the prompt.
-- **Only the Windows launch has been run for real.** The macOS (`Terminal`) and Linux (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
+- **Only the Windows and macOS launches have been run for real.** The Linux (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
   `xfce4-terminal`, `xterm`) launches are covered by tests of the script and by CI builds, not by a terminal actually opening.
 - **The app does not check that the MCP server is connected.** Without it Claude says it has no such tools.
 

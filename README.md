@@ -253,6 +253,7 @@ Claude Desktop (`claude_desktop_config.json`):
 
 Rules that hold however the server is started:
 - Only repos found under the `--root` folders (default `~/GitHub`) can be named; anything else is rejected. A repo reached only through a linked worktree or a symlinked `.git` does not count, and the check is repeated on every call.
+- Repos you added by hand in the desktop app are not shared with the command line or the MCP server. For the MCP server, pass each repository's own folder as a `--root`. Any `--root` replaces the default (`WORKTREE_EXPLORER_ROOT`, else `~/GitHub`), so list every folder you still want. Command-line repo commands such as `snapshot` take the repository's path directly.
 - There is deliberately no fetch tool: `git fetch` runs helpers named in a repo's own config, so it stays a CLI command.
 - Writes go through the same checks as the app and the CLI. There is no force option, and the "no process check" acknowledgement
   is not reachable, so without `lsof` worktree removal is refused.
