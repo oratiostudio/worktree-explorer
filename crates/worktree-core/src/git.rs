@@ -1224,7 +1224,33 @@ fn compute_health(wts: &[Worktree], branches: &[Branch], stashes: &[Stash], remo
 
 // ------------------------------------------------------------ discovery ----
 
-fn walk(dir: &Path, depth: u32, max: u32, repos: &mut Vec<PathBuf>, worktrees: &mut Vec<PathBuf>) {
+/// Extra rules for [`discover_with`]. The default is what [`discover`] does.
+#[derive(Default, Clone, Copy)]
+pub struct DiscoverOptions<'a> {
+    /// Folder names which, like `.git`, make a folder a project (for example `.github`).
+    pub markers: &'a [&'a str],
+    /// Folder names not to search, on top of dot folders, `node_modules`, `target` and `Library`.
+    pub skip: &'a [&'a str],
+}
+
+/// A project found by [`discover_with`].
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    #[serde(flatten)]
+    pub repo: RepoRef,
+    /// Has a `.git` folder of its own. A symlinked `.git` does not count.
+    pub git: bool,
+    /// The requested markers present as real folders.
+    pub markers: Vec<String>,
+}
+
+/// A real folder, not a symlink to one.
+fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn walk(dir: &Path, depth: u32, opts: &DiscoverOptions, repos: &mut Vec<PathBuf>, worktrees: &mut Vec<PathBuf>) {
     let dotgit = dir.join(".git");
     // A symlinked `.git` is neither: following it would register someone else's repository.
     let kind = std::fs::symlink_metadata(&dotgit).map(|m| m.file_type());
@@ -1236,54 +1262,86 @@ fn walk(dir: &Path, depth: u32, max: u32, repos: &mut Vec<PathBuf>, worktrees: &
         worktrees.push(dir.to_path_buf());
         return;
     }
-    if depth >= max {
+    // Git would follow a symlinked `.git` from here, so a marker must not register such a folder either.
+    let linked = kind.as_ref().map(|t| t.is_symlink()).unwrap_or(false);
+    if !linked && opts.markers.iter().any(|m| real_dir(&dir.join(m))) {
+        repos.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= DISCOVER_DEPTH {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == "node_modules" || name == "target" || name == "Library" {
+        if name.starts_with('.') || ["node_modules", "target", "Library"].contains(&name.as_str()) || opts.skip.contains(&name.as_str()) {
             continue;
         }
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            walk(&e.path(), depth + 1, max, repos, worktrees);
+            walk(&e.path(), depth + 1, opts, repos, worktrees);
         }
     }
 }
 
+const DISCOVER_DEPTH: u32 = 3;
+
 pub fn discover(root: &str) -> Result<Vec<RepoRef>, String> {
+    Ok(discover_with(root, &DiscoverOptions::default())?.into_iter().map(|p| p.repo).collect())
+}
+
+/// Find the projects under `root` (depth 3): repositories, the main repositories of linked
+/// worktrees, and folders holding one of `opts.markers`. A project is not searched further.
+pub fn discover_with(root: &str, opts: &DiscoverOptions) -> Result<Vec<Project>, String> {
     let root_path = Path::new(root);
     if !root_path.is_dir() {
         return Err(format!("{root} is not a directory"));
     }
     let mut repos = Vec::new();
     let mut wts = Vec::new();
-    walk(root_path, 0, 3, &mut repos, &mut wts);
+    walk(root_path, 0, opts, &mut repos, &mut wts);
 
     let canon = |p: &Path| PathBuf::from(norm_path(p));
+    let project = |c: &Path, via_worktree: bool| Project {
+        repo: RepoRef { path: c.to_string_lossy().into(), name: dir_name(&c.to_string_lossy()), via_worktree },
+        git: real_dir(&c.join(".git")),
+        markers: opts.markers.iter().filter(|m| real_dir(&c.join(m))).map(|m| m.to_string()).collect(),
+    };
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut out: Vec<RepoRef> = Vec::new();
+    let mut out: Vec<Project> = Vec::new();
     for r in repos {
         let c = canon(&r);
         if seen.insert(c.clone()) {
-            out.push(RepoRef { path: c.to_string_lossy().into(), name: dir_name(&c.to_string_lossy()), via_worktree: false });
+            out.push(project(&c, false));
         }
     }
     // Linked worktrees whose main repo lives outside the scanned root still
     // surface their repo — those are exactly the strays worth finding.
     for w in wts {
-        let Ok(common) = run(&w.to_string_lossy(), &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { continue };
-        let common = PathBuf::from(common.trim());
-        if common.file_name().map(|n| n == ".git").unwrap_or(false) {
-            if let Some(parent) = common.parent() {
-                let c = canon(parent);
-                if c.is_dir() && seen.insert(c.clone()) {
-                    out.push(RepoRef { path: c.to_string_lossy().into(), name: dir_name(&c.to_string_lossy()), via_worktree: true });
+        let main = run(&w.to_string_lossy(), &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().and_then(|common| {
+            let common = PathBuf::from(common.trim());
+            if common.file_name().map(|n| n == ".git").unwrap_or(false) {
+                common.parent().map(canon).filter(|c| c.is_dir())
+            } else {
+                None
+            }
+        });
+        match main {
+            Some(c) => {
+                if seen.insert(c.clone()) {
+                    out.push(project(&c, true));
+                }
+            }
+            // No main repository to report: the folder still counts if it has a marker.
+            None => {
+                let c = canon(&w);
+                let p = project(&c, false);
+                if !p.markers.is_empty() && seen.insert(c) {
+                    out.push(p);
                 }
             }
         }
     }
-    out.sort_by_key(|r| r.name.to_lowercase());
+    out.sort_by_key(|p| p.repo.name.to_lowercase());
     Ok(out)
 }
 
