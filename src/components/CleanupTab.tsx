@@ -5,6 +5,7 @@ import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Proc, Snapshot } from "../lib/types";
 import { ArchivedCleanup } from "./ArchivedCleanup";
 import { GoneBranchButton } from "./GoneBranchButton";
+import { ResetToMain } from "./ResetToMain";
 import { Box, LiveBadge, StatusLabel, wtVariant, groupProcs } from "./ui";
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -92,6 +93,8 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
         Nothing changes until you select items and confirm. Every action is re-verified against the live repo at the moment it runs, never uses <code>--force</code> (the exceptions are a branch whose remote was deleted, which you must confirm with a warning, and the archived-repository backup below, which saves your work first), and refuses anything with uncommitted work, unpushed commits, or a running process inside.
         {!isDesktop && " (Actions are disabled in the browser preview — use the desktop app.)"}
       </div>
+
+      <ResetToMain snap={snap} onChanged={onChanged} />
 
       {outcomes && (
         <Box title="Last run" right={<Button size="small" onClick={() => setOutcomes(null)}>Dismiss</Button>}>

@@ -1,4 +1,4 @@
-import type { ActionResult, ClaudeLaunch, CliCheck, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, Snapshot } from "./types";
+import type { ActionResult, ClaudeLaunch, CliCheck, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, ResetPlan, ResetReport, ResetTarget, Snapshot } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -55,6 +55,10 @@ export const api = {
     inTauri ? invoke<{ archived: boolean; defaultBranch: string | null }>("check_archived", { repo }) : Promise.reject(new Error("Checking GitHub needs the desktop app (npm run tauri dev).")),
   archivedCleanup: (repo: string, backupDir: string, acknowledged: boolean, ackNoProcessCheck = false) =>
     inTauri ? invoke<ActionResult>("archived_cleanup", { repo, backupDir, acknowledged, ackNoProcessCheck }) : refuseInBrowser(),
+  resetPlan: (repo: string, ackNoProcessCheck = false) =>
+    inTauri ? invoke<ResetPlan>("reset_plan", { repo, ackNoProcessCheck }) : Promise.reject(new Error("Verifying needs the desktop app (npm run tauri dev).")),
+  resetToMain: (repo: string, worktrees: ResetTarget[], branches: ResetTarget[], backupDir: string, ackNoProcessCheck = false) =>
+    inTauri ? invoke<ResetReport>("reset_to_main", { repo, worktrees, branches, backupDir, ackNoProcessCheck }) : Promise.reject(new Error("Cleanup actions need the desktop app (npm run tauri dev).")),
   fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
   mcpStatus: () => (inTauri ? invoke<McpStatus>("mcp_status") : Promise.resolve<McpStatus>({ claudeFound: false, registered: false, command: null, root: null, allowWrites: false })),
   mcpCliCheck: () => (inTauri ? invoke<CliCheck>("mcp_cli_check") : Promise.resolve<CliCheck>({ ok: false, path: null, version: null, problem: "Checking the command-line tool needs the desktop app." })),

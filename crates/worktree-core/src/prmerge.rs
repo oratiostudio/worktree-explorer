@@ -49,6 +49,22 @@ pub fn lookup_gh(repo: &str, branch: &str) -> Result<Vec<MergedPr>, String> {
     parse(&o.stdout)
 }
 
+/// Is there an open pull request from `branch`? Read-only, through the same guarded `gh` as `lookup_gh`.
+#[cfg(feature = "reset")]
+pub(crate) fn has_open_pr(repo: &str, branch: &str) -> Result<bool, String> {
+    if branch.starts_with('-') {
+        return Err("refusing a branch name that looks like an option".into());
+    }
+    let mut c = gh::command_in(repo, &gh::path_var())?;
+    c.args(["pr", "list", "--state", "open", "--limit", "1", "--json", "number", "--head", branch]);
+    let o = git::exec(c, Duration::from_secs(30)).map_err(|e| format!("could not ask GitHub (is gh installed and signed in?): {e}"))?;
+    if !o.ok {
+        return Err(format!("gh could not list pull requests: {}", o.stderr.trim()));
+    }
+    let v: Vec<serde_json::Value> = serde_json::from_str(&o.stdout).map_err(|e| format!("unexpected output from gh: {e}"))?;
+    Ok(!v.is_empty())
+}
+
 /// The `gh pr list` command `lookup_gh` runs.
 fn command(repo: &str, branch: &str, path_var: &std::ffi::OsStr) -> Result<std::process::Command, String> {
     if branch.starts_with('-') {

@@ -1388,6 +1388,863 @@ pub fn fetch(repo: &str) -> ActionResult {
     }
 }
 
+// ------------------------------------------------------ reset to main ----
+//
+// "All work is finished: remove the worktrees and start again from the default branch." Nothing is removed on the strength of
+// remote-tracking refs: the remote is asked what it holds now, and a commit counts as safe only if one of those heads contains it
+// or a merged pull request had exactly that head. A matching patch is not enough: the default branch may have reverted it since. `git worktree remove` is used without
+// --force. It deletes ignored files, so those that cannot be rebuilt are first copied out and compared byte for byte.
+
+/// One worktree as `reset_plan` found it.
+#[cfg(feature = "reset")]
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetWorktree {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    /// Full commit id of HEAD.
+    pub head: String,
+    pub ok: bool,
+    /// Why it stays (when `ok` is false), or what proves its commits are safe.
+    pub reasons: Vec<String>,
+    /// Ignored folders and files that will be deleted because a build recreates them.
+    pub rebuildable: Vec<String>,
+    /// Ignored files that exist only here: copied to the backup folder before removal.
+    pub keep: Vec<String>,
+    /// Size of the worktree folder.
+    pub bytes: u64,
+}
+
+#[cfg(feature = "reset")]
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetBranch {
+    pub name: String,
+    pub tip: String,
+    pub ok: bool,
+    pub reason: String,
+}
+
+#[cfg(feature = "reset")]
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPlan {
+    pub default_branch: String,
+    /// What the remote says the default branch is now.
+    pub default_tip: String,
+    pub worktrees: Vec<ResetWorktree>,
+    pub branches: Vec<ResetBranch>,
+    /// Stashes stay in the repository; they are only counted so the person knows.
+    pub stashes: u32,
+}
+
+/// What the person saw and agreed to. Anything that moved since is left alone.
+#[cfg(feature = "reset")]
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct ResetTarget {
+    /// A worktree path or a branch name.
+    pub id: String,
+    /// The full commit id shown for it.
+    pub commit: String,
+}
+
+#[cfg(feature = "reset")]
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetReport {
+    pub ok: bool,
+    pub done: Vec<String>,
+    pub skipped: Vec<String>,
+    pub undo: Vec<String>,
+    pub backup: Option<String>,
+}
+
+/// Lists the remote's branches as (name, commit id).
+#[cfg(feature = "reset")]
+type Heads<'a> = dyn Fn(&str) -> Result<Vec<(String, String)>, String> + 'a;
+
+/// The questions only the remote can answer. A parameter so tests can stand in for it; private, so no caller can supply evidence.
+#[cfg(feature = "reset")]
+struct Remote<'a> {
+    fetch: &'a dyn Fn(&str) -> Result<(), String>,
+    heads: &'a Heads<'a>,
+    merged: &'a crate::prmerge::Lookup<'a>,
+    open: &'a dyn Fn(&str, &str) -> Result<bool, String>,
+}
+
+#[cfg(feature = "reset")]
+fn live_fetch(repo: &str) -> Result<(), String> {
+    git::run_mut(repo, &["fetch", "--prune", "origin"], Duration::from_secs(180)).map(|_| ())
+}
+
+#[cfg(feature = "reset")]
+fn live_heads(repo: &str) -> Result<Vec<(String, String)>, String> {
+    let out = git::run(repo, &["ls-remote", "--heads", "origin"])?;
+    Ok(out.lines().filter_map(|l| l.split_once('\t')).filter_map(|(oid, r)| Some((r.strip_prefix("refs/heads/")?.to_string(), oid.to_string()))).collect())
+}
+
+/// Pull requests are only asked about when `origin` is on github.com; for any other remote the live heads are the only proof.
+#[cfg(feature = "reset")]
+fn on_github(repo: &str) -> bool {
+    git::run(repo, &["remote", "get-url", "origin"]).map(|u| u.contains("github.com")).unwrap_or(false)
+}
+
+#[cfg(feature = "reset")]
+fn live_merged(repo: &str, branch: &str) -> Result<Vec<crate::prmerge::MergedPr>, String> {
+    if on_github(repo) { crate::prmerge::lookup_gh(repo, branch) } else { Ok(Vec::new()) }
+}
+
+#[cfg(feature = "reset")]
+fn live_open(repo: &str, branch: &str) -> Result<bool, String> {
+    if on_github(repo) { crate::prmerge::has_open_pr(repo, branch) } else { Ok(false) }
+}
+
+#[cfg(feature = "reset")]
+const LIVE: Remote<'static> = Remote { fetch: &live_fetch, heads: &live_heads, merged: &live_merged, open: &live_open };
+
+#[cfg(feature = "reset")]
+struct Truth {
+    default_branch: String,
+    default_tip: String,
+    heads: Vec<(String, String)>,
+}
+
+#[cfg(feature = "reset")]
+fn truth(repo: &str, default_branch: &str, remote: &Remote) -> Result<Truth, String> {
+    real_history(repo)?;
+    (remote.fetch)(repo).map_err(|e| format!("could not fetch from origin, so nothing can be verified: {e}"))?;
+    let heads = (remote.heads)(repo).map_err(|e| format!("could not ask origin what it holds: {e}"))?;
+    let default_tip = heads
+        .iter()
+        .find(|(n, _)| n == default_branch)
+        .map(|(_, o)| o.clone())
+        .ok_or_else(|| format!("origin has no branch named {default_branch}"))?;
+    Ok(Truth { default_branch: default_branch.to_string(), default_tip, heads })
+}
+
+/// "Is this commit in that one" must be answered from the real history.
+#[cfg(feature = "reset")]
+fn real_history(repo: &str) -> Result<(), String> {
+    let common = git::run(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let replaced = !git::run(repo, &["for-each-ref", "--count=1", "refs/replace"])?.trim().is_empty();
+    let shallow = git::run(repo, &["rev-parse", "--is-shallow-repository"])?.trim() == "true";
+    if replaced || shallow || Path::new(common.trim()).join("info").join("grafts").exists() {
+        return Err("this repository has replace refs, grafts or a shallow history, so what the remote holds cannot be proven".into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "reset")]
+fn contains(repo: &str, holder: &str, commit: &str) -> bool {
+    git::run(repo, &["merge-base", "--is-ancestor", commit, holder]).is_ok()
+}
+
+/// How we know `commit` is not only on this machine, or why we do not.
+#[cfg(feature = "reset")]
+fn proof(repo: &str, commit: &str, branch: Option<&str>, t: &Truth, remote: &Remote) -> Result<String, String> {
+    let main = &t.default_branch;
+    if contains(repo, &t.default_tip, commit) {
+        return Ok(format!("in {main} on origin"));
+    }
+    let mut asked = None;
+    if let Some(b) = branch {
+        match (remote.merged)(repo, b) {
+            Ok(prs) => {
+                if let Some(pr) = crate::prmerge::proves(&prs, commit, main) {
+                    return Ok(format!("merged by pull request #{}", pr.number));
+                }
+            }
+            Err(e) => asked = Some(e),
+        }
+    }
+    if let Some((name, _)) = t.heads.iter().find(|(_, oid)| contains(repo, oid, commit)) {
+        return Ok(format!("pushed: held by {name} on origin"));
+    }
+    Err(match asked {
+        Some(e) => format!("its commits are not on origin, and GitHub could not be asked about a merged pull request ({e})"),
+        None => "it has commits that are not on origin".to_string(),
+    })
+}
+
+/// No open pull request, or the reason to leave the branch.
+#[cfg(feature = "reset")]
+fn no_open_pr(repo: &str, branch: &str, remote: &Remote) -> Result<(), String> {
+    match (remote.open)(repo, branch) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("it has an open pull request".into()),
+        Err(e) => Err(format!("could not check for an open pull request ({e})")),
+    }
+}
+
+/// Folder names a build or package manager recreates, at any depth. Longer than the list that guards `remove_worktree`, because here
+/// the person sees every entry first and files that look like secrets or data inside them are still kept.
+#[cfg(feature = "reset")]
+const BUILD_DIRS: &[&str] = &[
+    "node_modules", "__pycache__", "target", "dist", "build", "out", "gen", "autogenerated", "coverage", ".next", ".nuxt", ".turbo",
+    ".cache", ".parcel-cache", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", "Pods", "DerivedData",
+    ".vite", ".svelte-kit", ".angular",
+];
+
+#[cfg(feature = "reset")]
+const REGENERABLE_ANYWHERE_RESET: &[&str] = &["node_modules", "__pycache__", ".DS_Store"];
+
+#[cfg(feature = "reset")]
+fn looks_precious(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == ".env"
+        || n.starts_with(".env.")
+        || [".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".db", ".sqlite", ".sqlite3"].iter().any(|s| n.ends_with(s))
+}
+
+/// Size of everything at `p` (links are not followed), collecting into `precious` the files that look like secrets or data.
+/// `.git` anywhere below means another repository lives there, which is reported as an error.
+#[cfg(feature = "reset")]
+fn measure(p: &Path, root: &Path, top: bool, precious: &mut Vec<String>) -> Result<u64, String> {
+    let meta = std::fs::symlink_metadata(p).map_err(|e| format!("cannot inspect {} ({e})", p.display()))?;
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // the worktree's own `.git` file is the one that belongs there
+    if !top && name == ".git" && p.parent() != Some(root) {
+        return Err(format!("another git repository is inside it ({})", p.display()));
+    }
+    if !meta.is_dir() {
+        if looks_precious(&name) {
+            if let Ok(rel) = p.strip_prefix(root) {
+                precious.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        return Ok(meta.len());
+    }
+    let mut total = 0;
+    for e in std::fs::read_dir(p).map_err(|e| format!("cannot read {} ({e})", p.display()))? {
+        let e = e.map_err(|e| format!("cannot read {} ({e})", p.display()))?;
+        total += measure(&e.path(), root, false, precious)?;
+    }
+    Ok(total)
+}
+
+/// The ignored entries of a worktree, split into what a build recreates and what exists only here.
+#[cfg(feature = "reset")]
+fn sort_ignored(path: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let out = git::run(path, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"])?;
+    let root = Path::new(path);
+    let (mut rebuildable, mut keep) = (Vec::new(), Vec::new());
+    for p in out.split('\0').filter_map(|e| e.strip_prefix("!! ")) {
+        let p = p.trim_end_matches('/').to_string();
+        let full = root.join(&p);
+        let is_dir = std::fs::symlink_metadata(&full).map(|m| m.is_dir()).map_err(|e| format!("cannot inspect {p} ({e})"))?;
+        let parts: Vec<&str> = p.split('/').collect();
+        // a whole ignored folder a build makes; a single ignored file only where nobody writes by hand
+        let built = (is_dir && parts.iter().any(|c| BUILD_DIRS.contains(c) || c.starts_with("test-results")))
+            || parts.iter().any(|c| REGENERABLE_ANYWHERE_RESET.contains(c))
+            || p.ends_with(".pyc");
+        let mut precious = Vec::new();
+        measure(&full, root, false, &mut precious)?;
+        if built {
+            // packages ship sample certificates and databases; those come back with the install
+            precious.retain(|f| !f.split('/').any(|c| c == "node_modules"));
+            keep.extend(precious);
+            rebuildable.push(p);
+        } else {
+            keep.push(p);
+        }
+    }
+    Ok((rebuildable, keep))
+}
+
+/// Everything about one worktree, apart from the remote, that makes removing it unsafe.
+#[cfg(feature = "reset")]
+fn local_problems(w: &git::Worktree, all: &[git::Worktree], ack_no_process_check: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(r) = &w.locked {
+        problems.push(format!("it is locked ({r})"));
+    }
+    // asked directly: a status that fails must not read as "clean"
+    match git::run(&w.path, &["status", "--porcelain", "--untracked-files=normal"]) {
+        Ok(s) if s.trim().is_empty() => {}
+        Ok(s) => problems.push(format!("{} uncommitted or untracked path(s)", s.lines().count())),
+        Err(e) => problems.push(format!("its status cannot be read ({e})")),
+    }
+    // files marked assume-unchanged or skip-worktree can hold edits that status never shows
+    match git::run(&w.path, &["ls-files", "-v"]) {
+        Ok(s) if s.lines().any(|l| l.starts_with(|c: char| c.is_ascii_lowercase() || c == 'S')) => {
+            problems.push("some files are marked assume-unchanged or skip-worktree, so edits to them would be invisible".into())
+        }
+        Ok(_) => {}
+        Err(e) => problems.push(format!("its index cannot be read ({e})")),
+    }
+    match git::run(&w.path, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
+        Ok(dir) => {
+            let dir = Path::new(dir.trim());
+            if ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"].iter().any(|f| dir.join(f).exists()) {
+                problems.push("a merge, rebase, cherry-pick or bisect is in progress".into());
+            }
+        }
+        Err(e) => problems.push(format!("its git folder cannot be found ({e})")),
+    }
+    let root = Path::new(&w.path);
+    if all.iter().any(|o| o.path != w.path && git::is_inside(Path::new(&o.path), root)) {
+        problems.push("another worktree lives inside it".into());
+    }
+    if let Err(m) = process_guard(&w.path, ack_no_process_check) {
+        problems.push(m);
+    }
+    problems
+}
+
+#[cfg(feature = "reset")]
+fn full_head(path: &str) -> Result<String, String> {
+    git::run(path, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string())
+}
+
+#[cfg(feature = "reset")]
+fn check_worktree(repo: &str, w: &git::Worktree, all: &[git::Worktree], t: &Truth, remote: &Remote, ack: bool) -> ResetWorktree {
+    let mut problems = local_problems(w, all, ack);
+    let mut proven = None;
+    let head = full_head(&w.path).unwrap_or_default();
+    if head.is_empty() {
+        problems.push("HEAD cannot be read".into());
+    } else {
+        match proof(repo, &head, w.branch.as_deref(), t, remote) {
+            Ok(p) => proven = Some(p),
+            Err(e) => problems.push(e),
+        }
+    }
+    if let Some(b) = &w.branch {
+        if let Err(e) = no_open_pr(repo, b, remote) {
+            problems.push(e);
+        }
+    }
+    let (mut rebuildable, mut keep, mut bytes) = (Vec::new(), Vec::new(), 0);
+    match sort_ignored(&w.path).and_then(|s| Ok((s, measure(Path::new(&w.path), Path::new(&w.path), true, &mut Vec::new())?))) {
+        Ok(((r, k), n)) => (rebuildable, keep, bytes) = (r, k, n),
+        Err(e) => problems.push(e),
+    }
+    let ok = problems.is_empty();
+    ResetWorktree {
+        path: w.path.clone(),
+        name: w.name.clone(),
+        branch: w.branch.clone(),
+        head,
+        ok,
+        reasons: if ok { proven.into_iter().collect() } else { problems },
+        rebuildable,
+        keep,
+        bytes,
+    }
+}
+
+/// Fetches, asks the remote what it holds, and reports what `reset_to_main` would remove and what it would leave. Removes nothing.
+#[cfg(feature = "reset")]
+pub fn reset_plan(repo: &str, ack_no_process_check: bool) -> Result<ResetPlan, String> {
+    reset_plan_with(repo, ack_no_process_check, &LIVE)
+}
+
+#[cfg(feature = "reset")]
+fn reset_plan_with(repo: &str, ack: bool, remote: &Remote) -> Result<ResetPlan, String> {
+    let snap = git::snapshot(repo)?;
+    let t = truth(repo, &snap.default_branch, remote)?;
+    // the snapshot is taken again: the fetch may have changed what it says
+    let snap = git::snapshot(repo)?;
+    let worktrees: Vec<ResetWorktree> = snap
+        .worktrees
+        .iter()
+        .filter(|w| !w.is_main && !w.missing && w.prunable.is_none())
+        .map(|w| check_worktree(repo, w, &snap.worktrees, &t, remote, ack))
+        .collect();
+    let mut branches = Vec::new();
+    for b in snap.branches.iter().filter(|b| !b.is_default) {
+        let tip = git::run(repo, &["rev-parse", "--verify", &format!("refs/heads/{}", b.name)])?.trim().to_string();
+        let held = worktrees.iter().find(|w| w.branch.as_deref() == Some(b.name.as_str()));
+        let verdict = match held {
+            Some(w) if !w.ok => Err("its worktree stays".to_string()),
+            _ if held.is_none() && b.worktree.is_some() && !b.is_current => Err("it is checked out in a worktree".to_string()),
+            _ => no_open_pr(repo, &b.name, remote).and_then(|_| proof(repo, &tip, Some(&b.name), &t, remote)),
+        };
+        let (ok, reason) = match verdict {
+            Ok(r) => (true, r),
+            Err(r) => (false, r),
+        };
+        branches.push(ResetBranch { name: b.name.clone(), tip, ok, reason });
+    }
+    Ok(ResetPlan { default_branch: t.default_branch, default_tip: t.default_tip, worktrees, branches, stashes: snap.stashes.len() as u32 })
+}
+
+/// Copy `from` to `to` (which must not exist) and compare the bytes. Links are recreated, never followed.
+#[cfg(feature = "reset")]
+fn copy_verified(from: &Path, to: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("could not back up {} ({e})", from.display());
+    let meta = std::fs::symlink_metadata(from).map_err(err)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(err)?;
+        for e in std::fs::read_dir(from).map_err(err)? {
+            let e = e.map_err(err)?;
+            copy_verified(&e.path(), &to.join(e.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(err)?;
+    }
+    // a file can be listed twice (inside a kept folder, say); the first copy is checked again rather than overwritten
+    let exists = std::fs::symlink_metadata(to).is_ok();
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(from).map_err(err)?;
+        #[cfg(unix)]
+        if !exists {
+            std::os::unix::fs::symlink(&target, to).map_err(err)?;
+        }
+        return match std::fs::read_link(to) {
+            Ok(t) if t == target => Ok(()),
+            _ => Err(format!("could not back up the link {}", from.display())),
+        };
+    }
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file and cannot be backed up", from.display()));
+    }
+    if !exists {
+        std::fs::copy(from, to).map_err(err)?;
+    }
+    if !same_bytes(from, to).map_err(err)? {
+        return Err(format!("the backup of {} does not match it", from.display()));
+    }
+    std::fs::File::open(to).and_then(|f| f.sync_all()).map_err(err)
+}
+
+#[cfg(feature = "reset")]
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Removes the agreed worktrees and branches after proving each one again, then brings the default branch up to the remote's.
+/// `backup_dir` receives the ignored files that cannot be rebuilt. Never uses --force.
+#[cfg(feature = "reset")]
+pub fn reset_to_main(
+    repo: &str,
+    worktrees: &[ResetTarget],
+    branches: &[ResetTarget],
+    backup_dir: &str,
+    ack_no_process_check: bool,
+) -> Result<ResetReport, String> {
+    reset_to_main_with(repo, worktrees, branches, backup_dir, ack_no_process_check, &LIVE)
+}
+
+#[cfg(feature = "reset")]
+fn reset_to_main_with(
+    repo: &str,
+    worktrees: &[ResetTarget],
+    branches: &[ResetTarget],
+    backup_dir: &str,
+    ack: bool,
+    remote: &Remote,
+) -> Result<ResetReport, String> {
+    let backup_root = Path::new(backup_dir);
+    if !backup_root.is_absolute() {
+        return Err("choose a backup folder with a full path".into());
+    }
+    let snap = git::snapshot(repo)?;
+    if git::repo_roots(repo)?.iter().any(|r| git::is_inside(backup_root, r)) {
+        return Err("the backup folder must be outside the repository and its worktrees".into());
+    }
+    let t = truth(repo, &snap.default_branch, remote)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let run_dir = backup_root.join(format!("reset-{stamp}"));
+    let mut report = ResetReport::default();
+    // restoring a worktree needs its branch, so branch commands are listed first
+    let mut worktree_undo = Vec::new();
+
+    for target in worktrees {
+        // read afresh for every worktree: earlier removals and other programs change the picture
+        let snap = git::snapshot(repo)?;
+        let want = canon(&target.id);
+        let Some(w) = snap.worktrees.iter().find(|w| !w.is_main && canon(&w.path) == want) else {
+            report.skipped.push(format!("{}: no longer a worktree of this repository", target.id));
+            continue;
+        };
+        match remove_one(repo, w, &snap.worktrees, target, &t, &run_dir, ack, remote) {
+            Ok(kept) => {
+                if kept {
+                    report.backup = Some(run_dir.to_string_lossy().into_owned());
+                }
+                let restore = w.branch.clone().unwrap_or_else(|| target.commit.clone());
+                if let Some(u) = undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("worktree"), Word::Lit("add"), Word::Val(&w.path), Word::Val(&restore)]) {
+                    worktree_undo.push(u);
+                }
+                report.done.push(format!("removed worktree {}", w.name));
+            }
+            Err(e) => report.skipped.push(format!("{}: {e}", w.name)),
+        }
+    }
+
+    // the main checkout first, so a branch it was sitting on is free to be deleted
+    match update_default(repo, &t, remote) {
+        Ok(m) => report.done.push(m),
+        Err(e) => report.skipped.push(format!("{}: {e}", t.default_branch)),
+    }
+
+    for target in branches {
+        let name = target.id.as_str();
+        let checked = (|| {
+            if name.starts_with('-') || name == t.default_branch {
+                return Err("refusing to delete it".to_string());
+            }
+            no_open_pr(repo, name, remote)?;
+            proof(repo, &target.commit, Some(name), &t, remote)?;
+            delete_branch_at(repo, name, &target.commit)
+        })();
+        match checked {
+            Ok(()) => {
+                if let Some(u) = undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(repo), Word::Lit("branch"), Word::Val(name), Word::Val(&target.commit)]) {
+                    report.undo.push(u);
+                }
+                report.done.push(format!("deleted branch {name}"));
+            }
+            Err(e) => report.skipped.push(format!("branch {name}: {e}")),
+        }
+    }
+    report.undo.append(&mut worktree_undo);
+    report.ok = report.skipped.is_empty();
+    Ok(report)
+}
+
+/// Returns whether anything was backed up.
+#[cfg(feature = "reset")]
+#[allow(clippy::too_many_arguments)]
+fn remove_one(
+    repo: &str,
+    w: &git::Worktree,
+    all: &[git::Worktree],
+    target: &ResetTarget,
+    t: &Truth,
+    run_dir: &Path,
+    ack: bool,
+    remote: &Remote,
+) -> Result<bool, String> {
+    let checked = check_worktree(repo, w, all, t, remote, ack);
+    if !checked.ok {
+        return Err(checked.reasons.join("; "));
+    }
+    if checked.head != target.commit {
+        return Err("it moved since you looked; verify again".into());
+    }
+    let dir = run_dir.join(format!("{}-{:08x}", safe_component(&w.name), fnv1a(&w.path)));
+    if !checked.keep.is_empty() {
+        if !run_dir.is_dir() {
+            let made = run_dir.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| create_private_dir(&run_dir.to_string_lossy()));
+            made.map_err(|e| format!("could not create the backup folder ({e})"))?;
+        }
+        for rel in &checked.keep {
+            copy_verified(&Path::new(&w.path).join(rel), &dir.join(rel))?;
+        }
+    }
+    // looked at again right before removing: a file written since would be deleted without a copy
+    let problems = local_problems(w, all, ack);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let (_, keep) = sort_ignored(&w.path)?;
+    if keep != checked.keep || full_head(&w.path)? != target.commit {
+        return Err("it changed while being backed up; verify again".into());
+    }
+    for rel in &keep {
+        copy_verified(&Path::new(&w.path).join(rel), &dir.join(rel))?;
+    }
+    git_mut(repo, &["worktree", "remove", "--", &w.path])?;
+    Ok(!keep.is_empty())
+}
+
+/// Puts the main checkout on the default branch at the remote's commit, only ever by fast-forward.
+#[cfg(feature = "reset")]
+fn update_default(repo: &str, t: &Truth, remote: &Remote) -> Result<String, String> {
+    let snap = git::snapshot(repo)?;
+    let name = t.default_branch.as_str();
+    let full = format!("refs/heads/{name}");
+    let tip = t.default_tip.as_str();
+    let local = git::run(repo, &["rev-parse", "--verify", &full]).map(|s| s.trim().to_string()).ok();
+    if let Some(local) = &local {
+        if !contains(repo, tip, local) {
+            return Err(format!("it has commits that origin's {name} does not, so it was not updated"));
+        }
+    }
+    let Some(main) = snap.worktrees.iter().find(|w| w.is_main) else {
+        let old = local.unwrap_or_default();
+        if snap.worktrees.iter().any(|w| w.branch.as_deref() == Some(name)) {
+            return Err("it is checked out in a worktree, so it was not updated".into());
+        }
+        git_mut(repo, &["update-ref", &full, tip, &old])?;
+        return Ok(format!("{name} is at origin's {name}"));
+    };
+    if main.dirty.staged + main.dirty.modified + main.dirty.conflicted > 0 {
+        return Err("the main checkout has uncommitted changes, so it was not touched".into());
+    }
+    if main.branch.as_deref() != Some(name) {
+        let head = full_head(&main.path)?;
+        proof(repo, &head, main.branch.as_deref(), t, remote).map_err(|e| format!("the main checkout stays where it is: {e}"))?;
+        git_mut(&main.path, &["switch", "--no-overwrite-ignore", name]).map_err(|e| format!("could not switch to it: {e}"))?;
+    }
+    git_mut(&main.path, &["merge", "--ff-only", "--no-overwrite-ignore", tip]).map_err(|e| format!("could not fast-forward: {e}"))?;
+    Ok(format!("main checkout is on {name}, up to date with origin"))
+}
+
+#[cfg(all(test, feature = "reset"))]
+mod reset_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct Fx {
+        root: PathBuf,
+        origin: PathBuf,
+        repo: PathBuf,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fx {
+        fn new(tag: &str) -> Fx {
+            let root = std::env::temp_dir().join(format!("wc-reset-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("repo")).unwrap();
+            let root = PathBuf::from(canon(root.to_str().unwrap()));
+            let fx = Fx { origin: root.join("origin.git"), repo: root.join("repo"), root };
+            g(&fx.root, &["init", "-q", "--bare", "-b", "main", fx.origin.to_str().unwrap()]);
+            g(&fx.repo, &["init", "-q", "-b", "main"]);
+            for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0"), ("user.name", "t"), ("user.email", "t@example.com")] {
+                g(&fx.repo, &["config", k, v]);
+            }
+            fx.commit(&fx.repo, ".gitignore", ".env\ndist/\n");
+            g(&fx.repo, &["remote", "add", "origin", fx.origin.to_str().unwrap()]);
+            g(&fx.repo, &["push", "-q", "-u", "origin", "main"]);
+            g(&fx.repo, &["remote", "set-head", "origin", "main"]);
+            fx
+        }
+
+        fn commit(&self, dir: &Path, file: &str, body: &str) -> String {
+            std::fs::write(dir.join(file), body).unwrap();
+            g(dir, &["add", "."]);
+            g(dir, &["commit", "-q", "-m", file]);
+            g(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn worktree(&self, name: &str) -> PathBuf {
+            let p = self.root.join(name);
+            g(&self.repo, &["worktree", "add", "-q", "-b", name, p.to_str().unwrap(), "main"]);
+            p
+        }
+
+        fn run<T>(&self, open: &[&str], f: impl FnOnce(&Remote) -> T) -> T {
+            let asked = RefCell::new(Vec::<String>::new());
+            let heads = |_: &str| {
+                Ok(g(&self.origin, &["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"])
+                    .lines()
+                    .filter_map(|l| l.split_once(' '))
+                    .map(|(n, o)| (n.to_string(), o.to_string()))
+                    .collect())
+            };
+            let fetch = |repo: &str| {
+                g(Path::new(repo), &["fetch", "-q", "--prune", "origin"]);
+                Ok(())
+            };
+            let merged = |_: &str, _: &str| Ok(Vec::new());
+            let is_open = |_: &str, b: &str| {
+                asked.borrow_mut().push(b.to_string());
+                Ok(open.contains(&b))
+            };
+            f(&Remote { fetch: &fetch, heads: &heads, merged: &merged, open: &is_open })
+        }
+
+        fn plan(&self, open: &[&str]) -> ResetPlan {
+            self.run(open, |r| reset_plan_with(self.repo.to_str().unwrap(), true, r)).unwrap()
+        }
+
+        fn reset(&self, plan: &ResetPlan) -> ResetReport {
+            let w: Vec<ResetTarget> = plan.worktrees.iter().filter(|w| w.ok).map(|w| ResetTarget { id: w.path.clone(), commit: w.head.clone() }).collect();
+            let b: Vec<ResetTarget> = plan.branches.iter().filter(|b| b.ok).map(|b| ResetTarget { id: b.name.clone(), commit: b.tip.clone() }).collect();
+            let backup = self.root.join("backup");
+            self.run(&[], |r| reset_to_main_with(self.repo.to_str().unwrap(), &w, &b, backup.to_str().unwrap(), true, r)).unwrap()
+        }
+    }
+
+    fn entry<'a>(p: &'a ResetPlan, name: &str) -> &'a ResetWorktree {
+        p.worktrees.iter().find(|w| w.name == name).unwrap()
+    }
+
+    #[test]
+    fn removes_finished_work_keeps_the_rest_and_backs_up_local_files() {
+        let fx = Fx::new("flow");
+        let done = fx.worktree("done");
+        std::fs::write(done.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(done.join("dist")).unwrap();
+        std::fs::write(done.join("dist/app.js"), "built").unwrap();
+        std::fs::write(done.join("dist/local.sqlite"), "data").unwrap();
+        let pushed = fx.worktree("pushed");
+        fx.commit(&pushed, "p.txt", "p");
+        g(&pushed, &["push", "-q", "origin", "pushed"]);
+        let unpushed = fx.worktree("unpushed");
+        fx.commit(&unpushed, "u.txt", "u");
+        let dirty = fx.worktree("dirty");
+        std::fs::write(dirty.join("new.txt"), "x").unwrap();
+
+        let plan = fx.plan(&[]);
+        assert!(entry(&plan, "done").ok, "{:?}", entry(&plan, "done").reasons);
+        assert!(entry(&plan, "pushed").ok, "{:?}", entry(&plan, "pushed").reasons);
+        assert!(!entry(&plan, "unpushed").ok);
+        assert!(!entry(&plan, "dirty").ok);
+        assert_eq!(entry(&plan, "done").rebuildable, ["dist"]);
+        let mut keep = entry(&plan, "done").keep.clone();
+        keep.sort();
+        assert_eq!(keep, [".env", "dist/local.sqlite"]);
+
+        let report = fx.reset(&plan);
+        assert!(report.ok, "{:?}", report.skipped);
+        assert!(!done.exists() && !pushed.exists());
+        assert!(unpushed.exists() && dirty.exists());
+        let backup = PathBuf::from(report.backup.unwrap());
+        let copy = std::fs::read_dir(&backup).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read_to_string(copy.join(".env")).unwrap(), "SECRET=1\n");
+        assert_eq!(std::fs::read_to_string(copy.join("dist/local.sqlite")).unwrap(), "data");
+        let left = g(&fx.repo, &["branch", "--format=%(refname:short)"]);
+        assert_eq!(left.lines().collect::<Vec<_>>(), ["dirty", "main", "unpushed"]);
+    }
+
+    #[test]
+    fn a_remote_rewritten_since_the_last_fetch_is_noticed() {
+        let fx = Fx::new("rewritten");
+        let w = fx.worktree("feature");
+        fx.commit(&w, "f.txt", "f");
+        g(&w, &["push", "-q", "origin", "feature"]);
+        // gone from the remote, while the tracking ref here still says it is there
+        g(&fx.origin, &["update-ref", "-d", "refs/heads/feature"]);
+        let plan = fx.plan(&[]);
+        assert!(!entry(&plan, "feature").ok, "{:?}", entry(&plan, "feature").reasons);
+    }
+
+    #[test]
+    fn an_open_pull_request_keeps_the_worktree_and_a_moved_one_is_left() {
+        let fx = Fx::new("open");
+        let a = fx.worktree("a");
+        let b = fx.worktree("b");
+        assert!(!entry(&fx.plan(&["a"]), "a").ok);
+        let plan = fx.plan(&[]);
+        fx.commit(&b, "late.txt", "late");
+        let report = fx.reset(&plan);
+        assert!(!report.ok);
+        assert!(b.exists(), "moved after it was shown");
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn hidden_edits_and_a_backup_inside_the_repository_are_refused() {
+        let fx = Fx::new("hidden");
+        let w = fx.worktree("w");
+        g(&w, &["update-index", "--assume-unchanged", ".gitignore"]);
+        std::fs::write(w.join(".gitignore"), "edited\n").unwrap();
+        assert!(!entry(&fx.plan(&[]), "w").ok);
+        let inside = fx.repo.join("backup");
+        let r = fx.run(&[], |r| reset_to_main_with(fx.repo.to_str().unwrap(), &[], &[], inside.to_str().unwrap(), true, r));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn a_reverted_change_and_a_hand_written_file_are_not_lost() {
+        let fx = Fx::new("reverted");
+        let w = fx.worktree("picked");
+        let c = fx.commit(&w, "r.txt", "r");
+        fx.commit(&fx.repo, "other.txt", "o");
+        g(&fx.repo, &["cherry-pick", &c]);
+        g(&fx.repo, &["revert", "--no-edit", "HEAD"]);
+        g(&fx.repo, &["push", "-q", "origin", "main"]);
+        assert!(!entry(&fx.plan(&[]), "picked").ok);
+
+        let n = fx.worktree("notes");
+        std::fs::write(fx.repo.join(".git/info/exclude"), "notes.txt\n").unwrap();
+        std::fs::create_dir_all(n.join("gen")).unwrap();
+        fx.commit(&n, "gen/tracked.txt", "t");
+        g(&n, &["push", "-q", "origin", "notes"]);
+        std::fs::write(n.join("gen/notes.txt"), "mine").unwrap();
+        assert_eq!(entry(&fx.plan(&[]), "notes").keep, ["gen/notes.txt"]);
+    }
+
+    #[test]
+    fn replace_refs_stop_the_verification_and_undo_restores_branches_first() {
+        let fx = Fx::new("replace");
+        fx.worktree("w");
+        let report = fx.reset(&fx.plan(&[]));
+        assert!(report.undo[0].contains(" branch "), "{:?}", report.undo);
+        let head = g(&fx.repo, &["rev-parse", "HEAD"]);
+        let other = fx.commit(&fx.repo, "x.txt", "x");
+        g(&fx.repo, &["replace", &other, &head]);
+        assert!(fx.run(&[], |r| reset_plan_with(fx.repo.to_str().unwrap(), true, r)).is_err());
+    }
+
+    #[test]
+    fn an_ignored_file_in_the_main_checkout_is_never_overwritten() {
+        for on_branch in [false, true] {
+            let fx = Fx::new(if on_branch { "ignored-switch" } else { "ignored-ff" });
+            let other = fx.root.join("other");
+            g(&fx.root, &["clone", "-q", fx.origin.to_str().unwrap(), other.to_str().unwrap()]);
+            std::fs::write(other.join(".env"), "theirs\n").unwrap();
+            g(&other, &["add", "-f", ".env"]);
+            g(&other, &["commit", "-q", "-m", "env"]);
+            g(&other, &["push", "-q", "origin", "main"]);
+            if on_branch {
+                // local main already tracks it, while the checked-out branch only ignores it
+                g(&fx.repo, &["switch", "-q", "-c", "side"]);
+                g(&fx.repo, &["fetch", "-q", "origin"]);
+                g(&fx.repo, &["branch", "-f", "main", "origin/main"]);
+            }
+            std::fs::write(fx.repo.join(".env"), "mine\n").unwrap();
+            let report = fx.reset(&fx.plan(&[]));
+            assert_eq!(std::fs::read_to_string(fx.repo.join(".env")).unwrap(), "mine\n", "on_branch={on_branch} {:?}", report);
+            assert!(!report.ok);
+        }
+    }
+
+    #[test]
+    fn main_is_fast_forwarded_to_what_the_remote_holds() {
+        let fx = Fx::new("ff");
+        let other = fx.root.join("other");
+        g(&fx.root, &["clone", "-q", fx.origin.to_str().unwrap(), other.to_str().unwrap()]);
+        let tip = fx.commit(&other, "n.txt", "n");
+        g(&other, &["push", "-q", "origin", "main"]);
+        let report = fx.reset(&fx.plan(&[]));
+        assert!(report.ok, "{:?}", report.skipped);
+        assert_eq!(g(&fx.repo, &["rev-parse", "HEAD"]), tip);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod undo_tests {
     use super::*;

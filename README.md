@@ -58,6 +58,12 @@ shell commands are shown, and nothing runs until you confirm.
   **back up every local branch with `git bundle`, verify it, save uncommitted edits as a patch, and then clean up**, since nothing can be
   pushed any more. See [SECURITY.md](SECURITY.md).
 
+## Verify and reset to main
+
+For when the work in a repository is finished (the Cleanup tab). **Verify** fetches, asks `origin` which commits it holds now, and lists what can go. A worktree or branch can go only if its commits are in the default branch or another branch on `origin`, or were merged by a pull request (a matching patch is not enough, because it may have been reverted), and it has no open pull request. A worktree must also have no uncommitted or untracked files, no hidden (`assume-unchanged` or `skip-worktree`) files, no operation in progress and no program running in it.
+
+**Remove** checks everything again, then removes those worktrees with `git worktree remove` (never `--force`), deletes their branches and fast-forwards the default branch. Ignored build folders (`node_modules`, `target`, `dist`, `build`, `gen` and the like) are deleted. Every other ignored file, and anything inside those folders that looks like a secret or a database, is first copied to a backup folder and compared byte for byte. Pull requests are only checked when `origin` is on github.com (through `gh`); for other remotes the branches on `origin` are the only proof.
+
 ## Safety model
 
 Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:

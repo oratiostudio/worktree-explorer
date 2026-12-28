@@ -4,7 +4,7 @@ mod editor;
 mod mcp_setup;
 
 use serde::Serialize;
-use worktree_core::actions::{self, ActionResult};
+use worktree_core::actions::{self, ActionResult, ResetPlan, ResetReport, ResetTarget};
 use worktree_core::compare::{self, Comparison, Diff, FileList, Similar, Source};
 use worktree_core::git::{self, RepoRef, Snapshot};
 use worktree_core::proc::{self, Proc};
@@ -155,6 +155,18 @@ async fn mcp_register(cli: String, root: String, allow_writes: bool, replace: bo
     blocking(move || mcp_setup::register(&cli, &root, allow_writes, replace, &paths(repos))).await?
 }
 
+/// Asks the remote what it holds and reports what a reset would remove. Removes nothing. Only runs when the user clicks Verify.
+#[tauri::command]
+async fn reset_plan(repo: String, ack_no_process_check: bool) -> Result<ResetPlan, String> {
+    blocking(move || actions::reset_plan(&repo, ack_no_process_check)).await?
+}
+
+/// Removes what the user was shown, after proving each item again. See `actions::reset_to_main`.
+#[tauri::command]
+async fn reset_to_main(repo: String, worktrees: Vec<ResetTarget>, branches: Vec<ResetTarget>, backup_dir: String, ack_no_process_check: bool) -> Result<ResetReport, String> {
+    blocking(move || actions::reset_to_main(&repo, &worktrees, &branches, &backup_dir, ack_no_process_check)).await?
+}
+
 #[tauri::command]
 async fn prune_worktrees(repo: String) -> Result<ActionResult, String> {
     blocking(move || actions::prune_worktrees(&repo)).await
@@ -203,6 +215,8 @@ pub fn run() {
             mcp_register,
             prune_worktrees,
             fetch_repo,
+            reset_plan,
+            reset_to_main,
             process_check_available,
             home_dir
         ])
