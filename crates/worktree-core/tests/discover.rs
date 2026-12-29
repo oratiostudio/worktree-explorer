@@ -28,6 +28,7 @@ fn mk(root: &Path, dirs: &[&str]) {
     }
 }
 
+#[cfg(unix)]
 fn names(root: &Path, opts: &DiscoverOptions) -> Vec<String> {
     discover_with(root.to_str().unwrap(), opts).unwrap().into_iter().map(|p| p.repo.name).collect()
 }
