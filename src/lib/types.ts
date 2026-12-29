@@ -60,3 +60,19 @@ export interface SimilarFile { worktree: string; path: string; similarity: numbe
 export interface Similar { matches: SimilarFile[]; capped: boolean }
 export interface CliCheck { ok: boolean; path: string | null; version: string | null; problem: string | null }
 export interface McpStatus { claudeFound: boolean; registered: boolean; command: string | null; root: string | null; allowWrites: boolean }
+
+export interface ResetWorktree {
+  path: string;
+  name: string;
+  branch: string | null;
+  head: string;
+  ok: boolean;
+  reasons: string[];
+  rebuildable: string[];
+  keep: string[];
+  bytes: number;
+}
+export interface ResetBranch { name: string; tip: string; ok: boolean; reason: string }
+export interface ResetPlan { defaultBranch: string; defaultTip: string; worktrees: ResetWorktree[]; branches: ResetBranch[]; stashes: number }
+export interface ResetTarget { id: string; commit: string }
+export interface ResetReport { ok: boolean; done: string[]; skipped: string[]; undo: string[]; backup: string | null }

@@ -13,6 +13,9 @@ pr-merge-check = []
 # Off by default. Adds `actions::archived_backup_cleanup`, which asks GitHub (through `gh`) whether the repository is archived and, if so,
 # backs every local branch up with `git bundle` before removing worktrees and branches. Without it the crate makes no network call.
 archive-cleanup = []
+# Off by default. Adds `actions::reset_plan` and `actions::reset_to_main`: prove every worktree's work is on the remote, then remove the
+# worktrees and branches and fast-forward the default branch. Asks the remote (`git ls-remote`, `git fetch`) and, for GitHub, `gh`.
+reset = ["pr-merge-check", "archive-cleanup"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

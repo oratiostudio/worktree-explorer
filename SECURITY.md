@@ -39,6 +39,10 @@ These are accepted and documented rather than open bugs. Reports that only resta
 - **`gh` and `git` run with your PATH as it is.** `gh` starts `git` itself, so a PATH that names a folder inside a repository can still make that repository's own programs run. Keep repository folders off PATH.
 - **`lsof` and `ps` come from system folders, else absolute PATH folders outside the inspected repositories.**
 
+## Verify and reset to main
+
+Only on the user's click (Cargo feature `reset`). It runs `git fetch --prune origin` and `git ls-remote --heads origin`, and, when `origin` is on github.com, `gh pr list` through the same guarded `gh` as below. Like any fetch, these can run helpers named in the repository's own configuration (`core.sshCommand`, credential helpers), so there is no MCP or CLI entry point. It removes worktrees with `git worktree remove` without `--force`, deletes branches with `git update-ref -d` against the exact commit shown, and copies ignored files that cannot be rebuilt into a backup folder outside the repository, comparing them byte for byte first. It refuses a repository with replace refs, grafts or a shallow history. The check and the removal are not atomic: a file written between them could be lost.
+
 ## Opt-in network check: squash-merged branches
 
 `worktree-core` has an optional cargo feature, `pr-merge-check`, off by default, that adds `actions::delete_branch_merged_by_pr`. git cannot

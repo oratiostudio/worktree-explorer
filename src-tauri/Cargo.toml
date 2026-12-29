@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # archive-cleanup adds one opt-in GitHub lookup (`gh repo view`), made only when the user clicks "Check if archived".
-worktree-core = { path = "../crates/worktree-core", features = ["archive-cleanup"] }
+worktree-core = { path = "../crates/worktree-core", features = ["reset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
