@@ -33,7 +33,7 @@ a { color: var(--fgColor-accent); }
 .navitem:hover { background: var(--control-transparent-bgColor-hover, var(--bgColor-muted)); }
 .navitem[aria-current="true"] { background: var(--control-transparent-bgColor-selected, var(--bgColor-muted)); font-weight: 600; }
 .navitem .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.main { flex: 1; overflow-y: auto; padding: 24px 32px 48px; min-width: 0; }
+.main { flex: 1; overflow-y: auto; padding: 24px 32px 72px; min-width: 0; }
 
 /* score pill */
 .score { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding: 0 6px; height: 20px; border-radius: 10px; font-size: 12px; font-weight: 600; border: 1px solid; }
@@ -139,3 +139,23 @@ tr.cmp-row-on { background: var(--bgColor-accent-muted); }
 .cmp-sim-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; }
 .field { margin-bottom: 16px; width: 100%; }
 .field > div { align-self: stretch; }
+
+/* chat box */
+.ask-toggle { position: fixed; right: 16px; bottom: 16px; z-index: 1; }
+.ask {
+  position: fixed; right: 16px; bottom: 16px; z-index: 1; display: flex; flex-direction: column;
+  width: min(420px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 96px));
+  background: var(--bgColor-default); border: 1px solid var(--borderColor-default); border-radius: 6px;
+  box-shadow: var(--shadow-floating-large, 0 8px 24px rgba(0, 0, 0, .2));
+}
+.ask .box-header .spacer { flex: 1; }
+.ask > .flash { margin: 0 12px; }
+.ask-log { flex: 1; min-height: 80px; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.ask-q { margin-bottom: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; }
+.ask-q .muted { font-size: 12px; font-weight: 400; }
+.ask-a > div { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-a details { margin-top: 4px; font-size: 12px; }
+.ask-a pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
+.ask-form { padding: 12px; border-top: 1px solid var(--borderColor-default); }
+.ask-form textarea { resize: vertical; }
+.ask-send { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; margin-top: 8px; }

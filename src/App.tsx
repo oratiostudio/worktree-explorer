@@ -7,7 +7,15 @@ import { useDeepScan } from "./components/DeepScan";
 import { Overview } from "./components/Overview";
 import { RepoView } from "./components/RepoView";
 import { Settings } from "./components/Settings";
+import { AskBox } from "./components/AskBox";
+import { ScreenProvider, useScreenData } from "./lib/screenContext";
 import { Score, hasAgent } from "./components/ui";
+
+/** A repository that has not been read yet, or could not be. */
+function Unread({ name, error }: { name: string; error?: string }) {
+  useScreenData("screen", { screen: "repository", name, notRead: true, failed: !!error });
+  return <div className="empty">{error ? <div className="flash err">{error}</div> : "Reading git state…"}</div>;
+}
 
 const THEMES: ThemeChoice[] = ["system", "light", "dark", "dimmed"];
 
@@ -19,10 +27,13 @@ export default function App() {
   const [settings, setSettings] = useState(false);
   const setSelected = (p: string | null) => { setSettings(false); setSelectedRaw(p); };
   const cur = selected ? r.states[selected] : undefined;
+  const repo = r.repos.find((x) => x.path === selected);
+  const screenName = settings ? "Settings" : repo ? repo.name : "the overview";
 
   return (
     <ThemeProvider colorMode={choice === "system" ? "auto" : choice === "light" ? "day" : "night"} nightScheme={choice === "dimmed" ? "dark_dimmed" : "dark"}>
       <BaseStyles>
+        <ScreenProvider>
         <div className="app">
           <header className="header">
             <h1><GitBranchIcon size={20} /> Worktree Explorer</h1>
@@ -55,11 +66,13 @@ export default function App() {
               ) : cur?.data ? (
                 <RepoView key={selected} snap={cur.data} home={r.home} themeTick={tick} loading={!!cur.loading} activity={r.activity} onRefresh={() => r.refresh(selected)} />
               ) : (
-                <div className="empty">{cur?.error ? <div className="flash err">{cur.error}</div> : "Reading git state…"}</div>
+                <Unread name={repo?.name ?? ""} error={cur?.error} />
               )}
             </main>
           </div>
         </div>
+        <AskBox screenName={screenName} repos={r.repos.map((x) => x.path)} />
+        </ScreenProvider>
       </BaseStyles>
     </ThemeProvider>
   );

@@ -3,6 +3,7 @@ import { Button, Dialog } from "@primer/react";
 import { CheckIcon, CopyIcon, FileDirectoryIcon, TrashIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Proc, Snapshot } from "../lib/types";
+import { useScreenData } from "../lib/screenContext";
 import { ArchivedCleanup } from "./ArchivedCleanup";
 import { GoneBranchButton } from "./GoneBranchButton";
 import { ResetToMain } from "./ResetToMain";
@@ -62,6 +63,19 @@ export function CleanupTab({ snap, activity, onChanged }: { snap: Snapshot; acti
     remoteMerged.forEach((r) => L.push(`# git push origin --delete ${q(r.name)}   # remote deletes are never done by the app`));
     return L.join("\n");
   }, [snap, items, remoteMerged]);
+
+  useScreenData("cleanup", {
+    safeToRemove: items.map((i) => {
+      const w = i.kind === "worktree" ? snap.worktrees.find((x) => x.path === i.target) : undefined;
+      return {
+        name: i.name, kind: i.kind, selected: picked.has(i.key), blocked: !!i.blocked,
+        blockedBy: w && i.blocked ? (w.locked ? "locked" : w.ignoredFiles.length ? "ignored-files" : "program-running") : null,
+      };
+    }),
+    mustBeProtectedFirst: needsAttention.map((w) => w.name),
+    needsDecision: review.map((b) => b.name),
+    lastRun: outcomes?.map((o) => ({ name: o.item.name, kind: o.item.kind, done: o.result.ok })) ?? null,
+  });
 
   const copy = async () => { await navigator.clipboard.writeText(script); setCopied(true); setTimeout(() => setCopied(false), 1800); };
 

@@ -6,6 +6,8 @@ import { Score, hasAgent } from "./ui";
 import { shortPath } from "../lib/format";
 import { DeepScan, type useDeepScan } from "./DeepScan";
 import { normPath } from "../lib/useRepos";
+import { planData, repoSummary } from "../lib/screen";
+import { useScreenData } from "../lib/screenContext";
 
 export function Overview(p: {
   repos: RepoRef[]; states: Record<string, RepoState>; activity: Record<string, Proc[]>; home: string; root: string;
@@ -20,6 +22,13 @@ export function Overview(p: {
     del: all.reduce((n, s) => n + s!.branches.filter((b) => b.action === "Delete").length, 0),
     live: all.reduce((n, s) => n + s!.worktrees.filter((w) => hasAgent(p.activity[w.path])).length, 0),
   };
+  useScreenData("screen", {
+    screen: "overview",
+    totals: { repositories: p.repos.length, worktrees: totals.wt, agentsRunning: totals.live, holdUnprotectedWork: totals.attn, abandonedWorktrees: totals.abandoned, mergedBranchesToDelete: totals.del },
+    scanning: p.scanning, scanFailed: !!p.scanError,
+    repositories: p.repos.map((r) => repoSummary(r.name, p.states[r.path]?.data, p.activity, !!p.states[r.path]?.error)),
+    deepScan: p.deepScan.results.map((r) => ({ repository: r.repo.name, scannedTs: r.at, failed: !!r.error, result: r.plan ? planData(r.plan, r.explained) : null })),
+  });
   return (
     <>
       <div className="page-title"><h2>All repositories</h2></div>
