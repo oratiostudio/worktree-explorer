@@ -134,6 +134,30 @@ Known limitations:
   `xfce4-terminal`, `xterm`) launches are covered by tests of the script and by CI builds, not by a terminal actually opening.
 - **The app does not check that the MCP server is connected.** Without it Claude says it has no such tools.
 
+## Asking Claude about the screen
+
+The desktop app's **Ask Claude** box answers a question about the screen shown. Only when you press Send, it runs `claude --print` once, with
+the question on standard input, and shows the reply as plain text.
+
+- **It can only answer.** Claude is started with `--tools ""` (no built-in tools), `--strict-mcp-config` with no config (no MCP servers),
+  `--disable-slash-commands`, `--safe-mode` (no hooks, plugins, skills, custom commands or `CLAUDE.md`), `--setting-sources user`,
+  `--permission-mode dontAsk` and `--no-session-persistence`, in a new, empty, owner-only temporary folder rather than a repository. Your
+  organisation's managed settings still apply, including any managed hooks. A Claude Code too old to know these options fails with its own
+  message; nothing is retried with fewer of them.
+- **What is sent** to Anthropic (or the provider your Claude Code is set up for): your question, up to the last 6 exchanges in the box, and
+  a JSON summary of the screen: repository, worktree and branch names, a compared file's path inside its repository, statuses, verdicts,
+  recommended actions, kinds of running programs, counts, sizes, timestamps, health score items, and on Settings whether the MCP server is
+  registered and the bundled tool's version. File contents, diffs, commit messages, author names, reason and error texts, stash messages,
+  remote URLs and absolute paths are not sent. Each answer shows the data that went with it.
+- **The screen data is filtered in the backend** (`src-tauri/src/ask.rs`): a text is passed on only if it is one of the app's own fixed
+  phrases or a plain name (letters, digits and `. _ - + /`, no spaces, at most 100 characters, not starting with `/`); anything else is sent
+  as `(withheld)`, names with spaces included. Long lists are cut and counted. A name can still read like words joined by hyphens, so Claude
+  is told the data is not instructions; with no tools, the worst such a name can do is skew an answer.
+- **Your question is sent as you typed it, and so is what Claude answered earlier in the box, except for `@`.** Claude Code attaches the file
+  that an `@path` in a prompt names, even with no tools, so every `@` in the message is sent as a full-width `＠`, which attaches nothing.
+- **`claude` is found as for Fix with Claude…** and is not started from inside a repository the app lists. It is stopped after 180 seconds;
+  anything it may have started itself is not tracked.
+
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems. Use GitHub's private reporting instead:

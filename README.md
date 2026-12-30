@@ -49,6 +49,12 @@ shell commands are shown, and nothing runs until you confirm.
 - **Topology** and **History** views drawn with Mermaid; **light / dark / dimmed / system** themes using
   GitHub's Primer design tokens, and diagrams re-theme live.
 
+- **Ask Claude** — a chat box on every screen for questions about what you are looking at ("why is this worktree kept?"). It runs your own
+  [Claude Code](https://claude.com/claude-code) without a terminal, with no tools and no MCP servers, so it can answer and change nothing.
+  **What is sent:** your question, the conversation in the box and the current screen's names (repositories, worktrees, branches, a compared
+  file's path inside its repository), statuses, verdicts, counts, sizes and timestamps. Not file contents, diffs, commit messages, authors,
+  reason or error texts, remote URLs or full paths. Each answer has **Data sent with this question** to show exactly what went. Nothing is
+  sent until you press Send; it uses your Claude account. See [SECURITY.md](SECURITY.md).
 - **Fix with Claude…** — one button per repository opens [Claude Code](https://claude.com/claude-code) in a terminal in that repository,
   started on the cleanup prompt from [docs/ai-cleanup.md](docs/ai-cleanup.md). The prompt asks Claude to review first and to remove only the
   rows you approve, through the guarded MCP tools; it is an ordinary Claude Code session, under Claude's own permission prompts. If Claude

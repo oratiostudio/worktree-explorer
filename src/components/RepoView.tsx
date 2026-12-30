@@ -3,6 +3,8 @@ import { Button, UnderlineNav } from "@primer/react";
 import { DownloadIcon, SyncIcon, RepoIcon, GitBranchIcon, FileDirectoryIcon, TrashIcon, WorkflowIcon, GitCommitIcon, DiffIcon } from "@primer/octicons-react";
 import type { Proc, Snapshot } from "../lib/types";
 import type { Icon } from "@primer/octicons-react";
+import { repoData } from "../lib/screen";
+import { useScreenData } from "../lib/screenContext";
 import { gitGraphCode, topologyCode } from "../lib/mermaid";
 import { timeAgo, shortPath } from "../lib/format";
 import { Box, Score, hasAgent } from "./ui";
@@ -46,6 +48,11 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const topo = useCallback((p: Parameters<typeof topologyCode>[1]) => topologyCode(snap, p, liveSet), [snap, liveKey]);
   const hist = useCallback(() => (snap.graph.main.length ? gitGraphCode(snap) : null), [snap]);
+
+  const data = repoData(snap, activity);
+  // the lists of the tab being looked at; the headline numbers are on every tab
+  const shown = tab === "worktrees" || tab === "compare" ? { branches: undefined, remoteOnlyBranches: undefined } : tab === "branches" ? { worktrees: undefined } : {};
+  useScreenData("screen", { screen: "repository", tab, repository: { ...data, ...shown } });
 
   const nav = (t: Tab, label: string, icon: Icon, counter?: number) => (
     <UnderlineNav.Item aria-current={tab === t ? "page" : undefined} onSelect={(e) => { e.preventDefault(); setTab(t); }} icon={icon} counter={counter}>{label}</UnderlineNav.Item>

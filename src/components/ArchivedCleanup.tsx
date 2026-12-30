@@ -4,6 +4,7 @@ import { ArchiveIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import type { ActionResult, Snapshot } from "../lib/types";
 import { Box } from "./ui";
+import { useScreenData } from "../lib/screenContext";
 
 /**
  * Cleanup for a repository that GitHub reports as archived. An archived repo takes no more pushes, so "push it first" is not
@@ -34,6 +35,8 @@ export function ArchivedCleanup({ snap, onChanged }: { snap: Snapshot; onChanged
   const worktrees = snap.worktrees.filter((w) => !w.isMain && !(w.branch && protectedBranches.has(w.branch)));
   const localOnly = branches.filter((b) => b.aheadMain > 0 && (!b.upstream || b.upstreamGone)).length;
   const dirty = worktrees.filter((w) => w.status === "NEEDS COMMIT").length;
+
+  useScreenData("archived", { githubCheck: state, cleanupRan: result ? result.ok : null });
 
   const check = async () => {
     setState("checking"); setError(""); setResult(null);

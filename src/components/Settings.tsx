@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Checkbox, FormControl, TextInput } from "@primer/react";
 import type { CliCheck, McpStatus } from "../lib/types";
 import { api, isDesktop } from "../lib/api";
+import { useScreenData } from "../lib/screenContext";
 
 // Only a tool picked by hand is remembered; the key differs from the one older versions used, which always held a path.
 const CLI_KEY = "wte.mcpCliOverride";
@@ -50,6 +51,12 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
     const p = await (kind === "file" ? api.pickFile() : api.pickFolder());
     if (p) set(p);
   };
+
+  useScreenData("screen", {
+    screen: "settings", about: "mcp-server-registration",
+    claudeCodeFound: status?.claudeFound ?? null, registered: status?.registered ?? null, registeredWithWrites: status?.allowWrites ?? null,
+    bundledToolWorks: check?.ok ?? null, bundledToolVersion: check?.version ?? null, writesBoxTicked: writes, failed: !!problem,
+  });
 
   return (
     <div style={{ maxWidth: 760 }}>

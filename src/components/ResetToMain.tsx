@@ -4,6 +4,8 @@ import { SyncIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
 import { agentItems, explainKept } from "../lib/deepScan";
 import { size } from "../lib/format";
+import { planData } from "../lib/screen";
+import { useScreenData } from "../lib/screenContext";
 import type { Evidence, ResetPlan, ResetReport, Snapshot } from "../lib/types";
 import { useFixWithClaude } from "./FixWithClaude";
 import { Kept } from "./Kept";
@@ -29,6 +31,10 @@ export function ResetToMain({ snap, onChanged }: { snap: Snapshot; onChanged: ()
   useEffect(() => { setPlan(null); setReport(null); setError(""); }, [snap.path]);
   useEffect(() => { api.processCheckAvailable().then(setCanCheck).catch(() => setCanCheck(false)); }, []);
   useEffect(() => { api.homeDir().then((h) => setDir(`${h}/worktree-explorer-backups`)); }, []);
+
+  useScreenData("verify", plan ? { verifiedTs: verifiedAt, result: planData(plan, explained) }
+    : report ? { removalRan: true, done: report.done.length, leftAlone: report.skipped.length }
+    : { notVerifiedYet: true, running: busy === "verify", failed: !!error });
 
   const verify = async () => {
     setBusy("verify"); setError(""); setReport(null); setPlan(null);

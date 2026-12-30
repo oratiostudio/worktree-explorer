@@ -4,6 +4,7 @@ import { DiffIcon } from "@primer/octicons-react";
 import type { Blocked, CompareSource, Comparison, Diff, EditorStatus, FileState, FileVersion, Similar, Snapshot } from "../lib/types";
 import { shortPath } from "../lib/format";
 import { api } from "../lib/api";
+import { useScreenData } from "../lib/screenContext";
 import { Box, BranchChip, StatusLabel } from "./ui";
 
 const stateVariant = { subject: "accent", identical: "success", differs: "attention", missing: "secondary", unreadable: "danger" } as const;
@@ -116,6 +117,12 @@ export function CompareTab({ snap, home }: { snap: Snapshot; home: string }) {
       .catch((e) => { if (live) setError(String(e?.message ?? e)); });
     return () => { live = false; };
   }, [subjectV, other, ignoreWs]);
+
+  useScreenData("compare", {
+    comparedAgainst: snap.worktrees.find((w) => w.path === subject)?.name ?? null, source, file: path,
+    versions: cmp?.versions.map((v) => ({ worktree: v.name, state: v.state, tracking: v.tracking, bytes: v.size, contentHidden: v.blocked })) ?? null,
+    changedLines: diff?.changedLines ?? null, failed: !!error,
+  });
 
   // Committed content has no file on disk to open; only working-tree files that exist can be opened.
   const onDisk = (v: FileVersion) => source === "workingTree" && (v.state === "subject" || v.state === "identical" || v.state === "differs");

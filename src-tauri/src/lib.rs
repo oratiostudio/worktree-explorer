@@ -1,3 +1,4 @@
+mod ask;
 mod bundled_cli;
 mod claude;
 mod editor;
@@ -128,6 +129,12 @@ async fn fix_with_claude(repo: String, items: Option<Vec<claude::ScanItem>>, sca
     blocking(move || claude::fix_with_claude(&repo, &items.unwrap_or_default(), scanned_at)).await?
 }
 
+/// The chat box: a question about the screen shown, answered by Claude Code with no tools. Changes nothing. See `ask`.
+#[tauri::command]
+async fn ask_claude(question: String, screen: serde_json::Value, history: Vec<ask::Turn>, repos: Vec<String>) -> Result<ask::Answer, String> {
+    blocking(move || ask::ask(&question, &screen, &history, &repos)).await?
+}
+
 /// Read-only: what the default branch already holds of a worktree's work.
 #[tauri::command]
 async fn worktree_evidence(repo: String, path: String) -> Result<WorktreeEvidence, String> {
@@ -226,6 +233,7 @@ pub fn run() {
             check_archived,
             archived_cleanup,
             fix_with_claude,
+            ask_claude,
             worktree_evidence,
             branch_evidence,
             mcp_status,
