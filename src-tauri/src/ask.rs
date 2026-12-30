@@ -64,7 +64,7 @@ fn plain(s: &str) -> bool {
 }
 
 /// `v` with every string that is neither an app word nor a plain name withheld, and arrays cut to `max_items` with a note of how many
-/// were left out. Keys are the UI's own, held to the same rule.
+/// were left out. Keys are held to the same rule: the UI's field names, and its status words used as keys (counts by status).
 fn filter(v: &Value, max_items: usize, depth: usize) -> Value {
     if depth > MAX_DEPTH {
         return Value::String(WITHHELD.into());
@@ -80,7 +80,7 @@ fn filter(v: &Value, max_items: usize, depth: usize) -> Value {
             }
             Value::Array(out)
         }
-        Value::Object(o) => Value::Object(o.iter().filter(|(k, _)| plain(k)).map(|(k, x)| (k.clone(), filter(x, max_items, depth + 1))).collect::<Map<_, _>>()),
+        Value::Object(o) => Value::Object(o.iter().filter(|(k, _)| WORDS.contains(&k.as_str()) || plain(k)).map(|(k, x)| (k.clone(), filter(x, max_items, depth + 1))).collect::<Map<_, _>>()),
         _ => v.clone(),
     }
 }
@@ -247,6 +247,12 @@ mod tests {
             "status": "NEEDS PUSH", "branch": "feat/ok", "behind": 3, "dirty": true, "none": null,
             "subject": WITHHELD, "path": WITHHELD, "windows": WITHHELD, "lines": WITHHELD,
         }));
+    }
+
+    #[test]
+    fn counts_keyed_by_a_status_with_a_space_are_sent() {
+        let v = json!({ "worktreesByStatus": { "SAFE": 1, "NEEDS PUSH": 2, "NEEDS COMMIT": 3, "NEEDS MERGE": 4, "not an app word": 5 } });
+        assert_eq!(filter(&v, 200, 0), json!({ "worktreesByStatus": { "SAFE": 1, "NEEDS PUSH": 2, "NEEDS COMMIT": 3, "NEEDS MERGE": 4 } }));
     }
 
     #[test]
