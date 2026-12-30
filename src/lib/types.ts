@@ -82,3 +82,4 @@ export interface ResetBranch { name: string; tip: string; ok: boolean; reason: s
 export interface ResetPlan { defaultBranch: string; defaultTip: string; worktrees: ResetWorktree[]; branches: ResetBranch[]; stashes: number }
 export interface ResetTarget { id: string; commit: string }
 export interface ResetReport { ok: boolean; done: string[]; skipped: string[]; undo: string[]; backup: string | null }
+export interface AgentFound { kind: "claude" | "codex" | "grok"; path: string | null }

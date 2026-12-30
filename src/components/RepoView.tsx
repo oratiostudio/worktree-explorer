@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button, UnderlineNav } from "@primer/react";
 import { DownloadIcon, SyncIcon, RepoIcon, GitBranchIcon, FileDirectoryIcon, TrashIcon, WorkflowIcon, GitCommitIcon, DiffIcon } from "@primer/octicons-react";
 import type { Proc, Snapshot } from "../lib/types";
@@ -16,14 +16,14 @@ import { CompareTab } from "./CompareTab";
 import { MermaidView } from "./MermaidView";
 import { useFixWithClaude } from "./FixWithClaude";
 
-type Tab = "worktrees" | "branches" | "compare" | "cleanup" | "topology" | "history";
+export type Tab = "worktrees" | "branches" | "compare" | "cleanup" | "topology" | "history";
 
 const LEGEND: [string, string, string][] = [
   ["success", "SAFE / merged", ""], ["attention", "needs commit / push", ""], ["done", "needs merge", ""],
   ["danger", "conflicted", ""], ["muted", "abandoned / stale", ""],
 ];
 
-export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }: { snap: Snapshot; home: string; themeTick: number; loading: boolean; activity: Record<string, Proc[]>; onRefresh: () => void }) {
+export function RepoView({ snap, home, themeTick, loading, activity, onRefresh, want }: { /** A tab the chat asked for. */ want?: { tab: Tab }; snap: Snapshot; home: string; themeTick: number; loading: boolean; activity: Record<string, Proc[]>; onRefresh: () => void }) {
   const [fetching, setFetching] = useState(false);
   const [fetchMsg, setFetchMsg] = useState<string | null>(null);
   const doFetch = async () => {
@@ -33,7 +33,8 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
     finally { setFetching(false); }
   };
   const claude = useFixWithClaude(snap.path, snap.name);
-  const [tab, setTab] = useState<Tab>("worktrees");
+  const [tab, setTab] = useState<Tab>(want?.tab ?? "worktrees");
+  useEffect(() => { if (want) setTab(want.tab); }, [want]);
   const wt = snap.worktrees;
   const attention = wt.filter((w) => ["NEEDS COMMIT", "NEEDS PUSH", "CONFLICTED", "NEEDS MERGE"].includes(w.status)).length;
   const agents = wt.filter((w) => w.owner.kind === "agent" || w.owner.kind === "assisted").length;

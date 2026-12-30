@@ -7,7 +7,11 @@
 //! argument (`win_quote`). Elsewhere a terminal needs a command to run, so a small script is written with every value in single quotes
 //! (`sh_quote`) and the terminal is handed that file and nothing else.
 
+use crate::agent::{self, Choice};
+#[cfg(test)]
+use crate::agent::Kind;
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -115,21 +119,9 @@ fn scan_section(items: &[ScanItem], scanned_at: Option<u64>) -> String {
     format!("\n\n{}", block("scan").replace(AGE_SLOT, &age).replace(ITEMS_SLOT, &lines.join("\n")))
 }
 
-/// The first `claude` in the absolute folders of `path_var`, then in the usual install folders under each of `homes`. Only the program itself is
-/// taken on Windows (`claude.exe`): a `.cmd` wrapper would put the prompt through `cmd.exe`'s own parsing.
+#[cfg(test)]
 pub(crate) fn find_claude_in(path_var: &OsStr, homes: &[PathBuf]) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(path_var).collect();
-    for h in homes {
-        dirs.extend([h.join(".local/bin"), h.join(".claude/local")]);
-    }
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.is_file())
-}
-
-/// The `claude` program on this computer, by the same search `fix_with_claude` uses.
-pub(crate) fn find_claude() -> Option<PathBuf> {
-    find_claude_in(&std::env::var_os("PATH").unwrap_or_default(), &homes())
+    agent::find_in(Kind::Claude, path_var, homes)
 }
 
 /// The user's home folders: `HOME` and, where it is set (Windows), `USERPROFILE`, which a shell's own `HOME` can differ from.
@@ -150,10 +142,11 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The script a terminal runs: remove itself, go to the repository, become `claude` with the prompt as its one argument.
+/// The script a terminal runs: remove itself, go to the repository, become the agent with `args` (its options, then the prompt).
 #[cfg_attr(windows, allow(dead_code))]
-fn script(repo: &str, claude: &str, prompt: &str) -> String {
-    format!("#!/bin/sh\nrm -f -- \"$0\"\ncd -- {} || exit 1\nexec {} {}\n", sh_quote(repo), sh_quote(claude), sh_quote(prompt))
+fn script(repo: &str, program: &str, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    format!("#!/bin/sh\nrm -f -- \"$0\"\ncd -- {} || exit 1\nexec {} {}\n", sh_quote(repo), sh_quote(program), args.join(" "))
 }
 
 /// Terminals tried on Linux, with the option after which each takes a program and its arguments as separate words.
@@ -200,7 +193,7 @@ fn win_quote(arg: &str) -> String {
 /// build started from a terminal does), and Claude Code would then sit in a new window it cannot read from or write to. `CreateProcessW`
 /// with no handles passed lets Windows connect the child to the console it creates for it.
 #[cfg(windows)]
-fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<String>, String> {
+fn open_terminal(repo: &str, program_path: &Path, args: &[&str]) -> Result<Option<String>, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CreateProcessW, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, STARTUPINFOW};
@@ -212,8 +205,9 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
         }
         Ok(w.into_iter().chain([0]).collect())
     };
-    let program = wide(claude.as_os_str())?;
-    let mut command_line = wide(OsStr::new(&format!("{} {}", win_quote(&claude.to_string_lossy()), win_quote(prompt))))?;
+    let program = wide(program_path.as_os_str())?;
+    let words: Vec<String> = std::iter::once(program_path.to_string_lossy().into_owned()).chain(args.iter().map(|a| a.to_string())).map(|w| win_quote(&w)).collect();
+    let mut command_line = wide(OsStr::new(&words.join(" ")))?;
     let folder = wide(OsStr::new(repo))?;
     // SAFETY: every pointer is to a NUL-terminated buffer or a zeroed struct that outlives the call; `command_line` is mutable as the API
     // requires; the two handles returned on success are closed exactly once and not used again.
@@ -223,7 +217,7 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessW(program.as_ptr(), command_line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE, std::ptr::null(), folder.as_ptr(), &si, &mut pi);
         if ok == 0 {
-            return Err(format!("could not start Claude Code: {}", std::io::Error::last_os_error()));
+            return Err(format!("could not start the agent: {}", std::io::Error::last_os_error()));
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -232,8 +226,8 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
 }
 
 #[cfg(target_os = "macos")]
-fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<String>, String> {
-    let file = write_script(&script(repo, &claude.to_string_lossy(), prompt))?;
+fn open_terminal(repo: &str, program_path: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let file = write_script(&script(repo, &program_path.to_string_lossy(), args))?;
     let ran = Command::new("/usr/bin/open").arg("-a").arg("Terminal").arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     match ran {
         Ok(s) if s.success() => Ok(None),
@@ -248,7 +242,7 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<String>, String> {
+fn open_terminal(repo: &str, program_path: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let found = TERMINALS.iter().find_map(|(name, opt)| std::env::split_paths(&path_var).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.is_file()).map(|p| (p, *opt)));
     let Some((terminal, opt)) = found else {
@@ -257,7 +251,7 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
     if let Some(reason) = planted(&terminal, repo, "The terminal program")? {
         return Ok(Some(reason));
     }
-    let file = write_script(&script(repo, &claude.to_string_lossy(), prompt))?;
+    let file = write_script(&script(repo, &program_path.to_string_lossy(), args))?;
     let spawned = Command::new(&terminal).arg(opt).arg("/bin/sh").arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     match spawned {
         Ok(mut child) => {
@@ -277,7 +271,9 @@ fn open_terminal(repo: &str, claude: &Path, prompt: &str) -> Result<Option<Strin
 /// Build the prompt for the repository at `repo` and open Claude Code on it in a terminal. When Claude Code or a terminal cannot be
 /// found or started, the prompt comes back with the reason, for the user to copy; when the folder's name cannot go into a prompt, it
 /// comes back with `<name>` left for the user to fill in. An error only when `repo` is not a repository git can read.
-pub fn fix_with_claude(repo: &str, items: &[ScanItem], scanned_at: Option<u64>) -> Result<Launch, String> {
+pub fn fix_with_claude(repo: &str, items: &[ScanItem], scanned_at: Option<u64>, choice: &Choice) -> Result<Launch, String> {
+    let model = choice.model()?;
+    let title = choice.kind.title();
     let prompt = match repo_name(repo) {
         Ok(name) => prompt(&name) + &scan_section(items, scanned_at),
         Err(reason) => {
@@ -287,17 +283,18 @@ pub fn fix_with_claude(repo: &str, items: &[ScanItem], scanned_at: Option<u64>) 
         }
     };
     let not_launched = |reason: String| Launch { launched: false, reason: Some(reason), prompt: prompt.clone() };
-    let found = find_claude_in(&std::env::var_os("PATH").unwrap_or_default(), &homes());
-    let Some(claude) = found else {
+    let Some(program) = agent::find(choice.kind) else {
         // still ask git, so a folder that is no repository is an error here too
         git::repo_folder_containing(Path::new(repo), repo)?;
-        let name = if cfg!(windows) { "claude.exe" } else { "claude" };
-        return Ok(not_launched(format!("Claude Code ({name}) was not found on this computer")));
+        let name = if cfg!(windows) { format!("{}.exe", choice.kind.program()) } else { choice.kind.program().to_string() };
+        return Ok(not_launched(format!("{title} ({name}) was not found on this computer")));
     };
-    if let Some(reason) = planted(&claude, repo, "Claude Code")? {
+    if let Some(reason) = planted(&program, repo, title)? {
         return Ok(not_launched(reason));
     }
-    Ok(match open_terminal(repo, &claude, &prompt) {
+    let mut args: Vec<&str> = model.map(|m| vec!["--model", m]).unwrap_or_default();
+    args.push(&prompt);
+    Ok(match open_terminal(repo, &program, &args) {
         Ok(None) => Launch { launched: true, reason: None, prompt },
         Ok(Some(reason)) | Err(reason) => not_launched(reason),
     })
@@ -362,7 +359,7 @@ mod tests {
     #[test]
     fn every_value_in_the_script_is_one_quoted_word() {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
-        let s = script("/r e/po", "/bin/cl'aude", "a \"b\"\n$(c) `d`");
+        let s = script("/r e/po", "/bin/cl'aude", &["a \"b\"\n$(c) `d`"]);
         assert_eq!(s, "#!/bin/sh\nrm -f -- \"$0\"\ncd -- '/r e/po' || exit 1\nexec '/bin/cl'\\''aude' 'a \"b\"\n$(c) `d`'\n");
     }
 
@@ -416,7 +413,7 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nprintf '%s|%s|%s' \"$#\" \"$PWD\" \"$1\" > \"$OUT\"\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let nasty = format!("{}\n'; touch pwned; `touch pwned` $(touch pwned) \"x\" \\", prompt("my-app"));
-        let file = write_script(&script(&repo.to_string_lossy(), &fake.to_string_lossy(), &nasty)).unwrap();
+        let file = write_script(&script(&repo.to_string_lossy(), &fake.to_string_lossy(), &[&nasty])).unwrap();
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
         let out = tmp.join("out");
         let st = std::process::Command::new("/bin/sh").arg(&file).env("OUT", &out).current_dir(&tmp).status().unwrap();
@@ -431,7 +428,7 @@ mod tests {
     #[test]
     #[ignore = "opens a terminal running Claude Code"]
     fn opens_a_real_terminal() {
-        let l = fix_with_claude(&std::env::var("REPO").expect("set REPO"), &[], None).unwrap();
+        let l = fix_with_claude(&std::env::var("REPO").expect("set REPO"), &[], None, &Choice::default()).unwrap();
         assert!(l.launched, "{:?}", l.reason);
     }
 
@@ -440,7 +437,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("we-claude-norepo-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         assert!(planted(Path::new("/nowhere/claude"), &tmp.to_string_lossy(), "Claude Code").is_err());
-        assert!(fix_with_claude(&tmp.join("a$b").to_string_lossy(), &[], None).is_err(), "no repository, whatever its name");
+        assert!(fix_with_claude(&tmp.join("a$b").to_string_lossy(), &[], None, &Choice::default()).is_err(), "no repository, whatever its name");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

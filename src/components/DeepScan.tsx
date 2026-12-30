@@ -39,7 +39,7 @@ function RepoResult({ r, onOpen }: { r: ScanResult; onOpen: (path: string) => vo
         <span className="muted">scanned {timeAgo(r.at)}</span>
         <span style={{ flex: 1 }} />
         <Button size="small" onClick={() => onOpen(r.repo.path)}>Open</Button>
-        {plan && <Button size="small" leadingVisual={HubotIcon} onClick={() => claude.launch(agentItems(plan, r.explained), r.at)} disabled={claude.busy}>Review with Claude</Button>}
+        {plan && <Button size="small" leadingVisual={HubotIcon} onClick={() => claude.launch(agentItems(plan, r.explained), r.at)} disabled={claude.busy}>Review with agent</Button>}
         {plan && claude.helpButton}
       </div>
       {claude.panel}
