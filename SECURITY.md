@@ -93,6 +93,10 @@ repository and `claude` can live in it. The folder must be an existing absolute 
 (`--allow-writes`) are added only if you tick the box. An existing entry is replaced only when you choose to; the app reads Claude's config file to
 tell (it starts nothing). The command runs in your home folder, for at most 20 seconds.
 
+With **Codex** or **Grok Build** chosen, Register runs `codex mcp add` or `grok mcp add` under the same rules, adding the entry to that agent's
+own user config. To show whether it is registered, the Settings page runs that program with `mcp list --json`, unless it is inside the scan
+folder or a repository shown.
+
 ## Deep scan
 
 **Scan all repositories** runs Verify on every repository the app lists, one after another, including ones you have never opened: each is
@@ -100,6 +104,10 @@ fetched from its `origin`, which can run helpers named in that repository's own 
 repositories you trust. It removes nothing.
 
 ## Starting Claude Code: "Fix with Claude…"
+
+With Codex or Grok Build chosen in Settings, the button reads **Fix with Codex…** or **Fix with Grok Build…** and starts that program the same
+way, with the model if you named one. What follows about quoting, the prompt and the planted-program rule applies to it too; its permission
+prompts and settings are its own.
 
 The desktop app's **Fix with Claude…** button starts the Claude Code CLI (`claude`) in a terminal window, in the repository's folder, with the
 prompt from `docs/ai-cleanup.md` as its one argument. It runs only when you click it. The app changes Claude's settings only when you click **Register** on the Settings page (see below), passes no
@@ -136,8 +144,20 @@ Known limitations:
 
 ## Asking Claude about the screen
 
-The desktop app's **Ask Claude** box answers a question about the screen shown. Only when you press Send, it runs `claude --print` once, with
-the question on standard input, and shows the reply as plain text.
+**The agent** is Claude Code, Codex or Grok Build, chosen in Settings. The app starts only a `claude`, `codex` or `grok` it finds on `PATH` or in the usual install
+folders, never a path or command typed in the app, and not one inside a listed repository. A model name is limited to the characters model
+names use. With **Codex**, Ask runs `codex exec` with its shell, code runner, apps, plugins, hooks, browser, computer-use, image and
+sub-agent features disabled, web search off, a read-only sandbox, none of your `config.toml` (so no MCP servers) or rules, and no saved
+session. An answer is refused if the run shows a tool was used, which is noticed only after the fact. This was tested with codex-cli 0.180.0;
+a Codex global `AGENTS.md` may still be read. With **Grok Build**, which has no switch for "no tools", the tool list is cut to its to-do list, shell, read, edit,
+search, web and MCP calls are denied, the `strict` sandbox is on and other agents' configuration is not imported; an answer is refused if a
+tool call completed. Your own `~/.grok` settings, plugins and hooks still load, and Grok keeps a record of each question under `~/.grok`.
+This was tested with grok 1.0.116. The rest of this section describes Claude Code.
+
+The desktop app's **Ask** box answers a question about the screen shown. Only when you press Send, it runs `claude --print` once, with
+the question on standard input, and shows the reply as text with bold, code and lists, never as HTML. A `BUTTON:` line in the reply becomes a
+button only for a known screen and a listed repository, and the button only opens that screen, so a name that steered the reply cannot make the
+app change anything.
 
 - **It can only answer.** Claude is started with `--tools ""` (no built-in tools), `--strict-mcp-config` with no config (no MCP servers),
   `--disable-slash-commands`, `--safe-mode` (no hooks, plugins, skills, custom commands or `CLAUDE.md`), `--setting-sources user`,

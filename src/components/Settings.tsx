@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Checkbox, FormControl, TextInput } from "@primer/react";
 import type { CliCheck, McpStatus } from "../lib/types";
 import { api, isDesktop } from "../lib/api";
 import { useScreenData } from "../lib/screenContext";
+import { useAgent } from "../lib/agent";
+import { AgentSettings } from "./AgentSettings";
 
 // Only a tool picked by hand is remembered; the key differs from the one older versions used, which always held a path.
 const CLI_KEY = "wte.mcpCliOverride";
 
 /** Settings: connect the worktree-explorer MCP server to Claude Code. Registering runs `claude mcp add` only when clicked. */
 export function Settings({ root, home, repos }: { root: string; home: string; repos: string[] }) {
+  const agent = useAgent();
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [check, setCheck] = useState<CliCheck | null>(null);
   const [cliRaw, setCli] = useState(() => localStorage.getItem(CLI_KEY) ?? "");
@@ -23,8 +26,17 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
   const [done, setDone] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const refresh = useCallback(() => api.mcpStatus().then(setStatus).catch(() => setStatus(null)), []);
-  useEffect(() => { refresh(); }, [refresh]);
+  // Codex and Grok answer slowly: only the reply to the latest question is shown
+  const asked = useRef(0);
+  const repoKey = repos.join("\n"); // the array is new on every render
+  const refresh = useCallback(() => {
+    const mine = ++asked.current;
+    const show = (s: McpStatus | null) => { if (asked.current === mine) setStatus(s); };
+    api.mcpStatus(scan, repoKey ? repoKey.split("\n") : []).then(show).catch(() => show(null));
+  }, [scan, repoKey]);
+  useEffect(() => { asked.current++; setStatus(null); setDone(null); }, [agent.kind]);
+  // waits for typing in the folder field to stop, since asking can start a program
+  useEffect(() => { const t = setTimeout(refresh, 300); return () => clearTimeout(t); }, [refresh, agent.kind]);
   useEffect(() => { api.mcpCliCheck().then(setCheck).catch((e) => setCheck({ ok: false, path: null, version: null, problem: String(e) })); }, []);
   const cliReady = !!cli || !!check?.ok;
 
@@ -35,7 +47,7 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
     let live = true;
     api.mcpPreview(cli, scan, writes, repos).then((p) => live && (setPreview(p), setProblem(null)), (e) => live && (setPreview(null), setProblem(String(e))));
     return () => { live = false; };
-  }, [cli, cliReady, scan, writes, repos]);
+  }, [cli, cliReady, scan, writes, repos, agent.kind]);
 
   const register = async () => {
     setBusy(true); setDone(null);
@@ -53,19 +65,21 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
   };
 
   useScreenData("screen", {
-    screen: "settings", about: "mcp-server-registration",
-    claudeCodeFound: status?.claudeFound ?? null, registered: status?.registered ?? null, registeredWithWrites: status?.allowWrites ?? null,
+    screen: "settings", about: "settings-of-the-Worktree-Explorer-app-not-a-project", chosenAiAgent: agent.kind,
+    chosenAiAgentFound: status?.claudeFound ?? null, mcpServerRegisteredWithAgent: status?.registered ?? null, registeredWithWrites: status?.allowWrites ?? null,
     bundledToolWorks: check?.ok ?? null, bundledToolVersion: check?.version ?? null, writesBoxTicked: writes, failed: !!problem,
   });
 
   return (
     <div style={{ maxWidth: 760 }}>
       <h2 style={{ marginTop: 0 }}>Settings</h2>
-      <h3>MCP server for Claude Code</h3>
-      <p className="muted">Lets Claude Code read your repositories through <b>worktree-explorer-cli</b>, which <b>Fix with Claude…</b> relies on. Register adds one entry to Claude Code’s own user settings by running <code>claude mcp add</code>. This app changes nothing else.</p>
+      <AgentSettings />
+
+      <h3>MCP server for {agent.title}</h3>
+      <p className="muted">Lets {agent.title} read your repositories through <b>worktree-explorer-cli</b>, which <b>Fix with…</b> relies on. Register adds one entry to {agent.title}’s own user settings by running <code>{agent.kind} mcp add</code>. This app changes nothing else.</p>
 
       {!isDesktop && <div className="flash warn">Registering needs the desktop app (npm run tauri dev).</div>}
-      {status && !status.claudeFound && <div className="flash warn">Claude Code (<code>claude</code>) was not found on this computer, so it cannot be registered here. <a href="https://claude.com/claude-code">Get Claude Code</a>.</div>}
+      {status && !status.claudeFound && <div className="flash warn">{agent.title} (<code>{agent.kind}</code>) was not found on this computer, so it cannot be registered here.</div>}
       {status?.registered && (
         <div className="flash info">Registered{status.allowWrites ? " with the write tools on" : ", read-only"}. <span className="mono">{status.command} mcp --root {status.root}</span></div>
       )}
@@ -99,8 +113,8 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
 
       <FormControl className="field">
         <Checkbox checked={writes} onChange={(e) => setWrites(e.target.checked)} />
-        <FormControl.Label>Allow Claude to remove worktrees and branches (<code>--allow-writes</code>)</FormControl.Label>
-        <FormControl.Caption>Off by default: the tools can only read. When on, Claude can remove rows you approve; each removal is still re-checked and can be refused.</FormControl.Caption>
+        <FormControl.Label>Allow {agent.title} to remove worktrees and branches (<code>--allow-writes</code>)</FormControl.Label>
+        <FormControl.Caption>Off by default: the tools can only read. When on, {agent.title} can remove rows you approve; each removal is still re-checked and can be refused.</FormControl.Caption>
       </FormControl>
 
       {preview && <><div className="muted">This will run:</div><pre className="mono" style={{ whiteSpace: "pre-wrap", margin: "4px 0 12px" }}>{preview}</pre></>}
@@ -108,7 +122,7 @@ export function Settings({ root, home, repos }: { root: string; home: string; re
       {done && <div className="flash info">{done}</div>}
 
       <Button variant="primary" onClick={register} disabled={busy || !isDesktop || !status?.claudeFound || !preview}>
-        {busy ? "Registering…" : status?.registered ? "Replace registration" : "Register with Claude Code"}
+        {busy ? "Registering…" : status?.registered ? "Replace registration" : `Register with ${agent.title}`}
       </Button>
     </div>
   );

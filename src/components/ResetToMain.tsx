@@ -110,7 +110,7 @@ export function ResetToMain({ snap, onChanged }: { snap: Snapshot; onChanged: ()
               {claude.panel}
               <div style={{ marginTop: 10 }}>
                 <Button variant="danger" size="small" onClick={() => setOpen(true)}>Remove and reset to {plan.defaultBranch}…</Button>{" "}
-                <Button size="small" disabled={claude.busy} onClick={() => claude.launch(agentItems(plan, explained), verifiedAt)}>Review with Claude</Button>
+                <Button size="small" disabled={claude.busy} onClick={() => claude.launch(agentItems(plan, explained), verifiedAt)}>Review with agent</Button>
               </div>
             </>
           )}

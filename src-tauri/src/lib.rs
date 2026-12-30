@@ -1,5 +1,6 @@
 mod ask;
 mod bundled_cli;
+mod agent;
 mod claude;
 mod editor;
 mod mcp_setup;
@@ -123,16 +124,16 @@ async fn archived_cleanup(repo: String, backup_dir: String, acknowledged: bool, 
     blocking(move || actions::archived_backup_cleanup(&repo, &backup_dir, acknowledged, ack_no_process_check)).await
 }
 
-/// Opens Claude Code in a terminal in the repository, started on the cleanup prompt. Only runs when the user clicks the button.
+/// Opens the chosen agent in a terminal in the repository, started on the cleanup prompt. Only runs when the user clicks the button.
 #[tauri::command]
-async fn fix_with_claude(repo: String, items: Option<Vec<claude::ScanItem>>, scanned_at: Option<u64>) -> Result<claude::Launch, String> {
-    blocking(move || claude::fix_with_claude(&repo, &items.unwrap_or_default(), scanned_at)).await?
+async fn fix_with_claude(repo: String, items: Option<Vec<claude::ScanItem>>, scanned_at: Option<u64>, agent: Option<agent::Choice>) -> Result<claude::Launch, String> {
+    blocking(move || claude::fix_with_claude(&repo, &items.unwrap_or_default(), scanned_at, &agent.unwrap_or_default())).await?
 }
 
-/// The chat box: a question about the screen shown, answered by Claude Code with no tools. Changes nothing. See `ask`.
+/// The chat box: a question about the screen shown, answered by the chosen agent with its tools off. Changes nothing. See `ask`.
 #[tauri::command]
-async fn ask_claude(question: String, screen: serde_json::Value, history: Vec<ask::Turn>, repos: Vec<String>) -> Result<ask::Answer, String> {
-    blocking(move || ask::ask(&question, &screen, &history, &repos)).await?
+async fn ask_claude(question: String, screen: serde_json::Value, history: Vec<ask::Turn>, repos: Vec<String>, agent: Option<agent::Choice>) -> Result<ask::Answer, String> {
+    blocking(move || ask::ask(&question, &screen, &history, &repos, &agent.unwrap_or_default())).await?
 }
 
 /// Read-only: what the default branch already holds of a worktree's work.
@@ -150,10 +151,16 @@ fn paths(v: Vec<String>) -> Vec<std::path::PathBuf> {
     v.into_iter().map(std::path::PathBuf::from).collect()
 }
 
-/// Whether the worktree-explorer MCP server is registered with Claude Code (read from its user config file; nothing is started).
+/// Which agents are installed. Nothing is started.
 #[tauri::command]
-async fn mcp_status() -> Result<mcp_setup::Status, String> {
-    blocking(mcp_setup::status).await
+async fn agents_found() -> Result<Vec<agent::Found>, String> {
+    blocking(agent::found).await
+}
+
+/// Whether the worktree-explorer MCP server is registered with the agent. For Claude Code its config file is read; Codex and Grok are asked (`mcp list`).
+#[tauri::command]
+async fn mcp_status(root: String, repos: Vec<String>, agent: Option<agent::Kind>) -> Result<mcp_setup::Status, String> {
+    blocking(move || mcp_setup::status(agent.unwrap_or_default(), &root, &paths(repos))).await
 }
 
 /// The command-line tool that ships inside the app: whether it is there, runs, and matches the app's version. Starts only that file, with `--version`.
@@ -162,16 +169,16 @@ async fn mcp_cli_check() -> Result<bundled_cli::Check, String> {
     blocking(bundled_cli::check).await
 }
 
-/// The exact `claude mcp add` command Register would run, so the user sees it first. Runs nothing. An empty `cli` means the bundled tool.
+/// The exact `mcp add` command Register would run, so the user sees it first. Runs nothing. An empty `cli` means the bundled tool.
 #[tauri::command]
-async fn mcp_preview(cli: String, root: String, allow_writes: bool, repos: Vec<String>) -> Result<String, String> {
-    blocking(move || mcp_setup::preview(&cli, &root, allow_writes, &paths(repos))).await?
+async fn mcp_preview(cli: String, root: String, allow_writes: bool, repos: Vec<String>, agent: Option<agent::Kind>) -> Result<String, String> {
+    blocking(move || mcp_setup::preview(agent.unwrap_or_default(), &cli, &root, allow_writes, &paths(repos))).await?
 }
 
-/// Registers the MCP server with Claude Code (`claude mcp add`, user scope). Only runs when the user clicks Register.
+/// Registers the MCP server with the chosen agent (`mcp add`, the user's own config). Only runs when the user clicks Register.
 #[tauri::command]
-async fn mcp_register(cli: String, root: String, allow_writes: bool, replace: bool, repos: Vec<String>) -> Result<String, String> {
-    blocking(move || mcp_setup::register(&cli, &root, allow_writes, replace, &paths(repos))).await?
+async fn mcp_register(cli: String, root: String, allow_writes: bool, replace: bool, repos: Vec<String>, agent: Option<agent::Kind>) -> Result<String, String> {
+    blocking(move || mcp_setup::register(agent.unwrap_or_default(), &cli, &root, allow_writes, replace, &paths(repos))).await?
 }
 
 /// Asks the remote what it holds and reports what a reset would remove. Removes nothing. Only runs when the user clicks Verify.
@@ -234,6 +241,7 @@ pub fn run() {
             archived_cleanup,
             fix_with_claude,
             ask_claude,
+            agents_found,
             worktree_evidence,
             branch_evidence,
             mcp_status,
