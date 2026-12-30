@@ -64,6 +64,10 @@ For when the work in a repository is finished (the Cleanup tab). **Verify** fetc
 
 **Remove** checks everything again, then removes those worktrees with `git worktree remove` (never `--force`), deletes their branches and fast-forwards the default branch. Ignored build folders (`node_modules`, `target`, `dist`, `build`, `gen` and the like) are deleted. Every other ignored file, and anything inside those folders that looks like a secret or a database, is first copied to a backup folder and compared byte for byte. Pull requests are only checked when `origin` is on github.com (through `gh`); for other remotes the branches on `origin` are the only proof.
 
+**Deep scan** (Overview) runs Verify on every repository and lists what can go and why the rest stays, including how much of each
+kept item is already on the default branch. It fetches and removes nothing; open a repository to remove. **Review with Claude** starts
+Claude Code on those results (see [docs/ai-cleanup.md](docs/ai-cleanup.md)). Claude advises; removal stays with the guarded actions.
+
 ## Safety model
 
 Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:

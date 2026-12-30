@@ -18,7 +18,7 @@ export function WorktreesTable({ snap, home, activity, onRefresh }: { snap: Snap
       setResult({ ok: r.ok, text: r.undo ? `${r.message}\nUndo: ${r.undo}` : r.message });
       if (r.ok) onRefresh();
     } catch (e) { setResult({ ok: false, text: String(e) }); }
-    finally { setPulling(null); }
+    finally { setPulling(null); setAck(false); }
   };
   const order = ["CONFLICTED", "NEEDS COMMIT", "NEEDS PUSH", "NEEDS MERGE", "ABANDONED", "SAFE"];
   const rows = [...snap.worktrees].sort((a, b) => Number(b.isMain === false) - Number(a.isMain === false) || order.indexOf(a.status) - order.indexOf(b.status));

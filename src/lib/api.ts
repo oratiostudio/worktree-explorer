@@ -1,4 +1,4 @@
-import type { ActionResult, ClaudeLaunch, CliCheck, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, ResetPlan, ResetReport, ResetTarget, Snapshot } from "./types";
+import type { ActionResult, ClaudeLaunch, CliCheck, McpStatus, CompareSource, Comparison, Diff, EditorStatus, FileList, Similar, Proc, RepoRef, ResetPlan, ResetReport, ResetTarget, Snapshot, AgentItem, Evidence } from "./types";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -59,7 +59,9 @@ export const api = {
     inTauri ? invoke<ResetPlan>("reset_plan", { repo, ackNoProcessCheck }) : Promise.reject(new Error("Verifying needs the desktop app (npm run tauri dev).")),
   resetToMain: (repo: string, worktrees: ResetTarget[], branches: ResetTarget[], backupDir: string, ackNoProcessCheck = false) =>
     inTauri ? invoke<ResetReport>("reset_to_main", { repo, worktrees, branches, backupDir, ackNoProcessCheck }) : Promise.reject(new Error("Cleanup actions need the desktop app (npm run tauri dev).")),
-  fixWithClaude: (repo: string) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
+  fixWithClaude: (repo: string, items?: AgentItem[], scannedAt?: number) => (inTauri ? invoke<ClaudeLaunch>("fix_with_claude", { repo, items, scannedAt }) : Promise.reject(new Error("Opening Claude Code needs the desktop app (npm run tauri dev)."))),
+  worktreeEvidence: (repo: string, path: string) => (inTauri ? invoke<Evidence>("worktree_evidence", { repo, path }) : needsDesktop<Evidence>()),
+  branchEvidence: (repo: string, branch: string) => (inTauri ? invoke<Evidence>("branch_evidence", { repo, branch }) : needsDesktop<Evidence>()),
   mcpStatus: () => (inTauri ? invoke<McpStatus>("mcp_status") : Promise.resolve<McpStatus>({ claudeFound: false, registered: false, command: null, root: null, allowWrites: false })),
   mcpCliCheck: () => (inTauri ? invoke<CliCheck>("mcp_cli_check") : Promise.resolve<CliCheck>({ ok: false, path: null, version: null, problem: "Checking the command-line tool needs the desktop app." })),
   mcpPreview: (cli: string, root: string, allowWrites: boolean, repos: string[]) => (inTauri ? invoke<string>("mcp_preview", { cli, root, allowWrites, repos }) : needsDesktopSettings<string>()),

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button } from "@primer/react";
 import { HubotIcon } from "@primer/octicons-react";
-import type { ClaudeLaunch } from "../lib/types";
+import type { AgentItem, ClaudeLaunch } from "../lib/types";
 import { api, isDesktop } from "../lib/api";
 
 /** The one command that connects the MCP server to Claude Code, as in the README. */
@@ -20,19 +20,21 @@ export function useFixWithClaude(repo: string, name: string) {
   const [help, setHelp] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
-  const launch = async () => {
+  const launch = async (items?: AgentItem[], scannedAt?: number) => {
     setBusy(true); setResult(null); setError(null); setCopied(null);
-    try { setResult(await api.fixWithClaude(repo)); }
+    try { setResult(await api.fixWithClaude(repo, items, scannedAt)); }
     catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   };
   const copy = async (what: string, text: string) => setCopied((await copyText(text)) ? what : "failed");
   const copyNote = (what: string) => copied === what ? <span className="muted"> Copied.</span> : copied === "failed" ? <span className="muted"> Could not copy to the clipboard.</span> : null;
 
+  const helpButton = <Button variant="invisible" onClick={() => setHelp((h) => !h)} aria-expanded={help}>First time?</Button>;
+
   const buttons = (
     <>
-      <Button leadingVisual={HubotIcon} onClick={launch} disabled={busy || !isDesktop} title="Open Claude Code in a terminal in this repository, started on the cleanup prompt">{busy ? "Opening…" : "Fix with Claude…"}</Button>
-      <Button variant="invisible" onClick={() => setHelp((h) => !h)} aria-expanded={help}>First time?</Button>
+      <Button leadingVisual={HubotIcon} onClick={() => launch()} disabled={busy || !isDesktop} title="Open Claude Code in a terminal in this repository, started on the cleanup prompt">{busy ? "Opening…" : "Fix with Claude…"}</Button>
+      {helpButton}
     </>
   );
 
@@ -60,5 +62,5 @@ export function useFixWithClaude(repo: string, name: string) {
       )}
     </>
   );
-  return { buttons, panel };
+  return { buttons, helpButton, panel, launch, busy };
 }
