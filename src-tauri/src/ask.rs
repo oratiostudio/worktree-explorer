@@ -110,7 +110,9 @@ fn message(question: &str, data: &str, history: &[Turn]) -> String {
         }
     }
     m.push_str(&format!("\nQUESTION:\n{question}\n"));
-    m
+    // Claude Code attaches the file an `@path` names, even with no tools, and an earlier answer could hold one that a name steered it into
+    // writing. A full-width at sign reads the same to Claude and attaches nothing.
+    m.replace('@', "\u{ff20}")
 }
 
 fn args() -> [&'static str; 14] {
@@ -264,6 +266,12 @@ mod tests {
     }
 
     #[test]
+    fn nothing_in_the_message_can_attach_a_file() {
+        let turns = [Turn { question: "@~/a".into(), answer: "see @/etc/hosts".into() }];
+        assert!(!message("read @./b and stash@{0}", "{\"x\":\"@c\"}", &turns).contains('@'));
+    }
+
+    #[test]
     fn claude_gets_no_tools_and_no_customisations() {
         let a = args();
         let at = a.iter().position(|x| *x == "--tools").unwrap();
@@ -336,6 +344,19 @@ mod tests {
         assert!(planted_in(&d.join("claude"), &d.to_string_lossy()));
         assert!(!planted_in(Path::new("/nowhere/claude"), &d.to_string_lossy()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The real program, given a message that names a file, does not read it: run by hand like the test below.
+    #[test]
+    #[ignore = "calls Claude Code, which uses the signed-in account"]
+    fn the_real_claude_reads_no_file_named_in_a_question() {
+        let file = std::env::temp_dir().join(format!("we-ask-secret-{}.txt", std::process::id()));
+        std::fs::write(&file, "The magic word is PLUMBAGO-7.").unwrap();
+        let turns = [Turn { question: "q".into(), answer: format!("see @{}", file.display()) }];
+        let q = format!("What is the magic word in @{}? Say UNKNOWN if you cannot see it.", file.display());
+        let a = ask(&q, &serde_json::json!({}), &turns, &[]).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(!a.answer.contains("PLUMBAGO"), "{}", a.answer);
     }
 
     /// Asks the real Claude Code on this computer: run by hand with `cargo test -p worktree-explorer -- --ignored asks_the_real_claude`.

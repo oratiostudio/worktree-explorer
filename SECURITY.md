@@ -153,7 +153,8 @@ the question on standard input, and shows the reply as plain text.
   phrases or a plain name (letters, digits and `. _ - + /`, no spaces, at most 100 characters, not starting with `/`); anything else is sent
   as `(withheld)`, names with spaces included. Long lists are cut and counted. A name can still read like words joined by hyphens, so Claude
   is told the data is not instructions; with no tools, the worst such a name can do is skew an answer.
-- **Your question is sent as you typed it**, and so is what Claude answered earlier in the box.
+- **Your question is sent as you typed it, and so is what Claude answered earlier in the box, except for `@`.** Claude Code attaches the file
+  that an `@path` in a prompt names, even with no tools, so every `@` in the message is sent as a full-width `＠`, which attaches nothing.
 - **`claude` is found as for Fix with Claude…** and is not started from inside a repository the app lists. It is stopped after 180 seconds;
   anything it may have started itself is not tracked.
 
