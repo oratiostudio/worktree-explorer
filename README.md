@@ -69,13 +69,16 @@ For when the work in a repository is finished (the Cleanup tab). **Verify** fetc
 Reading is the default. The only code that changes a repository is `crates/worktree-core/src/actions.rs`, and it:
 
 - re-reads the repo and re-proves safety at the moment of the action (never trusts the UI's earlier view);
-- never uses `--force` (the one exception is cleanup of a repository GitHub reports as **archived**, which first writes a verified `git bundle` and a patch of uncommitted edits, and uses it only to remove a worktree whose edits are in that patch), never deletes remote branches, never touches the main checkout or default branch;
-- refuses worktrees with uncommitted changes, unpushed or unmerged commits, a lock, or a running process inside;
+- never uses `--force` (the one exception is cleanup of a repository GitHub reports as **archived**, which first writes a verified `git bundle` and a patch of uncommitted edits, and uses it only to remove a worktree whose edits are in that patch), never deletes remote branches, never removes the main checkout or default branch (only Pull and reset to main fast-forward them);
+- refuses worktrees with uncommitted changes, unpushed or unmerged commits, a lock, or a running process inside (Pull, which only fast-forwards, ignores idle shells);
 - uses `git branch -d` for merged branches, and `-D` only when every commit has a patch-equivalent in the default
   branch (rebase-merges and cherry-picks); the archived-repository cleanup instead deletes each branch with `git update-ref -d`
   against the exact commit it backed up, so a branch that moved in between is kept;
 - returns an undo command (`git worktree add …` / `git branch <name> <sha>`, or a fetch from the bundle for the archived cleanup); when a name or path holds characters no Windows shell can quote safely (`"`, `$`, a backtick, `%`, a typographic double quote) no command is returned and the message says how to restore by hand
   for everything it removes.
+
+**Pull** (Worktrees table, or `pull` in the CLI) fetches the branch's remote and fast-forwards it. It refuses a detached or diverged
+branch, uncommitted changes, and a worktree that a program other than an idle shell is using. It is not offered over MCP, like fetch.
 
 Squash merges cannot be proven from history alone, so those branches are shown as *Review* rather than *Delete*.
 
@@ -215,6 +218,7 @@ cargo run -q -p worktree-cli -- remove-worktree <repo> <path> [--yes]
 cargo run -q -p worktree-cli -- delete-branch <repo> <branch> [--yes]
 cargo run -q -p worktree-cli -- prune <repo> [--yes]
 cargo run -q -p worktree-cli -- fetch <repo>
+cargo run -q -p worktree-cli -- pull <repo> <path> [--yes]  # fast-forward only; needs `lsof`, so not on Windows
 ```
 
 Changing commands ask you to type `yes` (without a terminal they refuse unless you pass `--yes`) and

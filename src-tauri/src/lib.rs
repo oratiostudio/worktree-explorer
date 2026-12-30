@@ -178,6 +178,11 @@ async fn fetch_repo(repo: String) -> Result<ActionResult, String> {
 }
 
 #[tauri::command]
+async fn pull_worktree(repo: String, path: String, ack_no_process_check: bool) -> Result<ActionResult, String> {
+    blocking(move || actions::pull_worktree(&repo, &path, ack_no_process_check)).await
+}
+
+#[tauri::command]
 async fn process_check_available() -> Result<bool, String> {
     blocking(proc::available).await
 }
@@ -215,6 +220,7 @@ pub fn run() {
             mcp_register,
             prune_worktrees,
             fetch_repo,
+            pull_worktree,
             reset_plan,
             reset_to_main,
             process_check_available,

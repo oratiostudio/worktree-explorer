@@ -95,7 +95,7 @@ export function RepoView({ snap, home, themeTick, loading, activity, onRefresh }
 
       {tab === "worktrees" && (
         <>
-          <Box title="Worktrees" icon={<FileDirectoryIcon size={16} />}><WorktreesTable snap={snap} home={home} activity={activity} /></Box>
+          <Box title="Worktrees" icon={<FileDirectoryIcon size={16} />}><WorktreesTable snap={snap} home={home} activity={activity} onRefresh={onRefresh} /></Box>
           {snap.health.items.length > 0 && (
             <Box title={`Health score ${snap.health.score}/100`}><div className="box-body"><ul className="health-list">
               {snap.health.items.map((i) => <li key={i.label}><span>{i.label} <span className="muted">×{i.count}</span></span><span className="num-down mono">−{i.penalty}</span></li>)}

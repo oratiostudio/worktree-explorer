@@ -4,7 +4,7 @@
 //! it never trusts what the UI believed a moment ago. Nothing here uses
 //! `--force`, deletes remote branches, or touches a worktree that has
 //! uncommitted/unpushed work, files git would silently discard, or a live
-//! process inside. When a check cannot be performed, the action refuses.
+//! process inside (`pull_worktree`, which only fast-forwards, ignores idle shells). When a check cannot be performed, the action refuses.
 //!
 //! The one exception is `archived_backup_cleanup` (feature `archive-cleanup`): on a repository GitHub reports as
 //! archived, nothing can ever be pushed, so it replaces "protect that work first" with a verified `git bundle` backup
@@ -1388,6 +1388,82 @@ pub fn fetch(repo: &str) -> ActionResult {
     }
 }
 
+/// Fast-forwards the branch checked out in `path` to its upstream. Never creates a merge commit, rebases or overwrites a local
+/// file: it refuses a detached or diverged branch, uncommitted changes, and a worktree a program other than an idle shell is using.
+pub fn pull_worktree(repo: &str, path: &str, ack_no_process_check: bool) -> ActionResult {
+    match pull_checked(repo, path, ack_no_process_check) {
+        Ok(r) => r,
+        Err(e) => refuse(e),
+    }
+}
+
+fn pull_checked(repo: &str, path: &str, ack: bool) -> Result<ActionResult, String> {
+    let snap = git::snapshot(repo)?;
+    let target = canon(path);
+    let w = snap.worktrees.iter().find(|w| canon(&w.path) == target).ok_or("that path is not a worktree of this repository")?;
+    if w.missing || w.prunable.is_some() {
+        return Err("the worktree folder is missing".into());
+    }
+    let branch = w.branch.clone().ok_or("not pulling: this worktree is not on a branch")?;
+    let setting = |key: &str| git::run(&w.path, &["config", "--get", &format!("branch.{branch}.{key}")]).map(|s| s.trim().to_string());
+    let remote = setting("remote").map_err(|_| format!("not pulling: {branch} has no upstream"))?;
+    if remote.starts_with('-') {
+        return Err("not pulling: the upstream remote has an unsafe name".into());
+    }
+    // "." is an upstream that is another local branch: there is nothing to fetch.
+    if remote != "." {
+        git::run_mut(&w.path, &["fetch", "--prune", &remote], Duration::from_secs(180)).map_err(|e| format!("could not fetch from {remote}: {e}"))?;
+    }
+    let upstream = git::run(&w.path, &["rev-parse", "--verify", "@{upstream}^{commit}"])
+        .map_err(|_| format!("not pulling: the upstream of {branch} no longer exists"))?
+        .trim()
+        .to_string();
+
+    // the fetch can take minutes: read the worktree again before touching its files
+    let snap = git::snapshot(repo)?;
+    let w = snap.worktrees.iter().find(|w| canon(&w.path) == target).ok_or("the worktree is gone")?;
+    if w.branch.as_deref() != Some(branch.as_str()) {
+        return Err("not pulling: the worktree switched branches meanwhile".into());
+    }
+    let head = full_head(&w.path)?;
+    if contains(&w.path, &head, &upstream) {
+        return Ok(ok("already up to date", None));
+    }
+    if !contains(&w.path, &upstream, &head) {
+        return Err(format!("not pulling: {branch} and its upstream have both moved on, so this is not a fast-forward. Merge or rebase it yourself."));
+    }
+    if w.dirty.staged + w.dirty.modified + w.dirty.conflicted > 0 {
+        return Err("not pulling: the worktree has uncommitted changes".into());
+    }
+    in_use_guard(&w.path, &snap.worktrees, ack)?;
+    git_mut(&w.path, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", &upstream])
+        .map_err(|e| format!("could not fast-forward: {e}"))?;
+    Ok(ok_with_undo(
+        format!("pulled {branch} in {}", w.name),
+        undo_command(&[Word::Lit("git"), Word::Lit("-C"), Word::Val(&w.path), Word::Lit("reset"), Word::Lit("--keep"), Word::Lit(&head)]),
+        || format!("run git reset --keep {head} inside {}", w.path),
+    ))
+}
+
+/// Like `process_guard`, for changing files in place: an idle shell holds none, and a program inside a worktree nested in this one
+/// (the main checkout often holds the others) is not using this one.
+fn in_use_guard(path: &str, all: &[git::Worktree], ack_no_check: bool) -> Result<(), String> {
+    let here = canon(path);
+    let nested: Vec<String> = all.iter().map(|w| canon(&w.path)).filter(|p| git::is_inside(Path::new(p), Path::new(&here)) && *p != here).collect();
+    match proc::active_guard(&[path.to_string()]) {
+        Ok(live) => {
+            let names: Vec<String> = live
+                .iter()
+                .filter(|p| p.kind != "shell" && !nested.iter().any(|n| git::is_inside(Path::new(&p.cwd), Path::new(n))))
+                .map(|p| format!("{} (pid {})", p.label, p.pid))
+                .collect();
+            if names.is_empty() { Ok(()) } else { Err(format!("not pulling: still in use by {}", names.join(", "))) }
+        }
+        Err(_) if ack_no_check => Ok(()),
+        Err(e) => Err(format!("not pulling: cannot check whether programs are running inside this worktree ({e})")),
+    }
+}
+
 // ------------------------------------------------------ reset to main ----
 //
 // "All work is finished: remove the worktrees and start again from the default branch." Nothing is removed on the strength of
@@ -1535,7 +1611,6 @@ fn real_history(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "reset")]
 fn contains(repo: &str, holder: &str, commit: &str) -> bool {
     git::run(repo, &["merge-base", "--is-ancestor", commit, holder]).is_ok()
 }
@@ -1692,7 +1767,6 @@ fn local_problems(w: &git::Worktree, all: &[git::Worktree], ack_no_process_check
     problems
 }
 
-#[cfg(feature = "reset")]
 fn full_head(path: &str) -> Result<String, String> {
     git::run(path, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string())
 }

@@ -67,6 +67,8 @@ export const api = {
     inTauri ? invoke<string>("mcp_register", { cli, root, allowWrites, replace, repos }) : needsDesktopSettings<string>(),
   pruneWorktrees: (repo: string) => (inTauri ? invoke<ActionResult>("prune_worktrees", { repo }) : refuseInBrowser()),
   fetchRepo: (repo: string) => (inTauri ? invoke<ActionResult>("fetch_repo", { repo }) : refuseInBrowser()),
+  pullWorktree: (repo: string, path: string, ackNoProcessCheck = false) =>
+    inTauri ? invoke<ActionResult>("pull_worktree", { repo, path, ackNoProcessCheck }) : refuseInBrowser(),
   homeDir: () => (inTauri ? invoke<string>("home_dir") : Promise.resolve("~")),
   discover: (root: string) => (inTauri ? invoke<RepoRef[]>("discover_repos", { root }) : mock<RepoRef[]>("repos.json")),
   snapshot: (path: string) =>
