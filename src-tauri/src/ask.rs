@@ -211,12 +211,18 @@ fn ask_via(claude: &Path, question: &str, screen: &Value, history: &[Turn], limi
     Ok(Answer { answer: answer?, sent })
 }
 
+/// Whether `program` is inside the listed repository or one of its worktrees. The folder itself is also compared, so a repository git
+/// refuses to read (dubious ownership, say) still counts.
+fn planted_in(program: &Path, repo: &str) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(program).starts_with(real(Path::new(repo))) || matches!(git::repo_folder_containing(program, repo), Ok(Some(_)))
+}
+
 /// Answer `question` about `screen`. `repos` are the repositories the app shows: a `claude` inside one of them, which a clone could have
 /// planted, is not started.
 pub fn ask(question: &str, screen: &Value, history: &[Turn], repos: &[String]) -> Result<Answer, String> {
     let claude = crate::claude::find_claude().ok_or("Claude Code (claude) was not found on this computer. Install it from https://claude.com/claude-code, then ask again.")?;
-    // a listed folder that git cannot read any more holds no repository to have planted it
-    if repos.iter().any(|r| matches!(git::repo_folder_containing(&claude, r), Ok(Some(_)))) {
+    if repos.iter().any(|r| planted_in(&claude, r)) {
         return Err(format!("Claude Code was found at {}, which is inside one of your repositories, so it was not started", claude.display()));
     }
     ask_via(&claude, question, screen, history, LIMIT)
@@ -320,6 +326,16 @@ mod tests {
         assert!(asking(&quiet, "q", LIMIT).unwrap_err().contains("no answer"));
         assert!(asking(&quiet, "  ", LIMIT).unwrap_err().contains("type a question"));
         assert!(asking(&quiet, &"x".repeat(MAX_QUESTION + 1), LIMIT).unwrap_err().contains("too long"));
+    }
+
+    #[test]
+    fn a_program_inside_a_listed_folder_counts_even_when_git_cannot_read_it() {
+        let d = std::env::temp_dir().join(format!("we-ask-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("claude"), "").unwrap();
+        assert!(planted_in(&d.join("claude"), &d.to_string_lossy()));
+        assert!(!planted_in(Path::new("/nowhere/claude"), &d.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Asks the real Claude Code on this computer: run by hand with `cargo test -p worktree-explorer -- --ignored asks_the_real_claude`.
