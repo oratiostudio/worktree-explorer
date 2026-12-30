@@ -3,6 +3,7 @@ import { BaseStyles, SegmentedControl, ThemeProvider } from "@primer/react";
 import { DeviceDesktopIcon, MoonIcon, SunIcon, GitBranchIcon, RepoIcon, HomeIcon, GearIcon } from "@primer/octicons-react";
 import { useTheme, type ThemeChoice } from "./lib/theme";
 import { useRepos } from "./lib/useRepos";
+import { useDeepScan } from "./components/DeepScan";
 import { Overview } from "./components/Overview";
 import { RepoView } from "./components/RepoView";
 import { Settings } from "./components/Settings";
@@ -13,6 +14,7 @@ const THEMES: ThemeChoice[] = ["system", "light", "dark", "dimmed"];
 export default function App() {
   const { choice, setChoice, tick } = useTheme();
   const r = useRepos();
+  const deepScan = useDeepScan();
   const [selected, setSelectedRaw] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
   const setSelected = (p: string | null) => { setSettings(false); setSelectedRaw(p); };
@@ -49,7 +51,7 @@ export default function App() {
               {settings ? (
                 <Settings root={r.root} home={r.home} repos={r.repos.map((x) => x.path)} />
               ) : selected === null || !r.repos.some((x) => x.path === selected) ? (
-                <Overview repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} manual={r.manual} onChooseRoot={r.chooseRoot} onRemove={r.removeRepo} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
+                <Overview deepScan={deepScan} repos={r.repos} states={r.states} activity={r.activity} home={r.home} root={r.root} manual={r.manual} onChooseRoot={r.chooseRoot} onRemove={r.removeRepo} onScan={r.rescan} onAdd={r.addRepo} onOpen={setSelected} scanning={r.scanning} scanError={r.scanError} />
               ) : cur?.data ? (
                 <RepoView key={selected} snap={cur.data} home={r.home} themeTick={tick} loading={!!cur.loading} activity={r.activity} onRefresh={() => r.refresh(selected)} />
               ) : (

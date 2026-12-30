@@ -14,3 +14,5 @@ export function timeAgo(ts: number, now = Math.floor(Date.now() / 1000)): string
 }
 
 export const shortPath = (p: string, home: string) => (home && home !== "~" && p.startsWith(home) ? "~" + p.slice(home.length) : p);
+
+export const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(0)} MB` : `${Math.ceil(n / 1e3)} KB`);

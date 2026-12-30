@@ -72,6 +72,10 @@ export interface ResetWorktree {
   keep: string[];
   bytes: number;
 }
+/** The part of the core's branch and worktree evidence the UI shows. */
+export interface Evidence { verdict: string; reasons: string[] }
+/** One row of a scan, as handed to the agent review. */
+export interface AgentItem { kind: "worktree" | "branch"; name: string; removable: boolean; verdict: string | null }
 export interface ResetBranch { name: string; tip: string; ok: boolean; reason: string }
 export interface ResetPlan { defaultBranch: string; defaultTip: string; worktrees: ResetWorktree[]; branches: ResetBranch[]; stashes: number }
 export interface ResetTarget { id: string; commit: string }

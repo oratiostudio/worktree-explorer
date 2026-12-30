@@ -93,6 +93,12 @@ repository and `claude` can live in it. The folder must be an existing absolute 
 (`--allow-writes`) are added only if you tick the box. An existing entry is replaced only when you choose to; the app reads Claude's config file to
 tell (it starts nothing). The command runs in your home folder, for at most 20 seconds.
 
+## Deep scan
+
+**Scan all repositories** runs Verify on every repository the app lists, one after another, including ones you have never opened: each is
+fetched from its `origin`, which can run helpers named in that repository's own config, as Fetch and Verify do. Scan only folders whose
+repositories you trust. It removes nothing.
+
 ## Starting Claude Code: "Fix with Claude…"
 
 The desktop app's **Fix with Claude…** button starts the Claude Code CLI (`claude`) in a terminal window, in the repository's folder, with the
@@ -103,7 +109,11 @@ through the guarded MCP tools, which need `--allow-writes`.
 - **Nothing goes through a shell unquoted.** On Windows `claude.exe` is started directly with the prompt as one quoted argument. On macOS and
   Linux a terminal has to be given a command, so the app writes a small script to the temporary folder (owner-only, never over an existing
   file, every value in single quotes) that removes itself and then becomes `claude`.
-- **Only a plain folder name goes into the prompt** (letters, digits, spaces and `. _ - +`, at most 100 characters). For a folder name with
+- **Review with Claude adds the verify results to the prompt:** one line per worktree or branch, at most 50, with its name, whether it
+  can be removed and a fixed verdict word. A name is included only if it is made of letters, digits and `. _ - + /` (no spaces); reasons,
+  commit messages and paths are never included. A branch name can come from someone else (a checked-out pull request) and can read like
+  words joined by hyphens, so the prompt says the lines are data.
+- **Only a plain folder name goes into the fixed part of the prompt** (letters, digits, spaces and `. _ - +`, at most 100 characters). For a folder name with
   anything else (an accent stored as a separate combining character counts) nothing is started, because the name becomes part of text
   Claude reads as instructions; the app offers the prompt with `<name>` left for you to fill in.
 - **`claude` must be `claude.exe`/`claude` in an absolute PATH folder or a usual install folder** (`~/.local/bin`, `~/.claude/local`,

@@ -22,6 +22,7 @@ USAGE:
   worktree-explorer-cli delete-branch <repo> <branch> [--yes]
   worktree-explorer-cli prune <repo> [--yes]
   worktree-explorer-cli fetch <repo>
+  worktree-explorer-cli pull <repo> <worktree-path> [--yes]
   worktree-explorer-cli mcp [--root DIR]... [--allow-writes]
   worktree-explorer-cli --help | --version
 
@@ -136,6 +137,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "delete-branch" => delete_branch(&opts, out),
         "prune" => one_repo(&opts, err).and_then(|r| prune(&r, &opts, out)),
         "fetch" => one_repo(&opts, err).and_then(|r| report(actions::fetch(&r), &opts, out)),
+        "pull" => pull(&opts, out),
         other => {
             let _ = writeln!(err, "error: unknown command `{other}`\n\n{USAGE}");
             return 2;
@@ -157,7 +159,7 @@ fn check_shape(cmd: &str, o: &Opts) -> Result<(), String> {
         "scan" => (0, true, false),
         "mcp" => (0, true, true),
         "snapshot" | "processes" | "prune" | "fetch" => (1, false, false),
-        "remove-worktree" | "delete-branch" | "compare" => (2, false, false),
+        "remove-worktree" | "delete-branch" | "compare" | "pull" => (2, false, false),
         _ => return Ok(()), // unknown commands are reported by the caller
     };
     if o.positional.len() != positional {
@@ -367,6 +369,17 @@ fn delete_branch(o: &Opts, out: &mut dyn Write) -> Result<(), String> {
     let b = s.branches.iter().find(|b| &b.name == name).ok_or("no such local branch in this repo")?;
     confirm(o, out, &format!("Delete local branch {} (status {}, +{}/-{} vs {}).", b.name, b.status, b.ahead_main, b.behind_main, s.default_branch))?;
     report(actions::delete_branch(repo, name), o, out)
+}
+
+fn pull(o: &Opts, out: &mut dyn Write) -> Result<(), String> {
+    let [repo, path] = o.positional.as_slice() else {
+        return Err("expected <repo> and <worktree-path>".into());
+    };
+    let s = git::snapshot(repo)?;
+    let wt = s.worktrees.iter().find(|w| same_path(&w.path, path)).ok_or("that path is not a worktree of this repo")?;
+    let branch = wt.branch.as_deref().unwrap_or("(detached)");
+    confirm(o, out, &format!("Pull {branch} in {} (fetch, then fast-forward only).", wt.path))?;
+    report(actions::pull_worktree(repo, path, false), o, out)
 }
 
 fn prune(repo: &str, o: &Opts, out: &mut dyn Write) -> Result<(), String> {

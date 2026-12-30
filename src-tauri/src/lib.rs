@@ -6,6 +6,7 @@ mod mcp_setup;
 use serde::Serialize;
 use worktree_core::actions::{self, ActionResult, ResetPlan, ResetReport, ResetTarget};
 use worktree_core::compare::{self, Comparison, Diff, FileList, Similar, Source};
+use worktree_core::evidence::{self, BranchEvidence, WorktreeEvidence};
 use worktree_core::git::{self, RepoRef, Snapshot};
 use worktree_core::proc::{self, Proc};
 
@@ -123,8 +124,19 @@ async fn archived_cleanup(repo: String, backup_dir: String, acknowledged: bool, 
 
 /// Opens Claude Code in a terminal in the repository, started on the cleanup prompt. Only runs when the user clicks the button.
 #[tauri::command]
-async fn fix_with_claude(repo: String) -> Result<claude::Launch, String> {
-    blocking(move || claude::fix_with_claude(&repo)).await?
+async fn fix_with_claude(repo: String, items: Option<Vec<claude::ScanItem>>, scanned_at: Option<u64>) -> Result<claude::Launch, String> {
+    blocking(move || claude::fix_with_claude(&repo, &items.unwrap_or_default(), scanned_at)).await?
+}
+
+/// Read-only: what the default branch already holds of a worktree's work.
+#[tauri::command]
+async fn worktree_evidence(repo: String, path: String) -> Result<WorktreeEvidence, String> {
+    blocking(move || evidence::worktree_evidence(&repo, &path)).await?
+}
+
+#[tauri::command]
+async fn branch_evidence(repo: String, branch: String) -> Result<BranchEvidence, String> {
+    blocking(move || evidence::branch_evidence(&repo, &branch)).await?
 }
 
 fn paths(v: Vec<String>) -> Vec<std::path::PathBuf> {
@@ -178,6 +190,11 @@ async fn fetch_repo(repo: String) -> Result<ActionResult, String> {
 }
 
 #[tauri::command]
+async fn pull_worktree(repo: String, path: String, ack_no_process_check: bool) -> Result<ActionResult, String> {
+    blocking(move || actions::pull_worktree(&repo, &path, ack_no_process_check)).await
+}
+
+#[tauri::command]
 async fn process_check_available() -> Result<bool, String> {
     blocking(proc::available).await
 }
@@ -209,12 +226,15 @@ pub fn run() {
             check_archived,
             archived_cleanup,
             fix_with_claude,
+            worktree_evidence,
+            branch_evidence,
             mcp_status,
             mcp_cli_check,
             mcp_preview,
             mcp_register,
             prune_worktrees,
             fetch_repo,
+            pull_worktree,
             reset_plan,
             reset_to_main,
             process_check_available,

@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { Button, Dialog } from "@primer/react";
 import { SyncIcon } from "@primer/octicons-react";
 import { api, isDesktop } from "../lib/api";
-import type { ResetPlan, ResetReport, Snapshot } from "../lib/types";
+import { agentItems, explainKept } from "../lib/deepScan";
+import { size } from "../lib/format";
+import type { Evidence, ResetPlan, ResetReport, Snapshot } from "../lib/types";
+import { useFixWithClaude } from "./FixWithClaude";
+import { Kept } from "./Kept";
 import { Box } from "./ui";
-
-const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(0)} MB` : `${Math.ceil(n / 1e3)} KB`);
 
 /**
  * "All work is finished": verify every worktree and branch against the remote, show what would go and what stays, then remove it
@@ -20,6 +22,9 @@ export function ResetToMain({ snap, onChanged }: { snap: Snapshot; onChanged: ()
   const [dir, setDir] = useState("");
   const [canCheck, setCanCheck] = useState(true);
   const [ack, setAck] = useState(false);
+  const [explained, setExplained] = useState<Record<string, Evidence>>({});
+  const [verifiedAt, setVerifiedAt] = useState(0);
+  const claude = useFixWithClaude(snap.path, snap.name);
 
   useEffect(() => { setPlan(null); setReport(null); setError(""); }, [snap.path]);
   useEffect(() => { api.processCheckAvailable().then(setCanCheck).catch(() => setCanCheck(false)); }, []);
@@ -28,7 +33,10 @@ export function ResetToMain({ snap, onChanged }: { snap: Snapshot; onChanged: ()
   const verify = async () => {
     setBusy("verify"); setError(""); setReport(null); setPlan(null);
     try {
-      setPlan(await api.resetPlan(snap.path, ack));
+      setVerifiedAt(Math.floor(Date.now() / 1000));
+      const next = await api.resetPlan(snap.path, ack);
+      setExplained(await explainKept(api, snap.path, next));
+      setPlan(next);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -91,10 +99,12 @@ export function ResetToMain({ snap, onChanged }: { snap: Snapshot; onChanged: ()
                 </div>
               ))}
               {goingBranches.map((b) => <div key={b.name} className="result ok"><strong>Delete branch</strong> <span className="mono">{b.name}</span>: {b.reason}</div>)}
-              {staying.map((w) => <div key={w.path} className="result no"><strong>Keep</strong> <span className="mono">{w.name}</span>: {w.reasons.join("; ")}</div>)}
-              {stayingBranches.map((b) => <div key={b.name} className="result no"><strong>Keep branch</strong> <span className="mono">{b.name}</span>: {b.reason}</div>)}
+              {staying.map((w) => <Kept key={w.path} kind="worktree" name={w.name} blocked={w.reasons.join("; ")} evidence={explained[`wt:${w.path}`]} />)}
+              {stayingBranches.map((b) => <Kept key={b.name} kind="branch" name={b.name} blocked={b.reason} evidence={explained[`br:${b.name}`]} />)}
+              {claude.panel}
               <div style={{ marginTop: 10 }}>
-                <Button variant="danger" size="small" onClick={() => setOpen(true)}>Remove and reset to {plan.defaultBranch}…</Button>
+                <Button variant="danger" size="small" onClick={() => setOpen(true)}>Remove and reset to {plan.defaultBranch}…</Button>{" "}
+                <Button size="small" disabled={claude.busy} onClick={() => claude.launch(agentItems(plan, explained), verifiedAt)}>Review with Claude</Button>
               </div>
             </>
           )}

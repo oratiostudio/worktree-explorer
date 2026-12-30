@@ -4,11 +4,13 @@ import type { Proc, RepoRef } from "../lib/types";
 import type { RepoState } from "../lib/useRepos";
 import { Score, hasAgent } from "./ui";
 import { shortPath } from "../lib/format";
+import { DeepScan, type useDeepScan } from "./DeepScan";
 import { normPath } from "../lib/useRepos";
 
 export function Overview(p: {
   repos: RepoRef[]; states: Record<string, RepoState>; activity: Record<string, Proc[]>; home: string; root: string;
   manual: string[]; onChooseRoot: () => void; onRemove: (path: string) => void; onScan: () => void; onAdd: () => void; onOpen: (path: string) => void; scanning: boolean; scanError: string | null;
+  deepScan: ReturnType<typeof useDeepScan>;
 }) {
   const all = Object.values(p.states).map((s) => s.data).filter(Boolean);
   const totals = {
@@ -38,6 +40,7 @@ export function Overview(p: {
         <div className="stat"><div className="v">{totals.del}</div><div className="l">merged branches to delete</div></div>
       </div>
       {p.repos.length === 0 && !p.scanning && <div className="empty">No repositories found under {p.root}. Browse to another folder or add a repo.</div>}
+      {p.repos.length > 0 && <DeepScan scan={p.deepScan} repos={p.repos} onOpen={p.onOpen} />}
       <div className="cards">
         {p.repos.map((r) => {
           const st = p.states[r.path];

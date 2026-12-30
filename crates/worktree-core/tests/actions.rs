@@ -292,3 +292,93 @@ fn the_gone_delete_refuses_everything_else() {
     g(&f.repo, &["fetch", "-q", "--prune"]);
     assert!(!actions::delete_gone_branch(repo_str(&f), "held", true).ok);
 }
+
+/// A worktree `feat` that tracks origin/feat, which is one commit ahead of it.
+fn behind_fixture(name: &str) -> (Fixture, PathBuf) {
+    let f = fixture(name);
+    // the fixture's origin is a local folder, which the hardened git environment refuses unless the repository allows it
+    g(&f.repo, &["config", "protocol.file.allow", "always"]);
+    let wt = f.root.join("wt");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()]);
+    commit_file(&wt, "b.txt", "one");
+    commit_file(&wt, "c.txt", "two");
+    g(&wt, &["push", "-q", "-u", "origin", "feat"]);
+    g(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    (f, wt)
+}
+
+fn pull(f: &Fixture, wt: &Path) -> actions::ActionResult {
+    actions::pull_worktree(repo_str(f), wt.to_str().unwrap(), true)
+}
+
+#[test]
+fn pull_fast_forwards_then_reports_up_to_date() {
+    let (f, wt) = behind_fixture("pull-ff");
+    let r = pull(&f, &wt);
+    assert!(r.ok, "{}", r.message);
+    assert!(wt.join("c.txt").exists());
+    assert!(r.undo.is_some());
+    let r = pull(&f, &wt);
+    assert!(r.ok && r.message == "already up to date", "{}", r.message);
+}
+
+#[test]
+fn pull_refuses_diverged_dirty_and_clobbering() {
+    let (f, wt) = behind_fixture("pull-refuse");
+    let head = g(&wt, &["rev-parse", "HEAD"]);
+
+    std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
+    let r = pull(&f, &wt);
+    assert!(!r.ok && r.message.contains("uncommitted"), "{}", r.message);
+    g(&wt, &["checkout", "-q", "--", "a.txt"]);
+
+    std::fs::write(wt.join("c.txt"), "mine").unwrap();
+    let r = pull(&f, &wt);
+    assert!(!r.ok, "{}", r.message);
+    assert_eq!(std::fs::read_to_string(wt.join("c.txt")).unwrap(), "mine");
+    assert_eq!(g(&wt, &["rev-parse", "HEAD"]), head);
+    std::fs::remove_file(wt.join("c.txt")).unwrap();
+
+    commit_file(&wt, "d.txt", "local");
+    let r = pull(&f, &wt);
+    assert!(!r.ok && r.message.contains("not a fast-forward"), "{}", r.message);
+}
+
+#[test]
+fn pull_refuses_without_upstream_or_branch() {
+    let f = fixture("pull-none");
+    let wt = f.root.join("wt");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "local", wt.to_str().unwrap()]);
+    let r = pull(&f, &wt);
+    assert!(!r.ok && r.message.contains("no upstream"), "{}", r.message);
+    g(&wt, &["checkout", "-q", "--detach"]);
+    let r = pull(&f, &wt);
+    assert!(!r.ok && r.message.contains("not on a branch"), "{}", r.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_refuses_while_a_program_runs_in_the_worktree_but_not_in_a_nested_one() {
+    if !worktree_core::proc::available() {
+        eprintln!("skipped: needs `lsof`");
+        return;
+    }
+    let (f, wt) = behind_fixture("pull-busy");
+    let head = g(&wt, &["rev-parse", "HEAD"]);
+    let nested = wt.join("nested");
+    g(&f.repo, &["worktree", "add", "-q", "-b", "inner", nested.to_str().unwrap()]);
+    let run_in = |dir: &Path| Command::new("sleep").arg("30").current_dir(dir).spawn().unwrap();
+
+    let mut busy = run_in(&wt);
+    let r = actions::pull_worktree(repo_str(&f), wt.to_str().unwrap(), false);
+    let _ = busy.kill();
+    let _ = busy.wait();
+    assert!(!r.ok && r.message.contains("still in use"), "{}", r.message);
+    assert_eq!(g(&wt, &["rev-parse", "HEAD"]), head);
+
+    let mut elsewhere = run_in(&nested);
+    let r = actions::pull_worktree(repo_str(&f), wt.to_str().unwrap(), false);
+    let _ = elsewhere.kill();
+    let _ = elsewhere.wait();
+    assert!(r.ok, "{}", r.message);
+}
